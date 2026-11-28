@@ -147,6 +147,24 @@ jobs:
           node --experimental-strip-types --no-warnings=ExperimentalWarning --import ./tests/register-aliases.mjs
           --test --test-concurrency=1 tests/critical/agent-*.test.mjs
 
+      # Launch condition 6 review condition (task_2c9ac1ab / task_e46cf83a): the agent-message pg suite and the Action MCP
+      # protocol test never matched a CI glob; run them explicitly.
+      - name: Action Gateway agent-message pg suite (disposable Postgres)
+        working-directory: apps/api
+        env:
+          AGENT_PG_TEST_DB_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+        run: >-
+          NODE_ENV=test PODIO_CLIENT_ID=test PODIO_CLIENT_SECRET=test PODIO_USERNAME=test PODIO_PASSWORD=test
+          INTERNAL_API_SECRET=test BUYER_WEBHOOK_SECRET=test OPS_DASHBOARD_SECRET=test APP_BASE_URL=http://localhost:3000
+          node --experimental-strip-types --no-warnings=ExperimentalWarning --import ./tests/register-aliases.mjs
+          --test --test-concurrency=1 tests/critical/action-gateway-agent-message-pg.test.mjs
+
+      - name: Action MCP protocol test
+        working-directory: mcp/leadcommand-action-mcp
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --import ./src/loader/register.mjs --test --test-concurrency=1 test/protocol.test.mjs
+
       - name: credential loader on the disposable Postgres (role-enforced read-only, rc-8.5.21-c)
         working-directory: apps/api
         env:
