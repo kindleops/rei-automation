@@ -129,6 +129,13 @@ export class ApiContainer extends Container<Env> {
       ...(env.QUEUE_OWNER_RELEASE_SECRET
         ? { QUEUE_OWNER_RELEASE_SECRET: env.QUEUE_OWNER_RELEASE_SECRET }
         : {}),
+      // AGNTEI supervisor heartbeat key (launch condition 7): the API verifies
+      // each beat's HMAC with it. Verify-only: it grants no outbound capability;
+      // without it every automated send refuses (supervisor_heartbeat_failing,
+      // heartbeat_key_missing). Conditional, like the secret above.
+      ...(env.AGNTEI_SUPERVISOR_HEARTBEAT_KEY
+        ? { AGNTEI_SUPERVISOR_HEARTBEAT_KEY: env.AGNTEI_SUPERVISOR_HEARTBEAT_KEY }
+        : {}),
       ...(env.SUPABASE_DB_URL ? { SUPABASE_DB_URL: env.SUPABASE_DB_URL } : {}),
       ...(env.OPS_DASHBOARD_SECRET
         ? { OPS_DASHBOARD_SECRET: env.OPS_DASHBOARD_SECRET }
@@ -315,6 +322,8 @@ interface Env {
   CRON_SECRET?: string;
   /** Dedicated owner-release signing key, forwarded to the container (see envVars). */
   QUEUE_OWNER_RELEASE_SECRET?: string;
+  /** AGNTEI supervisor heartbeat HMAC key (verify-only), forwarded to the container (see envVars). */
+  AGNTEI_SUPERVISOR_HEARTBEAT_KEY?: string;
   /** Master switch. Necessary but NOT sufficient: each job also needs its own flag. */
   CRON_ENABLED?: string;
   /** Per-job authority. Absent => "false" => that job does not run. */

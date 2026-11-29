@@ -30,6 +30,7 @@ import { emitNotificationFromBusinessEvent } from '@/lib/domain/notifications/no
 import { recordEmailEvent, laneFor } from './email-telemetry.js'
 import { applyTracking, mintTrackingToken } from './email-tracking.js'
 import { checkCompliance, buildComplianceParts, appendFooter } from './email-compliance.js'
+import { checkAutomatedEmailSend } from '@/lib/domain/supervisor/automated-email-gate.js'
 
 const clean = (v) => String(v ?? '').trim()
 const lower = (v) => clean(v).toLowerCase()
@@ -148,6 +149,17 @@ export async function runEmailDispatch({ now = Date.now(), limit = 25, worker = 
     return summary
   }
 
+  // The emergency stop and the AGNTEI supervisor heartbeat (fresh read): while
+  // either holds, nothing is claimed. Re-checked per row before the provider call.
+  const gate = await checkAutomatedEmailSend({ action: 'email_dispatch' })
+  if (!gate.ok) {
+    const { data: waiting } = await db.from('email_queue').select('id').in('queue_status', ['pending_send', 'scheduled']).lte('scheduled_for', nowIso)
+    summary.waiting = (waiting || []).length
+    summary.held_reason = gate.reason
+    await heartbeat(db, now, summary)
+    return summary
+  }
+
   const { data: claimed, error: claimErr } = await db.rpc('email_queue_claim', { p_limit: limit, p_worker: workerId, p_now: nowIso })
   if (claimErr) {
     summary.errors.push(`claim:${claimErr.message}`)
@@ -220,6 +232,18 @@ async function processRow(db, row, { now, send, notify, env, controls, summary }
   }
 
   // ── send ──
+  // Fresh, immediately before anything is written for the send: a halt or a
+  // stale heartbeat puts the row back untouched (pending_send, short retry),
+  // never failed, so it goes out once the stop is cleared and the supervisor is
+  // healthy. Every row is held, source 'manual' included: the dispatcher holds
+  // no operator verdict, and a row string never makes a send manual.
+  const gate = await checkAutomatedEmailSend({ action: 'email_dispatch_row' })
+  if (!gate.ok) {
+    await db.from('email_queue').update({ ...release, queue_status: 'pending_send', next_retry_at: new Date(now + 60e3).toISOString(), failed_reason: gate.reason }).eq('id', row.id)
+    summary.held = (summary.held || 0) + 1
+    summary.held_reason = gate.reason
+    return
+  }
   const s = sender.sender
   const messageId = row.message_id_header || mintMessageId(s.domain)
   const prior = await priorMessageIds(db, row.thread_id, row.id)

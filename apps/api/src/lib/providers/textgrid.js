@@ -624,11 +624,22 @@ export async function sendTextgridSMS({
       // claim transaction can produce. A caller that fabricates the object
       // fails at the database, not here. Ordinary, manual and campaign sends
       // never construct one and are wholly unaffected: they still stop dead.
-      const exception = await verifyScopedCanaryTransportAuthority(transport_authority, {
-        to: normalizePhone(to),
-        logical_communication_id,
-        supabase: supabaseClient || defaultSupabase,
-      });
+      //
+      // AN EMERGENCY STOP IS NEVER EXCUSED (security review task_60c527d3,
+      // finding 2). queue_emergency_stop_at is what agntei_supervisor_halt and
+      // an operator's stop set; a verified canary must stop dead at it like
+      // every other send. The exception lifts only the processor-mode brake
+      // (queue_processor_paused), which is how scoped_canary_only runs. The
+      // runtime brake reports the emergency stop first, so a stop set together
+      // with a paused processor is refused here as the stop. The verifier is
+      // not consulted at all, so nothing it could return lifts the stop.
+      const exception = runtime_brake_decision.reason === "queue_emergency_stop_active"
+        ? { ok: false, reason: "emergency_stop_not_excusable" }
+        : await verifyScopedCanaryTransportAuthority(transport_authority, {
+          to: normalizePhone(to),
+          logical_communication_id,
+          supabase: supabaseClient || defaultSupabase,
+        });
 
       if (!exception.ok) {
         info("send.blocked_runtime_brake", {

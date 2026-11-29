@@ -170,6 +170,7 @@ jobs:
           INTERNAL_API_SECRET=test BUYER_WEBHOOK_SECRET=test OPS_DASHBOARD_SECRET=test APP_BASE_URL=http://localhost:3000
           node --experimental-strip-types --no-warnings=ExperimentalWarning --import ./tests/register-aliases.mjs
           --test --test-concurrency=1 tests/critical/agntei-supervisor-gate.test.mjs tests/critical/rc-8.5.21-born-off.test.mjs
+          tests/critical/agntei-supervisor-email-canary.test.mjs tests/critical/s14i-scoped-canary-transport-authority.test.mjs
 
       - name: Action MCP protocol test
         working-directory: mcp/leadcommand-action-mcp

@@ -472,7 +472,10 @@ test("completed rows cannot resend in scoped allowlist", () => {
   assert.equal(completed.reason, "scoped_canary_completed_row_excluded");
 });
 
-test("processSendQueueItem bypasses emergency stop only for scoped canary", async () => {
+// Security review task_60c527d3 (finding 2): the emergency stop (an operator's,
+// or agntei_supervisor_halt's) now stops the scoped canary too. Before the fix
+// this test asserted the canary was NOT refused with queue_emergency_stop_active.
+test("processSendQueueItem: the emergency stop refuses the scoped canary too", async () => {
   const row = buildSupabaseQueueRow(4010);
   const getSystemValue = async (key) => {
     if (key === "queue_emergency_stop_at") return "2099-01-01T00:00:00.000Z";
@@ -516,7 +519,8 @@ test("processSendQueueItem bypasses emergency stop only for scoped canary", asyn
       },
     },
   });
-  assert.notEqual(scoped_blocked.reason, "queue_emergency_stop_active");
+  assert.equal(scoped_blocked.skipped, true);
+  assert.equal(scoped_blocked.reason, "queue_emergency_stop_active");
 });
 
 test("concurrent unrestricted and scoped runs cannot both claim", async () => {

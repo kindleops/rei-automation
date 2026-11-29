@@ -35,10 +35,14 @@
 // bounded scoped-canary authorization architecture is the authority for this
 // dispatch (a token-bearing, expiring, one-time authorization that separately
 // requires queue_execution_mode === scoped_canary_only). That path is evaluated
-// by its own canonical gate and must not be double-judged here.
+// by its own canonical gate and must not be double-judged here. Two stops still
+// outrank it: the global send shutdown and the queue emergency stop (an
+// operator's, or agntei_supervisor_halt's; review task_60c527d3). The
+// processor-mode brake does not apply to it.
 
 import {
   evaluateQueueSendRuntimeBrakes,
+  isEmergencyStopActive,
 } from "@/lib/domain/queue/queue-control-safety.js";
 import {
   evaluateUnrestrictedDispatchGate,
@@ -133,6 +137,27 @@ export async function evaluateCanonicalSendAuthority({
         );
       }
       if (isGlobalSendShutdownActive(shutdown_at)) return globalShutdownDenial(action, shutdown_at);
+      // An emergency stop (an operator's, or agntei_supervisor_halt's) outranks
+      // a canary too (security review task_60c527d3, finding 2). Refused here,
+      // before the claim, so the single-use authorization is not spent on a
+      // send the transport brake would refuse anyway.
+      let emergency_stop_at;
+      try {
+        emergency_stop_at = await getSystemValue("queue_emergency_stop_at");
+      } catch (error) {
+        return denial(
+          "control_plane_unreadable",
+          "Control-plane read failed; send authority cannot be established.",
+          { action, detail: String(error?.message ?? "read_failed") }
+        );
+      }
+      if (isEmergencyStopActive(emergency_stop_at)) {
+        return denial(
+          "queue_emergency_stop_active",
+          "Emergency stop is active; a scoped canary is blocked too.",
+          { action, error: "runtime_brake_active", diagnostics: { queue_emergency_stop_at: String(emergency_stop_at ?? "").trim() || null } }
+        );
+      }
     }
     const unsupervised = await supervisorDenial(action, supervisor);
     if (unsupervised) return unsupervised;

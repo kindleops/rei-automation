@@ -1,3 +1,5 @@
+import { checkAutomatedEmailSend } from "@/lib/domain/supervisor/automated-email-gate.js";
+
 function clean(value) {
   return String(value ?? "").trim();
 }
@@ -153,6 +155,17 @@ export async function sendBrevoTransactionalEmail(
   if (!payload.sender.email) {
     const err = new Error("brevo_sender_missing");
     err.code = "brevo_sender_missing";
+    err.retryable = false;
+    throw err;
+  }
+
+  // LAST HOP: the emergency stop / global shutdown and the AGNTEI supervisor
+  // heartbeat, read fresh, before the provider call (automated-email-gate.js).
+  const gate = await checkAutomatedEmailSend({ action: "brevo_client_send" });
+  if (!gate.ok) {
+    const err = new Error("Automated email held by the emergency stop or the AGNTEI supervisor.");
+    err.code = gate.reason;
+    err.held = true;
     err.retryable = false;
     throw err;
   }

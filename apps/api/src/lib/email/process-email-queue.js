@@ -2,6 +2,7 @@ import { supabase as defaultSupabase } from "@/lib/supabase/client.js";
 import { sendBrevoTransactionalEmail } from "@/lib/email/brevo-client.js";
 import { isEmailSuppressed } from "@/lib/email/email-suppression.js";
 import { getSystemFlag } from "@/lib/system-control.js";
+import { checkAutomatedEmailSend } from "@/lib/domain/supervisor/automated-email-gate.js";
 
 let _deps = {
   supabase_override: null,
@@ -154,6 +155,25 @@ export async function processEmailQueue({ limit = 25, dry_run = false } = {}) {
     };
   }
 
+  // The emergency stop and the AGNTEI supervisor heartbeat (fresh read): while
+  // either holds, nothing is sent and every row stays queued untouched.
+  // Re-checked per row before the provider call.
+  if (!dry_run) {
+    const gate = await checkAutomatedEmailSend({ action: "process_email_queue" });
+    if (!gate.ok) {
+      return {
+        ok: false,
+        reason: gate.reason,
+        held: true,
+        attempted_count: 0,
+        sent_count: 0,
+        failed_count: 0,
+        skipped_count: 0,
+        results: [],
+      };
+    }
+  }
+
   const { data, error } = await db
     .from("email_send_queue")
     .select("*")
@@ -191,8 +211,21 @@ export async function processEmailQueue({ limit = 25, dry_run = false } = {}) {
     return result;
   }
 
-  for (const row of rows) {
+  for (const [index, row] of rows.entries()) {
     const normalized_email = clean(row.email_address).toLowerCase();
+
+    // Fresh, before anything is written for this row: a halt or a stale
+    // heartbeat leaves this row and every later one queued, untouched.
+    const gate = await checkAutomatedEmailSend({ action: "process_email_queue_row" });
+    if (!gate.ok) {
+      for (const held of rows.slice(index)) {
+        result.skipped_count += 1;
+        result.results.push({ queue_id: held.queue_id, status: "held", reason: gate.reason });
+      }
+      result.held = true;
+      result.reason = gate.reason;
+      break;
+    }
 
     const has_recent_sms = await hasRecentSmsOutreach(db, row);
     if (has_recent_sms) {

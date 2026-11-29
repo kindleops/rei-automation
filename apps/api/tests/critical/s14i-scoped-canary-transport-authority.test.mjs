@@ -3,10 +3,13 @@
  *
  * §11 Slice 4I. The ONE exception to the TextGrid adapter's emergency brake.
  *
- * The property under test is narrow and adversarial: a send may cross an ACTIVE
- * global emergency stop if, and only if, durable state proves it is the exact
- * send an operator authorized and the claim transaction already spent. Every
- * other send, including every manual and campaign send, still stops dead.
+ * The property under test is narrow and adversarial: a send may cross the
+ * ACTIVE processor-mode brake if, and only if, durable state proves it is the
+ * exact send an operator authorized and the claim transaction already spent.
+ * Every other send, including every manual and campaign send, still stops dead.
+ * Since security review task_60c527d3 (finding 2) an active EMERGENCY STOP
+ * (agntei_supervisor_halt's or an operator's) is never excused, not even for a
+ * verified canary.
  *
  * The mutation that matters most: replacing durable verification with
  * `scopedCanary === true` must fail. A boolean any caller can set is a
@@ -330,8 +333,15 @@ const PROD_BRAKE = {
   queue_processor_mode: "off",
   queue_emergency_stop_at: "2026-08-18T03:18:33.928Z",
 };
+// Review task_60c527d3 (finding 2): an emergency stop is never excused, not even
+// for a verified canary. The exception lifts only the processor-mode brake, so
+// the verifier is exercised with the processor paused and no emergency stop.
+const PAUSED_ONLY = {
+  queue_processor_mode: "off",
+  queue_emergency_stop_at: "",
+};
 
-async function sendUnderActiveBrake({ transport_authority, supabaseClient, fetchImpl }) {
+async function sendUnderActiveBrake({ transport_authority, supabaseClient, fetchImpl, brake = PAUSED_ONLY }) {
   const originalEnv = { ...process.env };
   const originalFetch = globalThis.fetch;
   process.env.SUPABASE_URL = "https://stub.supabase.co";
@@ -342,8 +352,8 @@ async function sendUnderActiveBrake({ transport_authority, supabaseClient, fetch
   const { primeSystemControlValue, clearSystemControlCache } =
     await import("@/lib/system-control.js");
   clearSystemControlCache();
-  primeSystemControlValue("queue_processor_mode", PROD_BRAKE.queue_processor_mode);
-  primeSystemControlValue("queue_emergency_stop_at", PROD_BRAKE.queue_emergency_stop_at);
+  primeSystemControlValue("queue_processor_mode", brake.queue_processor_mode);
+  primeSystemControlValue("queue_emergency_stop_at", brake.queue_emergency_stop_at);
   primeSystemControlValue("queue_execution_mode", "scoped_canary_only");
   primeSystemControlValue("global_send_shutdown_at", "");
   if (fetchImpl) globalThis.fetch = fetchImpl;
@@ -375,11 +385,16 @@ test("adapter: an ordinary send still stops dead at an active brake", async () =
   });
   assert.equal(result, null);
   assert.equal(error.local_refusal, true);
-  assert.equal(error.local_refusal_reason, "queue_emergency_stop_active");
+  assert.equal(error.local_refusal_reason, "queue_processor_paused");
   assert.equal(error.transport_authority_reason, "transport_authority_absent");
 
   const outcome = mapTransportOutcome(classifyTextGridProviderError(error));
   assert.equal(outcome.delivery_possibility, DELIVERY_POSSIBILITY.DEFINITELY_NOT_SENT);
+
+  // ...and at the emergency stop too
+  const stopped = await sendUnderActiveBrake({ transport_authority: null, supabaseClient: fakeSupabase(), brake: PROD_BRAKE });
+  assert.equal(stopped.result, null);
+  assert.equal(stopped.error.local_refusal_reason, "queue_emergency_stop_active");
 });
 
 test("adapter: a tampered authority does NOT lift the brake", async () => {
@@ -389,11 +404,34 @@ test("adapter: a tampered authority does NOT lift the brake", async () => {
     supabaseClient: fakeSupabase({ auth: authorizationRow({ claimed_row_ids: [] }) }),
   });
   assert.equal(result, null);
-  assert.equal(error.local_refusal_reason, "queue_emergency_stop_active");
+  assert.equal(error.local_refusal_reason, "queue_processor_paused");
   assert.equal(error.transport_authority_reason, "transport_authority_row_not_claimed");
 });
 
-test("adapter: a verified authority lifts the brake and reaches the provider", async () => {
+test("adapter: a VERIFIED authority does NOT cross an emergency stop (agntei_supervisor_halt or an operator's)", async () => {
+  // Review task_60c527d3, finding 2: before the fix this exact send reached the
+  // provider with brake_excused_reason = queue_emergency_stop_active.
+  for (const brake of [PROD_BRAKE, { queue_processor_mode: "live", queue_emergency_stop_at: "2026-11-29T07:00:00.000Z" }]) {
+    const provider_calls = [];
+    const { result, error } = await sendUnderActiveBrake({
+      transport_authority: boundAuthority(),
+      supabaseClient: fakeSupabase(),
+      brake,
+      fetchImpl: async (url) => {
+        const href = String(url?.url || url || "");
+        if (href.includes("api.textgrid.com")) provider_calls.push(href);
+        return { status: 201, ok: true, text: async () => JSON.stringify({ sid: "SM0123456789abcdef012345678", status: "queued" }) };
+      },
+    });
+    assert.equal(result, null, "a verified canary must not send through an emergency stop");
+    assert.equal(error.local_refusal, true);
+    assert.equal(error.local_refusal_reason, "queue_emergency_stop_active");
+    assert.equal(error.transport_authority_reason, "emergency_stop_not_excusable");
+    assert.equal(provider_calls.length, 0, "the provider must not be called");
+  }
+});
+
+test("adapter: a verified authority lifts the processor-mode brake and reaches the provider", async () => {
   // Counted by URL: unrelated infrastructure reads also go through fetch in
   // this environment, and "something called fetch" is not the claim being made.
   const provider_calls = [];
@@ -419,7 +457,7 @@ test("adapter: a verified authority lifts the brake and reaches the provider", a
     AUTH_ID,
     "the excusing evidence must be recorded on the send"
   );
-  assert.equal(result.metadata.brake_excused_reason, "queue_emergency_stop_active");
+  assert.equal(result.metadata.brake_excused_reason, "queue_processor_paused");
 });
 
 test("adapter: the exception does not weaken any other guard", async () => {
@@ -440,7 +478,8 @@ test("adapter: the exception does not weaken any other guard", async () => {
   const { primeSystemControlValue, clearSystemControlCache } = await import("@/lib/system-control.js");
   clearSystemControlCache();
   primeSystemControlValue("queue_processor_mode", "off");
-  primeSystemControlValue("queue_emergency_stop_at", PROD_BRAKE.queue_emergency_stop_at);
+  // No emergency stop: a stop is never excused, so it would refuse before the content guard.
+  primeSystemControlValue("queue_emergency_stop_at", PAUSED_ONLY.queue_emergency_stop_at);
   primeSystemControlValue("queue_execution_mode", "scoped_canary_only");
   // Since the send-authorization fix (2026-11-11) an UNREAD global shutdown is
   // active (fail closed), not clear. Prime it clear, exactly as
@@ -469,7 +508,8 @@ test("adapter: the exception does not weaken any other guard", async () => {
 test("adapter: a verified authority does NOT cross an unreadable global shutdown", async () => {
   // global_send_shutdown_at is deliberately NOT primed: under the stub Supabase
   // config its read fails, and a failed read of a STOP key must refuse. The
-  // canary exception lifts only the emergency stop, never the global shutdown.
+  // canary exception lifts only the processor-mode brake, never the global
+  // shutdown (nor, since review task_60c527d3, the emergency stop).
   const originalEnv = { ...process.env };
   process.env.SUPABASE_URL = "https://stub.supabase.co";
   process.env.SUPABASE_SERVICE_ROLE_KEY = "stub-service-role";

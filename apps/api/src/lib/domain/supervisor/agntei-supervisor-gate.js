@@ -76,6 +76,7 @@ export const SUPERVISOR_FAILING_DETAILS = Object.freeze({
   NOT_OK: "beat_not_ok",
   SIGNATURE_INVALID: "signature_invalid",
   KEY_MISSING: "heartbeat_key_missing",
+  KEY_MALFORMED: "heartbeat_key_malformed",
   UNREADABLE: "gate_status_unreadable",
   MALFORMED: "gate_status_malformed",
   NO_CLIENT: "no_database_client",
@@ -117,22 +118,22 @@ export function supervisorHeartbeatMessage({ beat_at, pass_count, ok } = {}) {
 }
 
 /**
- * Candidate key byte strings for the configured secret. The AGNTEI key is 32 random
- * bytes; a deployment secret carries them as hex or base64. The literal string is a
- * candidate too, so a key configured exactly as the AGNTEI side feeds it to its HMAC
- * verifies either way. Every candidate still requires the secret.
+ * The key bytes of the configured secret, in the DOCUMENTED form only: the AGNTEI key
+ * is 32 random bytes, carried as 64 hex characters or as base64 / base64url of the 32
+ * bytes (an optional "base64:" prefix). Anything else, including the literal string
+ * used as the key, yields no key at all, so no beat verifies (fail closed, detail
+ * heartbeat_key_malformed). Returns [] or [32-byte Buffer].
  */
 export function supervisorKeyCandidates(raw) {
   const value = clean(raw);
   if (!value) return [];
-  const out = [Buffer.from(value, "utf8")];
-  if (/^[0-9a-f]{64}$/i.test(value)) out.push(Buffer.from(value, "hex"));
+  if (/^[0-9a-f]{64}$/i.test(value)) return [Buffer.from(value, "hex")];
   const b64 = value.replace(/^base64:/, "");
   if (/^[A-Za-z0-9+/_-]{43}=?$/.test(b64)) {
     const bytes = Buffer.from(b64.replace(/-/g, "+").replace(/_/g, "/"), "base64");
-    if (bytes.length === 32) out.push(bytes);
+    if (bytes.length === 32) return [bytes];
   }
-  return out;
+  return [];
 }
 
 /** The signature as raw digest bytes (hex or base64 / base64url), or null. */
@@ -146,8 +147,11 @@ function signatureBytes(signature) {
   return null;
 }
 
+/** Sign with a key in the documented form (hex or base64 of 32 bytes) or raw key bytes. */
 export function signSupervisorHeartbeat(fields = {}, key = "") {
-  return crypto.createHmac("sha256", key).update(supervisorHeartbeatMessage(fields)).digest("hex");
+  const bytes = Buffer.isBuffer(key) ? key : supervisorKeyCandidates(key)[0];
+  if (!bytes) throw new Error(SUPERVISOR_FAILING_DETAILS.KEY_MALFORMED);
+  return crypto.createHmac("sha256", bytes).update(supervisorHeartbeatMessage(fields)).digest("hex");
 }
 
 /** Constant-time check of the beat's signature against every candidate of the configured key. */
@@ -195,6 +199,9 @@ export function evaluateSupervisorHeartbeat(status, { now = Date.now(), env = pr
   }
   const key = clean(env?.[SUPERVISOR_HEARTBEAT_KEY_ENV]);
   if (!key) return refusal(SUPERVISOR_REASONS.HEARTBEAT_FAILING, { age_ms, detail: SUPERVISOR_FAILING_DETAILS.KEY_MISSING });
+  if (supervisorKeyCandidates(key).length === 0) {
+    return refusal(SUPERVISOR_REASONS.HEARTBEAT_FAILING, { age_ms, detail: SUPERVISOR_FAILING_DETAILS.KEY_MALFORMED });
+  }
   if (!verifySupervisorHeartbeatSignature(s, key)) {
     return refusal(SUPERVISOR_REASONS.HEARTBEAT_FAILING, { age_ms, detail: SUPERVISOR_FAILING_DETAILS.SIGNATURE_INVALID });
   }

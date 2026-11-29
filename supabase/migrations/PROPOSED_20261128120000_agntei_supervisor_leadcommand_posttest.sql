@@ -143,6 +143,14 @@ begin
 
   -- an ok beat clears nothing
   v := public.agntei_supervisor_beat(now(), 3, true, repeat('d', 64));
+
+  -- pass_count is strictly increasing: a replayed (equal) or lower pass_count is refused
+  denied := false;
+  begin perform public.agntei_supervisor_beat(now(), 3, true, repeat('d', 64)); exception when invalid_parameter_value then denied := true; end;
+  if not denied then raise exception 'posttest: a beat with an equal pass_count was accepted'; end if;
+  denied := false;
+  begin perform public.agntei_supervisor_beat(now(), 2, true, repeat('e', 64)); exception when invalid_parameter_value then denied := true; end;
+  if not denied then raise exception 'posttest: a beat with a lower pass_count was accepted'; end if;
 end $$;
 reset role;
 

@@ -376,6 +376,7 @@ DECLARE
   v_now timestamptz := clock_timestamp();
   v_sig text := btrim(COALESCE(agntei_supervisor_beat.signature, ''));
   v_id  bigint;
+  v_last bigint;
 BEGIN
   IF agntei_supervisor_beat.beat_at IS NULL OR agntei_supervisor_beat.pass_count IS NULL OR agntei_supervisor_beat.ok IS NULL THEN
     RAISE EXCEPTION 'agntei_supervisor_beat: beat_at, pass_count and ok are required' USING ERRCODE = '22023';
@@ -388,6 +389,17 @@ BEGIN
   END IF;
   IF v_sig !~ '^[A-Za-z0-9+/=_-]{16,255}$' THEN
     RAISE EXCEPTION 'agntei_supervisor_beat: signature is required (hex or base64 HMAC-SHA256)' USING ERRCODE = '22023';
+  END IF;
+
+  -- pass_count is STRICTLY INCREASING (review task_60c527d3): a beat whose pass_count is not greater than the
+  -- latest stored beat's is refused, so a captured signed beat cannot be replayed inside the 5-minute window.
+  -- Concurrent beats are serialized so two cannot both pass the comparison. Consequence: the AGNTEI supervisor
+  -- must keep pass_count monotonic across its own restarts (see docs/AGNTEI-SUPERVISOR-LEADCOMMAND.md).
+  PERFORM pg_advisory_xact_lock(hashtext('agntei_supervisor_beat'));
+  SELECT o.pass_count INTO v_last FROM public.agntei_supervisor_beats o ORDER BY o.id DESC LIMIT 1;
+  IF v_last IS NOT NULL AND agntei_supervisor_beat.pass_count <= v_last THEN
+    RAISE EXCEPTION 'agntei_supervisor_beat: pass_count % is not greater than the latest beat''s (%)', agntei_supervisor_beat.pass_count, v_last
+      USING ERRCODE = '22023';
   END IF;
 
   INSERT INTO public.agntei_supervisor_beats (beat_at, received_at, pass_count, ok, signature, caller_role)
