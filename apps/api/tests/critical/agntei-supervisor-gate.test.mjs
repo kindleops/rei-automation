@@ -41,6 +41,8 @@ import { executeManualInboxSendNow } from "@/lib/domain/inbox/send-now-service.j
 
 const SRC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../src");
 const read = (rel) => fs.readFileSync(path.join(SRC, rel), "utf8");
+/** Block comments first, then line comments (a `//` that starts a line or follows whitespace; never inside "a/b"). */
+const stripJsComments = (src) => src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[ \t])\/\/.*$/gm, "$1");
 
 afterEach(() => __setSupervisorGateModeForTests(null));
 
@@ -224,10 +226,17 @@ test("3b. every automated provider seam routes through the canonical authority o
   assert.ok(gate > 0 && lock > 0, "both checks are in sendTextgridSMS");
   assert.ok(fetchAt < 0 || (gate < fetchAt && lock < fetchAt), "both checks run before the provider request");
   assert.match(seam.slice(0, gate), /if \(manual_operator_authority\)/, "only an issued manual verdict skips the heartbeat");
-  // nothing on the LeadCommand side un-halts or un-locks
-  const mod = read("lib/domain/supervisor/agntei-supervisor-gate.js");
-  assert.doesNotMatch(mod, /\.from\(/, "the gate module touches no table (it only calls the two read RPCs)");
-  assert.deepEqual([...mod.matchAll(/\.rpc\(\s*([A-Z_]+)/g)].map((m) => m[1]).sort(), ["SUPERVISOR_GATE_STATUS_FN", "SUPERVISOR_THREAD_LOCK_STATUS_FN"]);
+  // nothing on the LeadCommand side un-halts or un-locks. Judged on CODE only: comments are stripped first (block
+  // comments, then line comments), so prose in the header can neither fail nor satisfy a check.
+  const mod = stripJsComments(read("lib/domain/supervisor/agntei-supervisor-gate.js"));
+  assert.ok(mod.includes("checkSupervisorHeartbeat") && !mod.includes("THE LeadCommand side"), "comment stripping kept the code and dropped the header");
+  // the only .from( allowed is Buffer.from (decoding the key / signature); any other is a table read or write
+  const tableCalls = [...mod.matchAll(/(\w*)\s*\??\.\s*from\s*\(/g)].filter((m) => m[1] !== "Buffer").map((m) => m[0]);
+  assert.deepEqual(tableCalls, [], "the gate module touches no table (it only calls the two read RPCs)");
+  assert.doesNotMatch(mod, /\.(?:insert|upsert|delete)\s*\(/, "the gate module writes nothing");
+  // exactly two RPC calls, both the service-role READS; never a contract (beat / halt / lock) function
+  assert.deepEqual([...mod.matchAll(/\.rpc\(\s*([A-Za-z_"']+)/g)].map((m) => m[1]).sort(), ["SUPERVISOR_GATE_STATUS_FN", "SUPERVISOR_THREAD_LOCK_STATUS_FN"]);
+  assert.doesNotMatch(mod, /agntei_supervisor_(?:beat|halt|lock_thread|recent_outbound)\b/, "the API never calls the supervisor's own functions");
   assert.doesNotMatch(mod, /queue_emergency_stop_at['"]?\s*[:=]/, "the gate module never sets or clears the stop");
   assert.doesNotMatch(mod, /function\s+\w*(?:release|unlock|resume|unhalt|clear)\w*\s*\(/i, "no un-halt / un-lock function");
 });

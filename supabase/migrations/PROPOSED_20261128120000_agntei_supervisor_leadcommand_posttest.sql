@@ -7,8 +7,10 @@
 --   * a later ok beat clears neither the halt nor a lock;
 --   * lock_thread is idempotent; the lock status read (service_role) matches the same thread in any phone format;
 --   * the role cannot read or write any table, cannot read the gate status, and nobody can delete a lock or audit row;
---   * recent_outbound: newest first, max_rows truncation drops the oldest, manual vs automated, body_hash = sha256,
---     the mirrored message_events row is not reported twice, contact_closed_at and thread_locked_at are filled.
+--   * recent_outbound: newest first, max_rows truncation drops the oldest, manual vs automated, body_hash in the
+--     AGNTEI format (first 24 hex of sha256 over the normalized body), the mirrored message_events row is not
+--     reported twice, contact_closed_at and thread_locked_at are filled;
+--   * beat retention: a beat older than 7 days is pruned by the next beat; a younger one cannot be deleted.
 begin;
 
 -- ── fixtures (as the owner) ────────────────────────────────────────────────────────────────────────────
@@ -222,7 +224,8 @@ begin
   end if;
   select * into r from public.agntei_supervisor_recent_outbound(now() - interval '1 hour', 100) x where x.id = '00000000-0000-4000-8000-000000000001';
   if r.is_manual or r.source <> 'send_queue' or r.origin <> 'ownership_check' or r.status <> 'sent'
-     or r.body_hash <> encode(sha256(convert_to('Hello from the campaign', 'UTF8')), 'hex')
+     -- the AGNTEI adapter's hash: first 24 hex of sha256 over the normalized body
+     or r.body_hash <> left(encode(sha256(convert_to('hello from the campaign', 'UTF8')), 'hex'), 24)
      or r.contact_closed_at is null or r.thread_locked_at is not null then
     raise exception 'posttest: automated row %', row_to_json(r);
   end if;
@@ -232,5 +235,28 @@ begin
   end if;
 end $$;
 reset role;
+
+-- ── beat retention: older than 7 days is pruned by the next beat; nothing younger can be deleted ───────
+insert into public.agntei_supervisor_beats (beat_at, received_at, pass_count, ok, signature)
+values (now() - interval '8 days', now() - interval '8 days', 0, true, repeat('e', 64)),
+       (now() - interval '6 days', now() - interval '6 days', 0, true, repeat('f', 64));
+do $$
+declare denied boolean := false;
+begin
+  begin delete from public.agntei_supervisor_beats where received_at > now() - interval '7 days'; exception when insufficient_privilege then denied := true; end;
+  if not denied then raise exception 'posttest: a beat younger than 7 days was deleted'; end if;
+end $$;
+set local role lc_agntei_supervisor;
+select public.agntei_supervisor_beat(now(), 5, true, repeat('a', 64));
+reset role;
+do $$
+begin
+  if exists (select 1 from public.agntei_supervisor_beats where received_at < now() - interval '7 days') then
+    raise exception 'posttest: the 8-day-old beat was not pruned';
+  end if;
+  if not exists (select 1 from public.agntei_supervisor_beats where received_at between now() - interval '6 days 1 hour' and now() - interval '5 days 23 hours') then
+    raise exception 'posttest: the 6-day-old beat was pruned';
+  end if;
+end $$;
 
 rollback;

@@ -30,8 +30,8 @@ access, so such a function runs with no table privilege of its own.
 
 | Function | Notes |
 | --- | --- |
-| `agntei_supervisor_recent_outbound(since_at timestamptz, max_rows int)` | Read only. `send_queue` and `message_events` outbound rows since `since_at`, newest first, so truncation drops the oldest. Columns: `id`, `source`, `thread_key`, `origin`, `use_case`, `is_manual`, `status`, `created_at`, `sent_at`, `body_hash` (sha256 hex of the trimmed body), `text` (body, at most 1600 characters, for the near-duplicate detector; used in memory only on the AGNTEI side), `contact_closed_at`, `contact_closed_reason` (from `sms_suppression_list`), `thread_locked_at` (an active supervisor lock), `provider_error_code`. A `message_events` row that mirrors a `send_queue` row (`queue_id`) is left out, so one send is never reported twice. `since_at` is clamped to the last 7 days and `max_rows` to 1..5000. `is_manual` follows `isManualInboxSend` (queue key `inbox:send_now:`, `manual_reply`, `inbox_manual_send_now`, `metadata.source` inbox / manual_inbox, `metadata.manual_operator_send`). |
-| `agntei_supervisor_beat(beat_at timestamptz, pass_count int, ok boolean, signature text)` | Appends one beat (append-only table). Refuses a beat more than 5 minutes from the database clock and an empty signature. `ok = true` writes one row and clears nothing. |
+| `agntei_supervisor_recent_outbound(since_at timestamptz, max_rows int)` | Read only. `send_queue` and `message_events` outbound rows since `since_at`, newest first, so truncation drops the oldest. Columns: `id`, `source`, `thread_key`, `origin`, `use_case`, `is_manual`, `status`, `created_at`, `sent_at`, `body_hash` (the AGNTEI adapter's format: first 24 hex characters of sha256 over the normalized body, that is lower case, whitespace runs collapsed to one space, trimmed; the body itself never leaves the database), `contact_closed_at`, `contact_closed_reason` (from `sms_suppression_list`), `thread_locked_at` (an active supervisor lock), `provider_error_code`. A `message_events` row that mirrors a `send_queue` row (`queue_id`) is left out, so one send is never reported twice. `since_at` is clamped to the last 7 days and `max_rows` to 1..5000. `is_manual` follows `isManualInboxSend` (queue key `inbox:send_now:`, `manual_reply`, `inbox_manual_send_now`, `metadata.source` inbox / manual_inbox, `metadata.manual_operator_send`). |
+| `agntei_supervisor_beat(beat_at timestamptz, pass_count int, ok boolean, signature text)` | Appends one beat. Refuses a beat more than 5 minutes from the database clock and an empty signature. `ok = true` writes one row and clears nothing. Retention: each call prunes up to 500 beats received more than 7 days ago; beats are never updated and no younger beat can be deleted (trigger). |
 | `agntei_supervisor_halt(reason text)` | Sets `system_control.queue_emergency_stop_at` unless a stop is already active (a person's stop stays as it is), with an audit row in `agntei_supervisor_events` (authority `supervisor`). It never clears anything. |
 | `agntei_supervisor_lock_thread(thread_key text, reason text)` | Adds an active lock (idempotent: `already_locked: true`). The lock matches the same thread in any phone format (last ten digits). |
 
@@ -105,13 +105,17 @@ Order matters. Nothing here is applied or deployed by this change.
 Rollback: `PROPOSED_20261128120000_agntei_supervisor_leadcommand_rollback.sql`, after rolling the API back (otherwise
 every send refuses, manual included). It never clears `queue_emergency_stop_at`. Revoke the token as well.
 
-## Contract assumptions to confirm with the AGNTEI lane
+## Contract with the AGNTEI adapter (agntau e0444958, supervisor-leadcommand.ts, supervisorHeartbeat.ts)
 
-- **Argument names.** PostgREST matches JSON keys to parameter names, so the AGNTEI adapter must POST exactly
-  `{since_at, max_rows}`, `{beat_at, pass_count, ok, signature}`, `{reason}` and `{thread_key, reason}`. The
-  doc lists these names; the adapter source was not readable from this lane.
-- **Key encoding.** The gate accepts the key as hex or base64 of the 32 bytes, or as the literal string. If the
-  AGNTEI side feeds the HMAC something else, every beat fails verification and automated sends stay closed (safe,
-  but nothing will send).
-- **Beat storage.** Beats are append-only: about 2,900 rows a day. A retention job (export, then a dedicated
-  owner-only purge) is a follow-up; the append-only trigger must be lifted for it deliberately.
+- **RPC bodies (confirmed):** `{since_at: ISO, max_rows: int}`, `{beat_at: ISO, pass_count: int, ok: boolean,
+  signature: string}`, `{reason}`, `{thread_key, reason}`. PostgREST matches these JSON keys to the parameter names.
+- **Signature (confirmed):** HMAC-SHA256, hex digest, over `['v1','leadcommand', beatAt epoch ms, passCount, ok?1:0].join('|')`.
+  `beat_at` arrives as an ISO string; the signed value is the epoch milliseconds of that instant, which is what
+  the gate recomputes from the stored `timestamptz`.
+- **Rows read (confirmed):** `id`, `source`, `thread_key`, `origin`/`use_case`, `is_manual`, `status`,
+  `created_at`, `contact_closed_at`, `contact_closed_reason`, `thread_locked_at` and a body hash. No body text is
+  sent (hashing is preferred).
+- **Still to confirm:** the exact text normalization AGNTEI applies before hashing (this side: lower case,
+  whitespace collapsed, trimmed), which matters only if AGNTEI compares these hashes with ones it computed itself;
+  and the key encoding (the gate accepts hex or base64 of the 32 bytes, or the literal string; a mismatch fails
+  every beat and keeps automated sends closed).

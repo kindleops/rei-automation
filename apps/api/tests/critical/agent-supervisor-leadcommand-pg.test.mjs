@@ -107,7 +107,7 @@ test('PG supervisor: the role reaches nothing but the four functions, by the con
     assert.equal(beat.rows[0].r.accepted, true)
     const out = await asRole(db, 'lc_agntei_supervisor', (c) => c.query(
       'select * from public.agntei_supervisor_recent_outbound(since_at => $1, max_rows => $2)', [new Date(Date.now() - 3600_000).toISOString(), 50]))
-    assert.deepEqual(out.fields.map((f) => f.name), ['id', 'source', 'thread_key', 'origin', 'use_case', 'is_manual', 'status', 'created_at', 'sent_at', 'body_hash', 'text', 'contact_closed_at', 'contact_closed_reason', 'thread_locked_at', 'provider_error_code'])
+    assert.deepEqual(out.fields.map((f) => f.name), ['id', 'source', 'thread_key', 'origin', 'use_case', 'is_manual', 'status', 'created_at', 'sent_at', 'body_hash', 'contact_closed_at', 'contact_closed_reason', 'thread_locked_at', 'provider_error_code'])
     const halt = await asRole(db, 'lc_agntei_supervisor', (c) => c.query('select public.agntei_supervisor_halt(reason => $1) as r', ['pg: lc-burst']))
     assert.equal(halt.rows[0].r.halted, true)
     const lock = await asRole(db, 'lc_agntei_supervisor', (c) => c.query('select public.agntei_supervisor_lock_thread(thread_key => $1, reason => $2) as r', ['+13125550123', 'pg: lc-duplicate-send']))

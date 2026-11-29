@@ -35,7 +35,8 @@
 --                                             (PostgREST SET ROLE from the JWT role claim). EXECUTE on the
 --                                             four contract functions only; no table, sequence or other
 --                                             function privilege.
---   table agntei_supervisor_beats             append-only: one row per beat (no UPDATE / DELETE / TRUNCATE)
+--   table agntei_supervisor_beats             one row per beat; never updated, no TRUNCATE; kept 7 days (the beat
+--                                             function prunes older rows; nothing younger can be deleted)
 --   table agntei_supervisor_thread_locks      one active lock per thread; release fields set once; no DELETE
 --   table agntei_supervisor_events            append-only audit of every halt and lock (authority 'supervisor')
 --   fn    agntei_supervisor_gate_status()                 service_role only: latest beat + database clock
@@ -130,10 +131,27 @@ BEGIN
 END;
 $$;
 
+-- Beats: never changed. RETENTION: a beat received more than 7 days ago may be deleted (agntei_supervisor_beat
+-- prunes them); any younger beat refuses DELETE like every audit row. A beat that old is stale for the gate
+-- anyway, so removing it can only turn "stale" into "missing": both refuse.
+CREATE OR REPLACE FUNCTION public.agntei_supervisor_beats_guard()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+AS $$
+BEGIN
+  IF TG_OP = 'DELETE' AND OLD.received_at < clock_timestamp() - interval '7 days' THEN
+    RETURN OLD;
+  END IF;
+  RAISE EXCEPTION 'agntei_supervisor_append_only: % on % is not allowed (beats younger than 7 days are kept)', TG_OP, TG_TABLE_NAME
+    USING ERRCODE = 'insufficient_privilege';
+END;
+$$;
+
 DROP TRIGGER IF EXISTS agntei_supervisor_beats_append_only ON public.agntei_supervisor_beats;
 CREATE TRIGGER agntei_supervisor_beats_append_only
   BEFORE UPDATE OR DELETE ON public.agntei_supervisor_beats
-  FOR EACH ROW EXECUTE FUNCTION public.agntei_supervisor_append_only_guard();
+  FOR EACH ROW EXECUTE FUNCTION public.agntei_supervisor_beats_guard();
 DROP TRIGGER IF EXISTS agntei_supervisor_beats_no_truncate ON public.agntei_supervisor_beats;
 CREATE TRIGGER agntei_supervisor_beats_no_truncate
   BEFORE TRUNCATE ON public.agntei_supervisor_beats
@@ -222,8 +240,9 @@ $$;
 -- the oldest. A message_events row that mirrors a send_queue row (queue_id) is left out: the same send is
 -- never reported twice (a double report would read as a duplicate send). Optional columns are read through
 -- to_jsonb(row) so the function binds on every production shape. since_at is clamped to the last 7 days;
--- max_rows to 1..5000. text is the body (<= 1600 characters) for the near-duplicate detector, used in
--- memory only on the AGNTEI side; body_hash is sha256 hex of the trimmed body.
+-- max_rows to 1..5000. The message body never leaves the database: body_hash is the AGNTEI adapter's format,
+-- the first 24 hex characters of sha256 over the NORMALIZED body (lower case, whitespace runs collapsed to one
+-- space, trimmed), so two sends of the same words compare equal however they were spaced or capitalised.
 CREATE OR REPLACE FUNCTION public.agntei_supervisor_recent_outbound(since_at timestamptz, max_rows int)
 RETURNS TABLE (
   id                    text,
@@ -236,7 +255,6 @@ RETURNS TABLE (
   created_at            timestamptz,
   sent_at               timestamptz,
   body_hash             text,
-  text                  text,
   contact_closed_at     timestamptz,
   contact_closed_reason text,
   thread_locked_at      timestamptz,
@@ -320,8 +338,9 @@ AS $fn$
          r.status,
          r.created_at,
          r.sent_at,
-         CASE WHEN r.body IS NULL THEN NULL ELSE encode(sha256(convert_to(r.body, 'UTF8')), 'hex') END AS body_hash,
-         left(r.body, 1600) AS text,
+         CASE WHEN r.body IS NULL THEN NULL
+              ELSE left(encode(sha256(convert_to(lower(btrim(regexp_replace(r.body, '\s+', ' ', 'g'))), 'UTF8')), 'hex'), 24)
+         END AS body_hash,
          c.closed_at AS contact_closed_at,
          c.reason AS contact_closed_reason,
          k.locked_at AS thread_locked_at,
@@ -374,6 +393,13 @@ BEGIN
   VALUES (agntei_supervisor_beat.beat_at, v_now, agntei_supervisor_beat.pass_count, agntei_supervisor_beat.ok, v_sig,
           public.agntei_supervisor_caller_role())
   RETURNING agntei_supervisor_beats.id INTO v_id;
+
+  -- RETENTION: keep 7 days of beats (about 20,000 rows at one beat per 30 s). Bounded per call so a backlog
+  -- drains over a few beats instead of one long statement; the beats guard allows only these old rows to go.
+  DELETE FROM public.agntei_supervisor_beats d
+   WHERE d.id IN (SELECT o.id FROM public.agntei_supervisor_beats o
+                   WHERE o.received_at < v_now - interval '7 days' - interval '1 minute'
+                   ORDER BY o.id LIMIT 500);
 
   RETURN jsonb_build_object('accepted', true, 'beat_id', v_id, 'beat_at', agntei_supervisor_beat.beat_at, 'received_at', v_now);
 END;
@@ -539,6 +565,7 @@ REVOKE ALL ON FUNCTION public.agntei_supervisor_thread_lock_status(text[])      
 REVOKE ALL ON FUNCTION public.agntei_supervisor_caller_role()                              FROM PUBLIC, anon, authenticated, service_role, lc_agntei_supervisor;
 REVOKE ALL ON FUNCTION public.agntei_supervisor_thread_digits(text)                        FROM PUBLIC, anon, authenticated, service_role, lc_agntei_supervisor;
 REVOKE ALL ON FUNCTION public.agntei_supervisor_append_only_guard()                        FROM PUBLIC, anon, authenticated, service_role, lc_agntei_supervisor;
+REVOKE ALL ON FUNCTION public.agntei_supervisor_beats_guard()                              FROM PUBLIC, anon, authenticated, service_role, lc_agntei_supervisor;
 REVOKE ALL ON FUNCTION public.agntei_supervisor_thread_lock_update_guard()                 FROM PUBLIC, anon, authenticated, service_role, lc_agntei_supervisor;
 
 GRANT EXECUTE ON FUNCTION public.agntei_supervisor_recent_outbound(timestamptz, int)     TO lc_agntei_supervisor;

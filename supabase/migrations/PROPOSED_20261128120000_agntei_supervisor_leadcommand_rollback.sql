@@ -25,6 +25,7 @@ DROP TABLE IF EXISTS public.agntei_supervisor_thread_locks;
 DROP TABLE IF EXISTS public.agntei_supervisor_events;
 
 DROP FUNCTION IF EXISTS public.agntei_supervisor_append_only_guard();
+DROP FUNCTION IF EXISTS public.agntei_supervisor_beats_guard();
 DROP FUNCTION IF EXISTS public.agntei_supervisor_thread_lock_update_guard();
 DROP FUNCTION IF EXISTS public.agntei_supervisor_caller_role();
 DROP FUNCTION IF EXISTS public.agntei_supervisor_thread_digits(text);
