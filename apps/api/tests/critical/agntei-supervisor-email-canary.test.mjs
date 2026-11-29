@@ -33,7 +33,7 @@ import {
   __setAutomatedEmailGateForTests,
 } from "@/lib/domain/supervisor/automated-email-gate.js";
 import { evaluateCanonicalSendAuthority } from "@/lib/domain/queue/canonical-send-authority.js";
-import { KILL_SWITCH_UNREADABLE } from "@/lib/system-control.js";
+import { KILL_SWITCH_UNREADABLE, clearSystemControlCache } from "@/lib/system-control.js";
 import { sendBrevoTransactionalEmail as sendViaProvider } from "@/lib/domain/email/brevo-provider.js";
 import { sendBrevoTransactionalEmail as sendViaClient } from "@/lib/email/brevo-client.js";
 import { runEmailDispatch } from "@/lib/domain/email/email-dispatch.js";
@@ -122,10 +122,21 @@ test("1c. email gate: outside the test runtime it ALWAYS applies, ignores anythi
   try {
     process.env.NODE_ENV = "production";
     assert.equal(automatedEmailGateApplies(), true);
-    // a caller-supplied reader is not a seam: no database here means the stop reads as unreadable = active
+
+    // (i) The harness primes both stop keys to "" before every test. With those primes the stops read clear,
+    // and with no database the heartbeat refuses: the gate still fails closed, on the heartbeat.
+    const primedClear = await checkAutomatedEmailSend({ action: "x", readStopValue: async () => "", readStatus: async () => freshBeat() });
+    assert.equal(primedClear.ok, false, JSON.stringify(primedClear));
+    assert.equal(primedClear.reason, SUPERVISOR_REASONS.HEARTBEAT_FAILING);
+
+    // (ii) With the primes cleared there is no control plane at all: the FIRST stop key read (the global
+    // shutdown, as in the canonical authority and the SMS last hop) is unreadable, which reads as active.
+    // The caller-supplied readers are ignored either way: they are not a seam.
+    clearSystemControlCache();
     const v = await checkAutomatedEmailSend({ action: "x", readStopValue: async () => "", readStatus: async () => freshBeat() });
     assert.equal(v.ok, false, JSON.stringify(v));
-    assert.equal(v.reason, "queue_emergency_stop_active");
+    assert.equal(v.reason, "global_send_shutdown_active");
+    assert.equal(v.stop_key, "global_send_shutdown_at");
     assert.equal(v.detail, KILL_SWITCH_UNREADABLE);
   } finally {
     process.env.NODE_ENV = before;

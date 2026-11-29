@@ -8,9 +8,9 @@
 // makes a send manual (see agntei-supervisor-gate.js). So every email send is
 // AUTOMATED here and, before the provider call, must pass, read fresh every time:
 //
-//   1. the stop kill switches in system-control.js (STOP_KILL_SWITCH_KEYS):
-//        queue_emergency_stop_at  -> queue_emergency_stop_active  (agntei_supervisor_halt sets it)
+//   1. the stop kill switches in system-control.js (STOP_KILL_SWITCH_KEYS), in this order:
 //        global_send_shutdown_at  -> global_send_shutdown_active
+//        queue_emergency_stop_at  -> queue_emergency_stop_active  (agntei_supervisor_halt sets it)
 //      An unreadable STOP key reads as active (system-control.js), so it refuses.
 //   2. the AGNTEI supervisor heartbeat (checkSupervisorHeartbeat): fresh, signed, ok,
 //      otherwise supervisor_heartbeat_missing / _stale / _failing.
@@ -35,6 +35,12 @@ export const EMAIL_STOP_REASONS = Object.freeze({
   queue_emergency_stop_at: "queue_emergency_stop_active",
   global_send_shutdown_at: "global_send_shutdown_active",
 });
+
+/** Every STOP key, global shutdown first (as canonical-send-authority.js and textgrid.js read them). */
+export const EMAIL_STOP_KEY_ORDER = Object.freeze([
+  "global_send_shutdown_at",
+  ...STOP_KILL_SWITCH_KEYS.filter((key) => key !== "global_send_shutdown_at"),
+]);
 
 const clean = (value) => String(value ?? "").trim();
 
@@ -64,8 +70,10 @@ export async function checkAutomatedEmailSend({ action = "email_send" } = {}) {
   }
   const test = isTestRuntime() ? TEST : null;
 
-  // 1. the stop kill switches, fresh
-  for (const key of STOP_KILL_SWITCH_KEYS) {
+  // 1. the stop kill switches, fresh. Same order as the canonical send authority and
+  //    the SMS last hop: the global shutdown first, then the emergency stop, then
+  //    (step 2) the supervisor heartbeat.
+  for (const key of EMAIL_STOP_KEY_ORDER) {
     let value;
     try {
       value = typeof test?.readStopValue === "function" ? await test.readStopValue(key) : await getSystemValueFresh(key);
