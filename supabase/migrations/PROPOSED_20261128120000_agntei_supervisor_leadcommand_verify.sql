@@ -16,9 +16,11 @@ select 'role is a member of no role',
 union all
 select 'role has no privilege on any public relation',
        not exists (select 1 from pg_class c join pg_namespace n on n.oid = c.relnamespace
-                    where n.nspname = 'public' and c.relkind in ('r', 'v', 'm', 'p', 'f')
-                      and exists (select 1 from pg_roles where rolname = 'lc_agntei_supervisor')
-                      and has_table_privilege('lc_agntei_supervisor', c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')),
+                    where n.nspname = 'public'
+                      -- CASE guards the call (the planner may evaluate it before the other filters)
+                      and case when c.relkind in ('r', 'v', 'm', 'p', 'f') and exists (select 1 from pg_roles where rolname = 'lc_agntei_supervisor')
+                               then has_table_privilege('lc_agntei_supervisor', c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+                               else false end),
        ''
 union all
 select 'role EXECUTE grants (by name) are exactly the four contract functions',

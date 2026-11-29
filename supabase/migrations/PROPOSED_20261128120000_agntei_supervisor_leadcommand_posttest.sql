@@ -46,11 +46,15 @@ begin
 
   select array_agg(format('%I.%I', n.nspname, c.relname)) into bad
     from pg_class c join pg_namespace n on n.oid = c.relnamespace
-   where n.nspname = 'public' and c.relkind in ('r', 'v', 'm', 'p', 'f')
-     and has_table_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER');
+   -- CASE guards the call: the planner may evaluate a WHERE function before the relkind / schema filters
+   where n.nspname = 'public'
+     and case when c.relkind in ('r', 'v', 'm', 'p', 'f')
+              then has_table_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+              else false end;
   if bad is not null then raise exception 'posttest: role has table privileges on %', bad; end if;
   if exists (select 1 from pg_class c join pg_namespace n on n.oid = c.relnamespace
-              where n.nspname = 'public' and c.relkind = 'S' and has_sequence_privilege(r.oid, c.oid, 'USAGE, SELECT, UPDATE')) then
+              where n.nspname = 'public'
+                and case when c.relkind = 'S' then has_sequence_privilege(r.oid, c.oid, 'USAGE, SELECT, UPDATE') else false end) then
     raise exception 'posttest: role has a sequence privilege';
   end if;
   if has_schema_privilege(r.oid, 'public', 'CREATE') then raise exception 'posttest: role can CREATE in public'; end if;

@@ -80,7 +80,8 @@ CREATE TABLE IF NOT EXISTS public.agntei_supervisor_beats (
   received_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   pass_count  bigint      NOT NULL CHECK (pass_count >= 0),
   ok          boolean     NOT NULL,
-  signature   text        NOT NULL CHECK (signature ~ '^[A-Za-z0-9+/=_-]{16,256}$'),
+  -- (PostgreSQL caps a regex repetition count at 255)
+  signature   text        NOT NULL CHECK (signature ~ '^[A-Za-z0-9+/=_-]{16,255}$'),
   caller_role text
 );
 CREATE INDEX IF NOT EXISTS agntei_supervisor_beats_received_idx ON public.agntei_supervisor_beats (received_at DESC);
@@ -385,7 +386,7 @@ BEGIN
   IF agntei_supervisor_beat.pass_count < 0 THEN
     RAISE EXCEPTION 'agntei_supervisor_beat: pass_count must be >= 0' USING ERRCODE = '22023';
   END IF;
-  IF v_sig !~ '^[A-Za-z0-9+/=_-]{16,256}$' THEN
+  IF v_sig !~ '^[A-Za-z0-9+/=_-]{16,255}$' THEN
     RAISE EXCEPTION 'agntei_supervisor_beat: signature is required (hex or base64 HMAC-SHA256)' USING ERRCODE = '22023';
   END IF;
 
