@@ -25,6 +25,11 @@ import { resolveStickyThreadSender } from "@/lib/domain/delivery/thread-sender.j
 import { withDerivedSentToday } from "@/lib/domain/delivery/sender-sent-today.js";
 import { evaluateCanonicalSendAuthority } from "@/lib/domain/queue/canonical-send-authority.js";
 import {
+  checkSupervisorThreadLock,
+  supervisorRefusal,
+  supervisorThreadKeys,
+} from "@/lib/domain/supervisor/agntei-supervisor-gate.js";
+import {
   describeSendAuthorityForMetadata,
   evaluateManualSendAuthority,
 } from "@/lib/domain/queue/manual-send-authority.js";
@@ -2273,6 +2278,7 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
         getSystemValue: get_system_value,
         action: "manual_inbox_send_now",
         scopedCanary: deps.scoped_canary === true,
+        ...(deps.supervisor ? { supervisor: deps.supervisor } : {}),
       });
   if (!send_authority.ok) {
     logger.warn("inbox_send_now.denied_by_runtime_authority", {
@@ -2297,6 +2303,39 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
     };
   }
   const send_authority_metadata = describeSendAuthorityForMetadata(send_authority);
+  // ── AGNTEI SUPERVISOR THREAD LOCK (launch condition 7) ───────────────────
+  // The operator's send is not held by the supervisor heartbeat, but a thread
+  // the supervisor locked takes no send until a person releases the lock. Read
+  // fresh; an unreadable lock refuses. Checked here, before any queue row, so
+  // the Inbox shows the lock; the provider seam checks it again at the last hop.
+  // (Without an operator the canonical authority above already required the
+  // supervisor heartbeat.)
+  if (operator !== null) {
+    const supervisor_lock = await checkSupervisorThreadLock(
+      supervisorThreadKeys(input.thread_key, input.to_phone_number, normalizePhone(input.to_phone_number)),
+      { ...(deps.supervisor || {}), ...(deps.supervisor?.readLock ? {} : { supabase }) }
+    );
+    if (!supervisor_lock.ok) {
+      logger.warn("inbox_send_now.denied_by_supervisor_thread_lock", {
+        reason: supervisor_lock.reason,
+        lock_id: supervisor_lock.lock_id ?? null,
+      });
+      return {
+        ok: false,
+        sent: false,
+        queue_created: false,
+        status: 423,
+        error: supervisor_lock.reason,
+        reason: supervisor_lock.reason,
+        message: supervisorRefusal(supervisor_lock, "manual_inbox_send_now").message,
+        provider_attempted: false,
+        provider_message_id: null,
+        provider_message_sid: null,
+        supervisor: supervisorRefusal(supervisor_lock, "manual_inbox_send_now").supervisor,
+        send_authority: send_authority.authority || "canonical_runtime",
+      };
+    }
+  }
   // ── AUTOMATION HOLD (P0 containment 2026-10-16) ──────────────────────────
   // A held conversation takes a manual send ONLY with an explicit, audited
   // override: input.automation_hold_override = { approval_ref, reason,
@@ -2680,8 +2719,11 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
         source: resolved_source,
         send_source: clean(manual_input.send_source) || resolved_source,
         manual_operator_send: true,
+        // the provider seam re-checks the supervisor's thread lock under this key
+        ...(clean(input.thread_key) ? { thread_key: clean(input.thread_key) } : {}),
         ...(bypassed_queue_emergency_stop ? { bypassed_queue_emergency_stop: true } : {}),
       },
+      ...(deps.supervisor ? { supervisor: deps.supervisor } : {}),
       }),
     });
 

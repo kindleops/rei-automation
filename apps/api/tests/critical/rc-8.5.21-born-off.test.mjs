@@ -32,6 +32,9 @@ import { WORKFORCE_FLAG, WORKFORCE_MODEL_INTERPRET_FLAG, workforceEnabled, model
 import { MANUAL_SEND_MODE_KEY, normalizeManualSendMode, MANUAL_SEND_MODE_ENABLED } from '../../src/lib/domain/queue/manual-send-authority.js'
 import { AGENT_TEXT_SWITCH_KEY, AGENT_TEXT_POLICY_KEY, agentTextSwitchOn } from '../../src/lib/domain/outreach/agent-text.js'
 import { DEV_FORCE_SEND_FLAG, DEV_FORCE_SEND_FLAG_VALUE, isDevForceSendExplicitlyAllowed } from '../../src/app/api/dev/force-send/route.js'
+// launch condition 7: the AGNTEI supervisor heartbeat key. Not a switch: without it no beat verifies, so every
+// automated send refuses (born CLOSED). It never turns anything on by being absent.
+import { SUPERVISOR_HEARTBEAT_KEY_ENV, SUPERVISOR_REASONS, checkSupervisorHeartbeat } from '../../src/lib/domain/supervisor/agntei-supervisor-gate.js'
 
 const SRC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../src')
 const REPO = path.resolve(SRC, '../../..')
@@ -74,6 +77,8 @@ const BRAKES = Object.freeze(['queue_emergency_stop_at'])
 // limits that are not switches (a ceiling cannot turn anything on by itself)
 // (ai_agent_text_policy: caps / quiet hours / languages of agent texts; nothing sends unless ai_agent_text_enabled is on)
 const LIMITS = Object.freeze([PAID_RESEARCH_CEILING_ENV, AGENT_TEXT_POLICY_KEY])
+// requirements whose ABSENCE refuses (fail closed): proven below, never a switch that arms anything
+const FAIL_CLOSED_REQUIREMENTS = Object.freeze([SUPERVISOR_HEARTBEAT_KEY_ENV])
 // literal-key reads of system_control (the getters in src/lib/system-control.js and their local aliases)
 const INLINE_READ_RE = /\b(?:get_?[sS]ystem_?(?:[vV]alue|[fF]lag)(?:Fresh|Value|Fn)?|readSystemValue(?:Fresh)?|loadSystemValue|requireSystemFlag|readSwitch|readRoutingSwitch)\(\s*['"]([a-z][a-z0-9_]+)['"]/g
 // inline keys already read at rc-8.5.20 (2cb96db3): owned by earlier releases (derived with the same pattern)
@@ -100,6 +105,24 @@ test('every NEW env flag is OFF when the variable is absent, empty or not the ar
   // decision of 2026-10-20 (Package A) lets RESEARCH_PAID_CEILING_USD raise it to a hard max of $200, never more
   assert.ok(paidResearchCeiling({}) <= 10)
   assert.ok(paidResearchCeiling({ [PAID_RESEARCH_CEILING_ENV]: '9999' }) <= 200)
+})
+
+test('launch condition 7: the AGNTEI supervisor is born CLOSED (no beat, no key or no database = automated sends refused)', async () => {
+  assert.equal(SUPERVISOR_HEARTBEAT_KEY_ENV, 'AGNTEI_SUPERVISOR_HEARTBEAT_KEY')
+  const NOW = Date.parse('2026-11-28T18:00:00.000Z')
+  const fresh = { present: true, beat_at: new Date(NOW - 1000).toISOString(), received_at: new Date(NOW - 1000).toISOString(), pass_count: 1, ok: true, signature: 'a'.repeat(64), db_now: new Date(NOW).toISOString() }
+  // production runtime, nothing configured: refused
+  for (const env of [{ NODE_ENV: 'production' }, {}]) {
+    assert.equal((await checkSupervisorHeartbeat({ env, supabase: {} })).ok, false, 'no database')
+    assert.equal((await checkSupervisorHeartbeat({ env, readStatus: async () => ({ present: false }) })).reason, SUPERVISOR_REASONS.HEARTBEAT_MISSING, 'no beat ever recorded')
+    for (const key of ABSENT) {
+      const v = await checkSupervisorHeartbeat({ env: { ...env, [SUPERVISOR_HEARTBEAT_KEY_ENV]: key }, now: NOW, readStatus: async () => fresh })
+      assert.deepEqual([v.ok, v.reason], [false, SUPERVISOR_REASONS.HEARTBEAT_FAILING], `key ${JSON.stringify(key)}`)
+    }
+  }
+  // the key alone never opens anything: an unsigned / wrongly signed beat still refuses
+  const withKey = await checkSupervisorHeartbeat({ env: { NODE_ENV: 'production', [SUPERVISOR_HEARTBEAT_KEY_ENV]: 'f'.repeat(64) }, now: NOW, readStatus: async () => fresh })
+  assert.equal(withKey.ok, false)
 })
 
 test('every NEW system_control key is OFF when the row is absent, empty or invalid', () => {
@@ -170,7 +193,7 @@ test('completeness: every flag / system_control key constant in src is classifie
     'queue_execution_mode', 'acquisition_brain_mode', 'lead_visibility_sync_enabled', 'INTELLIGENCE_LOGGING_ENABLED',
     'AI_CONVERSATION_TURNS_ENABLED', 'ZIP_INTEL_BUILDER_ENABLED', 'ENTITY_CONTACT_ROLE_V2',
   ])
-  const classified = new Set([...Object.keys(NEW_ENV_FLAGS), ...Object.keys(NEW_SYSTEM_CONTROL_KEYS), ...BRAKES, ...LIMITS, ...PRE_8521])
+  const classified = new Set([...Object.keys(NEW_ENV_FLAGS), ...Object.keys(NEW_SYSTEM_CONTROL_KEYS), ...BRAKES, ...LIMITS, ...FAIL_CLOSED_REQUIREMENTS, ...PRE_8521])
   const files = (function list(d) { return fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? list(path.join(d, e.name)) : /\.m?js$/.test(e.name) ? [path.join(d, e.name)] : [])) })(SRC)
   const found = new Map()
   for (const f of files) {

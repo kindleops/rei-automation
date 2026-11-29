@@ -47,6 +47,22 @@ import {
   GLOBAL_SEND_SHUTDOWN_KEY,
   isGlobalSendShutdownActive,
 } from "@/lib/domain/queue/manual-send-authority.js";
+import {
+  checkSupervisorHeartbeat,
+  supervisorRefusal,
+} from "@/lib/domain/supervisor/agntei-supervisor-gate.js";
+
+// SUPERVISOR HEARTBEAT (launch condition 7). Every caller of this authority is
+// an AUTOMATED path (the manual Inbox runs under manual-send-authority.js), so
+// every verdict here also requires a fresh, signed, ok AGNTEI supervisor beat,
+// scoped canary included: the canary runs supervised. Read fresh each call.
+// The same check runs again at the last hop (providers/textgrid.js), so a path
+// that skips this authority still cannot reach the provider unsupervised.
+async function supervisorDenial(action, supervisor) {
+  const verdict = await checkSupervisorHeartbeat({ ...(supervisor || {}), action });
+  if (verdict.ok) return null;
+  return { ...supervisorRefusal(verdict, action), authority_version: CANONICAL_SEND_AUTHORITY_VERSION };
+}
 
 export const CANONICAL_SEND_AUTHORITY_VERSION = "canonical_send_authority_v1";
 
@@ -93,12 +109,14 @@ function denial(reason, message, extra = {}) {
  * @param {Function} args.getSystemValue  async (key) => value. REQUIRED.
  * @param {string}  [args.action]         label carried into diagnostics
  * @param {boolean} [args.scopedCanary]   the scoped-canary architecture is the authority
+ * @param {object}  [args.supervisor]     deps for checkSupervisorHeartbeat ({ supabase, readStatus, env, now })
  * @returns {Promise<{ok:boolean, reason?:string, ...}>} never throws
  */
 export async function evaluateCanonicalSendAuthority({
   getSystemValue = null,
   action = "canonical_send",
   scopedCanary = false,
+  supervisor = null,
 } = {}) {
   if (scopedCanary === true) {
     // The scoped-canary architecture is the authority for brakes and modes,
@@ -116,6 +134,8 @@ export async function evaluateCanonicalSendAuthority({
       }
       if (isGlobalSendShutdownActive(shutdown_at)) return globalShutdownDenial(action, shutdown_at);
     }
+    const unsupervised = await supervisorDenial(action, supervisor);
+    if (unsupervised) return unsupervised;
     return {
       ok: true,
       action,
@@ -186,6 +206,10 @@ export async function evaluateCanonicalSendAuthority({
       authority_version: CANONICAL_SEND_AUTHORITY_VERSION,
     };
   }
+
+  // 3. The independent supervisor is alive, signed and healthy.
+  const unsupervised = await supervisorDenial(action, supervisor);
+  if (unsupervised) return unsupervised;
 
   return {
     ok: true,

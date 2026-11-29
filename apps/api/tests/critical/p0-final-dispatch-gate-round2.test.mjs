@@ -28,6 +28,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+// Launch condition 7: the AGNTEI supervisor heartbeat gate on every automated send path and the manual Inbox
+// thread lock run as part of the p0-dispatch-gate suite (the suite's file list lives in apps/api/package.json).
+import "./agntei-supervisor-gate.test.mjs";
 
 import { dispatchSellerQueueRow } from "@/lib/domain/communications/dispatch-seller-queue-row.js";
 import {

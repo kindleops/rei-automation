@@ -90,6 +90,8 @@ const ACTION_GATEWAY = M('PROPOSED_20261019160000_action_gateway.sql')
 const ACTION_GATEWAY_BASELINE = 'mcp/leadcommand-action-mcp/migrations/test/action_gateway_baseline.sql'
 // Roles are CLUSTER-global (see LC_MCP_ROLE_RESET): drop a leftover lc_action_gateway before each entry's setup.
 const ACTION_ROLE_RESET = { name: 'drop a leftover lc_action_gateway role (cluster-global; disposable cluster only)', sql: 'drop role if exists lc_action_gateway;' }
+// launch condition 7: the AGNTEI supervisor's role is cluster-global too
+const AGNTEI_SUPERVISOR_ROLE_RESET = { name: 'drop a leftover lc_agntei_supervisor role (cluster-global; disposable cluster only)', sql: 'drop role if exists lc_agntei_supervisor;' }
 // OPTIONAL link #27 (separately approved; after #26): the Action Gateway Tier-2 domain writers + the composable
 // extension registry (docs/ACTION-MCP.md §8). Its baseline carries the live campaign lifecycle writer
 // (campaign_transition_status + its edge seed, verbatim) and the columns the T2 snapshots read.
@@ -809,6 +811,22 @@ const BASE_TESTS = [
     posttest: [M('PROPOSED_20261022110000_workforce_agntei_posttest.sql')],
     rollback: [M('PROPOSED_20261022110000_workforce_agntei_rollback.sql')],
     rollbackPosttest: [M('PROPOSED_20261022110000_workforce_agntei_rollback_posttest.sql')],
+  },
+  // ── Launch condition 7, LeadCommand lane: the AGNTEI independent supervisor's role lc_agntei_supervisor and its four
+  // contract functions (recent outbound, beat, halt, lock thread) + the two service_role gate reads. STANDALONE: needs
+  // only system_control, the live send_queue / message_events shape and sms_suppression_list.
+  {
+    id: 'agntei_supervisor_leadcommand',
+    setup: [AGNTEI_SUPERVISOR_ROLE_RESET, SHIM, SEND_QUEUE_BASELINE,
+      { name: 'public.system_control + public.sms_suppression_list (supervisor fixture)',
+        sql: `create table if not exists public.system_control (key text primary key, value text, updated_at timestamptz default now());
+              create table if not exists public.sms_suppression_list (id uuid primary key default gen_random_uuid(), phone_e164 text, is_active boolean, suppression_reason text, created_at timestamptz default now());` }],
+    pretest: M('PROPOSED_20261128120000_agntei_supervisor_leadcommand_pretest.sql'),
+    apply: [M('PROPOSED_20261128120000_agntei_supervisor_leadcommand.sql')],
+    verify: [M('PROPOSED_20261128120000_agntei_supervisor_leadcommand_verify.sql')],
+    posttest: [M('PROPOSED_20261128120000_agntei_supervisor_leadcommand_posttest.sql')],
+    rollback: [M('PROPOSED_20261128120000_agntei_supervisor_leadcommand_rollback.sql')],
+    rollbackPosttest: [M('PROPOSED_20261128120000_agntei_supervisor_leadcommand_rollback_posttest.sql')],
   },
 ]
 

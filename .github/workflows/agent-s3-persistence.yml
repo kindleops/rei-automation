@@ -159,6 +159,18 @@ jobs:
           node --experimental-strip-types --no-warnings=ExperimentalWarning --import ./tests/register-aliases.mjs
           --test --test-concurrency=1 tests/critical/action-gateway-agent-message-pg.test.mjs
 
+      # Launch condition 7 (LeadCommand lane): the AGNTEI supervisor's pg suite (role grants, the four contract
+      # functions, the rollback round-trip) runs in the agent-*.test.mjs glob above
+      # (tests/critical/agent-supervisor-leadcommand-pg.test.mjs). The send-path gate unit suite and the born-off
+      # registry run here explicitly, since neither name matches that glob.
+      - name: AGNTEI supervisor send-path gate (unit) + born-off registry
+        working-directory: apps/api
+        run: >-
+          NODE_ENV=test PODIO_CLIENT_ID=test PODIO_CLIENT_SECRET=test PODIO_USERNAME=test PODIO_PASSWORD=test
+          INTERNAL_API_SECRET=test BUYER_WEBHOOK_SECRET=test OPS_DASHBOARD_SECRET=test APP_BASE_URL=http://localhost:3000
+          node --experimental-strip-types --no-warnings=ExperimentalWarning --import ./tests/register-aliases.mjs
+          --test --test-concurrency=1 tests/critical/agntei-supervisor-gate.test.mjs tests/critical/rc-8.5.21-born-off.test.mjs
+
       - name: Action MCP protocol test
         working-directory: mcp/leadcommand-action-mcp
         run: |

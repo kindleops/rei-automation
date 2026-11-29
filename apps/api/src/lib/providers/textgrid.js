@@ -26,6 +26,11 @@ import {
 import { classifyTextGridProviderError } from "@/lib/domain/messaging/textgrid-provider-error-classifier.js";
 import { classifyNetworkFailurePhase } from "@/lib/domain/messaging/transport-failure-phase.js";
 import { appliesBlankGreetingRule } from "@/lib/domain/messaging/transport-content-rules.js";
+import {
+  checkSupervisorHeartbeat,
+  checkSupervisorThreadLock,
+  supervisorThreadKeys,
+} from "@/lib/domain/supervisor/agntei-supervisor-gate.js";
 
 // Pre-send content guard patterns. domain/messaging/transport-content-rules.js carries the SAME literals (asserted equal
 // by tests/critical/agent-text-unit.test.mjs): the agent-text validator applies them at request time, so an agent's text
@@ -489,6 +494,9 @@ export async function sendTextgridSMS({
   // verdict-shaped object from anywhere else, and every metadata/source
   // string, is automation and meets the automation brake.
   send_authority = null,
+  // Test seam for the AGNTEI supervisor checks ({ readStatus, readLock, env, now }).
+  // Production passes nothing: the checks read the database fresh.
+  supervisor = null,
 }) {
   const send_metadata = { ...objectMetadata(metadata) };
   const send_context = {
@@ -522,6 +530,56 @@ export async function sendTextgridSMS({
         "global_send_shutdown_active",
         "sendTextgridSMS: global_send_shutdown_active - send blocked by global send shutdown",
         { to, from, body }
+      );
+    }
+  }
+
+  // ── AGNTEI INDEPENDENT SUPERVISOR (launch condition 7), at the last hop ──
+  // Every send that is not an authenticated operator's manual Inbox send (a
+  // verdict manual-send-authority.js issued) is AUTOMATED and needs a fresh,
+  // signed, ok supervisor heartbeat: queue runner, campaign dispatch, agent
+  // texts, replays, buyer blasts, verification and scoped canaries alike. The
+  // manual Inbox send is not held by the heartbeat but refuses on a thread the
+  // supervisor locked. Both are read fresh; a failed read refuses. Outside the
+  // test runtime this applies whether or not Supabase is configured (no
+  // database = no heartbeat = refused).
+  if (manual_operator_authority) {
+    const lock = await checkSupervisorThreadLock(
+      supervisorThreadKeys(send_metadata.thread_key, to, normalizePhone(to)),
+      { ...(supervisor || {}), ...(supabaseClient ? { supabase: supabaseClient } : {}) }
+    );
+    if (!lock.ok) {
+      info("send.blocked_supervisor_thread_lock", {
+        reason: lock.reason,
+        lock_id: lock.lock_id ?? null,
+        client_reference_id,
+        operator_id: send_metadata.operator_id || null,
+      });
+      throw localRefusal(
+        lock.reason,
+        `sendTextgridSMS: ${lock.reason} - the AGNTEI supervisor locked this thread`,
+        { to, from, body, supervisor_lock_id: lock.lock_id ?? null }
+      );
+    }
+  } else {
+    const heartbeat = await checkSupervisorHeartbeat({
+      ...(supervisor || {}),
+      ...(supabaseClient ? { supabase: supabaseClient } : {}),
+      action: "sendTextgridSMS",
+    });
+    if (!heartbeat.ok) {
+      info("send.blocked_supervisor_heartbeat", {
+        reason: heartbeat.reason,
+        detail: heartbeat.detail ?? null,
+        age_ms: heartbeat.age_ms ?? null,
+        client_reference_id,
+        source: send_context.source,
+        send_source: send_context.send_source,
+      });
+      throw localRefusal(
+        heartbeat.reason,
+        `sendTextgridSMS: ${heartbeat.reason} - automated send held until the AGNTEI supervisor heartbeat is fresh, signed and ok`,
+        { to, from, body, supervisor_detail: heartbeat.detail ?? null }
       );
     }
   }
