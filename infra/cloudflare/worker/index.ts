@@ -144,6 +144,16 @@ export class ApiContainer extends Container<Env> {
         ? { INTERNAL_API_SECRET: env.INTERNAL_API_SECRET }
         : {}),
 
+      // Prominent Cash Offer seller intake. The container route
+      // /api/internal/acquisition/intake verifies this secret and fails closed
+      // (500 intake_auth_not_configured) when it is absent, so without this
+      // forward no website seller submission can reach LeadCommand. Verifier
+      // only: it grants no outbound capability, and the intake RPC creates
+      // needs_review opportunities with automation inactive.
+      ...(env.PROMINENT_INTAKE_SHARED_SECRET
+        ? { PROMINENT_INTAKE_SHARED_SECRET: env.PROMINENT_INTAKE_SHARED_SECRET }
+        : {}),
+
       // Inbound webhook SIGNATURE VERIFICATION only. This is a verifier, not a
       // transport: it lets the container reject forged inbound callbacks. It
       // cannot originate anything. TEXTGRID_ACCOUNT_SID / TEXTGRID_AUTH_TOKEN
@@ -342,6 +352,7 @@ interface Env {
    */
   OPS_ALLOWED_USER_IDS?: string;
   INTERNAL_API_SECRET?: string;
+  PROMINENT_INTAKE_SHARED_SECRET?: string;
   TEXTGRID_WEBHOOK_SECRET?: string;
   TEXTGRID_ACCOUNT_SID?: string;
   TEXTGRID_AUTH_TOKEN?: string;
