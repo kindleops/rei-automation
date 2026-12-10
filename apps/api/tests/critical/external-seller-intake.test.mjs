@@ -177,16 +177,26 @@ test('public intake route maps canonical persistence failure to honest 503', asy
   assert.equal(payload.error, 'intake_unavailable');
 });
 
-test('migration makes idempotency atomic and contains no outbound queue or messaging write', () => {
-  const migration = fs.readFileSync(new URL('../../supabase/migrations/20260908082307_external_seller_intake.sql', import.meta.url), 'utf8');
-  assert.match(migration, /UNIQUE \(source_application, idempotency_key\)/);
-  assert.match(migration, /pg_advisory_xact_lock/);
-  assert.match(migration, /automation_state, automation_status/);
-  assert.match(migration, /primary_property_id = p_property_id/);
-  assert.match(migration, /source_application, source_channel/);
-  assert.match(migration, /contact_requested/);
-  assert.doesNotMatch(migration, /INSERT INTO public\.(send_queue|message_events)/);
-  assert.doesNotMatch(migration, /acquisition_contacts/);
+test('intake schema (as applied, 20260908082307) and its correction keep idempotency atomic and write no outbound queue or message', () => {
+  // The schema was applied out of band; the production-shaped fixture carries it verbatim.
+  const applied = fs.readFileSync(new URL('../../../../scripts/db/fixtures/external_seller_intake_live_baseline.sql', import.meta.url), 'utf8');
+  const fix = fs.readFileSync(new URL('../../../../supabase/migrations/PROPOSED_20261210090000_external_seller_intake_thread_columns.sql', import.meta.url), 'utf8');
+  const code = (sql) => sql.split('\n').filter((l) => !/^\s*--/.test(l)).join('\n');
+  for (const migration of [code(applied), code(fix)]) {
+    assert.match(migration, /pg_advisory_xact_lock/);
+    assert.match(migration, /automation_state, automation_status/);
+    assert.match(migration, /primary_property_id = p_property_id/);
+    assert.match(migration, /source_application, source_channel/);
+    assert.match(migration, /contact_requested/);
+    assert.match(migration, /'needs_review', 'active', 'new', 'not_queued',\s+'not_enrolled', 'normal', 'inactive'/);
+    assert.doesNotMatch(migration, /INSERT INTO public\.(send_queue|message_events|email_queue)/i);
+    assert.doesNotMatch(migration, /acquisition_contacts/);
+    assert.doesNotMatch(migration, /SECURITY DEFINER/i);
+  }
+  assert.match(applied, /UNIQUE \(source_application, idempotency_key\)/);
+  // production's inbox_thread_state has no manual_review, needs_review or unread_count column
+  const fn = fix.slice(fix.indexOf('CREATE OR REPLACE FUNCTION'));
+  assert.doesNotMatch(fn, /manual_review|needs_review,\s|unread_count/);
 });
 
 test('worker forwards PROMINENT_INTAKE_SHARED_SECRET by name, conditionally, and routes the intake path without the session gate', async () => {

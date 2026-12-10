@@ -126,6 +126,18 @@ const SEND_QUEUE_DELIVERED_AT = {
 }
 
 const BASE_TESTS = [
+  // Prominent Cash Offer intake (2026-12-10): production's applied intake RPC names three
+  // inbox_thread_state columns production lacks; the fixture is production-shaped and carries the
+  // function exactly as applied (20260908082307), so the posttest proves the corrected function.
+  {
+    id: 'external_seller_intake_thread_columns',
+    setup: [SHIM, 'scripts/db/fixtures/external_seller_intake_live_baseline.sql'],
+    pretest: T('PROPOSED_20261210090000_external_seller_intake_thread_columns_pretest.sql'),
+    apply: [M('PROPOSED_20261210090000_external_seller_intake_thread_columns.sql')],
+    verify: [T('PROPOSED_20261210090000_external_seller_intake_thread_columns_verify.sql')],
+    posttest: [T('PROPOSED_20261210090000_external_seller_intake_thread_columns_posttest.sql')],
+    rollback: [R('PROPOSED_20261210090000_external_seller_intake_thread_columns_ROLLBACK.sql')],
+  },
   {
     id: 'agent_s3_persistence',
     setup: [SHIM, DURABILITY],
