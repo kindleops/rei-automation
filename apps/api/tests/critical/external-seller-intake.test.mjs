@@ -216,3 +216,17 @@ test('worker forwards PROMINENT_INTAKE_SHARED_SECRET by name, conditionally, and
   assert.ok(!prefixes.includes('/api/internal/acquisition'), 'intake is not behind the operator session gate');
   assert.ok(!prefixes.includes('"/api/internal/"'), 'no prefix swallows every internal route');
 });
+
+test('consent keeps the scope evidence: marketing_opt_in is false unless true, disclosures are kept', () => {
+  const base = input();
+  const withScope = normalizeExternalSellerIntake({
+    ...base,
+    consent: { ...base.consent, marketing_opt_in: false, disclosures: [{ key: 'intake-contact', scope: 'transactional', version: '2026-10-21', control: 'submit', accepted: true }] },
+  }, { now: NOW });
+  assert.equal(withScope.ok, true);
+  assert.equal(withScope.intake.consent.marketing_opt_in, false);
+  assert.deepEqual(withScope.intake.consent.disclosures, [{ key: 'intake-contact', scope: 'transactional', version: '2026-10-21', accepted: true }]);
+  const absent = normalizeExternalSellerIntake({ ...base, consent: { ...base.consent, marketing_opt_in: 'yes' } }, { now: NOW });
+  assert.equal(absent.intake.consent.marketing_opt_in, false, 'only a literal true is opt-in');
+  assert.deepEqual(absent.intake.consent.disclosures, []);
+});

@@ -157,6 +157,18 @@ export function normalizeExternalSellerIntake(input = {}, { now = new Date() } =
       captured_at: consentCapturedAt,
       policy_version: optional(consent.policy_version, 80),
       disclosure_version: optional(consent.disclosure_version, 80),
+      // Inbound seller request, not marketing consent: keep the scope evidence so no campaign or
+      // marketing workflow can treat the seller as opted in. Absent or anything but true is false.
+      marketing_opt_in: consent.marketing_opt_in === true,
+      disclosures: (Array.isArray(consent.disclosures) ? consent.disclosures : [])
+        .filter((d) => d && typeof d === 'object' && !Array.isArray(d))
+        .slice(0, 10)
+        .map((d) => ({
+          key: optional(d.key, 80),
+          scope: optional(d.scope, 40),
+          version: optional(d.version, 40),
+          accepted: d.accepted === true,
+        })),
     },
     client_metadata: {
       submitted_at: submittedAt,
