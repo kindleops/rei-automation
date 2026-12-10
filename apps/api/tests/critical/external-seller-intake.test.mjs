@@ -188,3 +188,21 @@ test('migration makes idempotency atomic and contains no outbound queue or messa
   assert.doesNotMatch(migration, /INSERT INTO public\.(send_queue|message_events)/);
   assert.doesNotMatch(migration, /acquisition_contacts/);
 });
+
+test('worker forwards PROMINENT_INTAKE_SHARED_SECRET by name, conditionally, and routes the intake path without the session gate', async () => {
+  const path = await import('node:path');
+  const repo = path.resolve(import.meta.dirname, '../../../..');
+  const worker = fs.readFileSync(path.join(repo, 'infra/cloudflare/worker/index.ts'), 'utf8');
+  // forwarded from the Worker's own env, only when it holds the secret, never as a literal
+  assert.match(worker, /\.\.\.\(env\.PROMINENT_INTAKE_SHARED_SECRET\s*\?\s*\{ PROMINENT_INTAKE_SHARED_SECRET: env\.PROMINENT_INTAKE_SHARED_SECRET \}\s*:\s*\{\}\)/);
+  assert.match(worker, /PROMINENT_INTAKE_SHARED_SECRET\?: string;/);
+  assert.doesNotMatch(worker, /PROMINENT_INTAKE_SHARED_SECRET\s*[:=]\s*["'`]/, 'no value in source');
+  // the forward sits inside the explicit envVars allowlist, not a spread of env
+  const envVars = worker.slice(worker.indexOf('this.envVars = {'), worker.indexOf('interface Env'));
+  assert.ok(envVars.includes('PROMINENT_INTAKE_SHARED_SECRET'), 'forward is inside the envVars allowlist');
+  assert.doesNotMatch(envVars, /\.\.\.env\b(?!\.)/, 'env is never spread wholesale');
+  // the intake path is not a browser path, so the worker neither strips its header nor demands a session
+  const prefixes = /const BROWSER_API_PREFIXES = \[([^\]]+)\]/.exec(worker)[1];
+  assert.ok(!prefixes.includes('/api/internal/acquisition'), 'intake is not behind the operator session gate');
+  assert.ok(!prefixes.includes('"/api/internal/"'), 'no prefix swallows every internal route');
+});
