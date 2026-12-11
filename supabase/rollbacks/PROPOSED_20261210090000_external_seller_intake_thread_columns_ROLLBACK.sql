@@ -1,6 +1,13 @@
 -- ROLLBACK for PROPOSED_20261210090000_external_seller_intake_thread_columns.sql: restores the definition applied in production on 2026-09-08
 -- (version 20260908082307), body verbatim. That definition fails for every new seller (see the
 -- migration's header); use only to return to the exact prior state.
+--
+-- The correction was applied in production on 2026-12-11 (version 20261211100408). In production, this
+-- file is NOT the first response to an incident: it restores a known-broken function and stops all new
+-- intake. If the corrected function misbehaves, first stop traffic (website INTAKE_LEADCOMMAND_FORWARD=off,
+-- or remove LeadCommand's PROMINENT_INTAKE_SHARED_SECRET so the route fails closed; the website keeps
+-- every request and retries it), then ship a forward correction tested by the same migration test. Run
+-- this file in production only on the owner's explicit decision to return to the exact prior state.
 BEGIN;
 
 CREATE OR REPLACE FUNCTION public.ingest_external_seller_intake(

@@ -28,4 +28,33 @@ The intake schema was applied to production out of band (`supabase_migrations.sc
 
 Read-only inspection of production on 2026-12-10 found that the applied `ingest_external_seller_intake` cannot accept a new seller. Its first-thread insert names three `inbox_thread_state` columns production does not have (`manual_review`, `needs_review`, `unread_count`), and its VALUES list has one entry more than its column list (30 columns, 31 values). PL/pgSQL plans that statement only when it runs, so the function was created cleanly, but every intake for a phone with no inbox thread raises and rolls back. `external_seller_intake_submissions` has never held a row.
 
-`supabase/migrations/PROPOSED_20261210090000_external_seller_intake_thread_columns.sql` corrects only that insert (27 columns, 27 values); signature, behaviour and grants are unchanged. It is tested by `node scripts/db/run-migration-test.mjs --id external_seller_intake_thread_columns` (pretest, apply, verify, posttest, rollback to the applied definition, re-apply). It must be applied to production **before** the intake route takes traffic. Until then the route answers 503 for a new seller and stores nothing.
+`supabase/migrations/PROPOSED_20261210090000_external_seller_intake_thread_columns.sql` corrects only that insert (27 columns, 27 values); signature, behaviour and grants are unchanged. It is tested by `node scripts/db/run-migration-test.mjs --id external_seller_intake_thread_columns` (pretest, apply, verify, posttest, rollback to the applied definition, re-apply). It must be applied to production **before** the intake route takes traffic; it was applied on 2026-12-11 (next section). Before that, the route answered 503 for a new seller and stored nothing.
+
+## Applied in production (2026-12-11)
+
+The correction was applied on 2026-12-11 at 10:04:08Z, with the owner's approval, through Supabase MCP `apply_migration`. Production history records it as version `20261211100408`, name `external_seller_intake_thread_columns`. The stored statement is `PROPOSED_20261210090000_external_seller_intake_thread_columns.sql` byte for byte, without the file's final newline (sha256 `17d4b562f8f9089d9a1061dea45b527c66a09ea8b35cd8a204720eb8fa8f0c64`). Do not apply it again. A re-apply would change nothing (`CREATE OR REPLACE`), but it would add a second history row.
+
+Before the apply (read-only):
+- The live body was the 2026-09-08 body (md5 of `prosrc` `b040a50036384463175d2ea89fe485cf`, 7475 characters), identical to the rollback file's.
+- Signature, owner `postgres`, not SECURITY DEFINER, `search_path=public, pg_temp`, EXECUTE for `postgres` and `service_role` only.
+- All 27 columns the corrected insert writes exist. The only NOT NULL column without a default (`thread_key`) is supplied.
+- The only caller is `external-seller-intake-service.js` (same signature). No view or function depends on it, and the production line at `681f062f` does not call it.
+
+After the apply:
+- Body md5 `566a44f4798a6a15ce36370760289a45` (7418 characters), with no reference to the three missing columns.
+- Owner, ACL, security, `search_path`, volatility and return type are unchanged, and there is one overload.
+- Row counts are unchanged (submissions 0, opportunities 1294, threads 20534, opportunity history 7207).
+
+A functional check ran in production as `service_role`, inside a transaction that always rolls back. It used a reserved synthetic 555 number. Nothing persisted, and the counts were re-checked afterwards.
+
+| Case | Result |
+|---|---|
+| New seller | One opportunity: `needs_review` / `not_queued` / `not_enrolled` / automation `inactive`, `stage_entered_at` equal to the submitted time. One thread: automation inactive, bucket `needs_review`. One history row. `communication_queued` and `message_sent` false. Consent and attribution stored as sent. |
+| Same key, same payload | Idempotent replay, same lead. |
+| Same key, changed payload | 409 `idempotency_key_reused_with_different_payload`. |
+| New key, same seller and property | `matched_existing`, same lead, no new thread. The opportunity's attribution and consent are unchanged. |
+| Totals for the number | 1 opportunity, 2 submissions. |
+
+Rollback: the rollback file restores the 2026-09-08 definition, which fails for every new seller. It stays as the tested proof that the change can be reversed (the migration test runs it on the fixture). It is not the production response to an incident; see its header. If the corrected function misbehaves:
+1. Stop traffic: set the website's `INTAKE_LEADCOMMAND_FORWARD=off`, or remove `PROMINENT_INTAKE_SHARED_SECRET` so the route fails closed. The website keeps every request and retries it.
+2. Ship a forward correction, tested by the same migration test.
