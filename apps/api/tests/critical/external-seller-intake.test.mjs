@@ -230,3 +230,87 @@ test('consent keeps the scope evidence: marketing_opt_in is false unless true, d
   assert.equal(absent.intake.consent.marketing_opt_in, false, 'only a literal true is opt-in');
   assert.deepEqual(absent.intake.consent.disclosures, []);
 });
+
+// Review of PR #128 (2026-12-12): the findings below each get a test.
+
+test('route bounds the original body bytes, not the re-serialized JSON (whitespace padding, no Content-Length)', async () => {
+  const deps = {
+    expectedSecret: 'test-secret',
+    logger: { warn() {}, error() {}, info() {} },
+    ingestExternalSellerIntake: async () => ({ ok: true, submission_id: 's-1', lead_id: 'l-1', matched_existing: false }),
+  };
+  const padded = new Request('https://intake.test/api/internal/acquisition/intake', {
+    method: 'POST',
+    headers: { 'x-prominent-intake-secret': 'test-secret', 'content-type': 'application/json' },
+    body: JSON.stringify(input()) + ' '.repeat(40_000),
+  });
+  assert.equal(padded.headers.get('content-length'), null, 'no Content-Length to reject early');
+  const tooLarge = await handleExternalSellerIntakeRequest(padded, deps);
+  assert.equal(tooLarge.status, 413);
+
+  const normal = new Request('https://intake.test/api/internal/acquisition/intake', {
+    method: 'POST',
+    headers: { 'x-prominent-intake-secret': 'test-secret', 'content-type': 'application/json' },
+    body: JSON.stringify(input()),
+  });
+  assert.equal((await handleExternalSellerIntakeRequest(normal, deps)).status, 200);
+
+  const broken = new Request('https://intake.test/api/internal/acquisition/intake', {
+    method: 'POST',
+    headers: { 'x-prominent-intake-secret': 'test-secret' },
+    body: '{"not json',
+  });
+  assert.equal((await handleExternalSellerIntakeRequest(broken, deps)).status, 400);
+});
+
+test('object-valued text fields fail validation (422 path) instead of throwing', async () => {
+  const base = input();
+  const odd = normalizeExternalSellerIntake({ ...base, seller: { ...base.seller, name: { toString: null }, phone: { toString: null } } }, { now: NOW });
+  assert.equal(odd.ok, false);
+  assert.ok(odd.errors.includes('invalid_seller_name'));
+  assert.ok(odd.errors.includes('invalid_seller_phone'));
+  const response = await handleExternalSellerIntakeRequest(request({ ...base, seller: { ...base.seller, name: { toString: null } } }, { 'x-prominent-intake-secret': 'test-secret' }), {
+    expectedSecret: 'test-secret',
+    logger: { warn() {}, error() {}, info() {} },
+    ingestExternalSellerIntake: async () => { throw new Error('must not write'); },
+  });
+  assert.equal(response.status, 422);
+});
+
+test('seller phone must be E.164 after normalization; formatted 10-digit US numbers still pass', () => {
+  const base = input();
+  for (const phone of ['+1234567890123456', '0044 20 7946 0000 1234', '12345']) {
+    const r = normalizeExternalSellerIntake({ ...base, seller: { ...base.seller, phone } }, { now: NOW });
+    assert.equal(r.ok, false, phone);
+    assert.ok(r.errors.includes('invalid_seller_phone'), phone);
+  }
+  for (const [phone, expected] of [['(512) 555-0123', '+15125550123'], ['512.555.0123', '+15125550123'], ['+1 416 555 0123', '+14165550123']]) {
+    const r = normalizeExternalSellerIntake({ ...base, seller: { ...base.seller, phone } }, { now: NOW });
+    assert.equal(r.ok, true, phone);
+    assert.equal(r.intake.seller_phone, expected);
+  }
+});
+
+test('a receipt time generated for a request without client.submitted_at stays out of the idempotency hash', () => {
+  const base = input();
+  const { client, ...noClientTime } = base;
+  const first = normalizeExternalSellerIntake({ ...noClientTime, client: { user_agent_class: 'test' } }, { now: NOW });
+  const retry = normalizeExternalSellerIntake({ ...noClientTime, client: { user_agent_class: 'test' } }, { now: new Date(NOW.getTime() + 60_000) });
+  assert.equal(first.ok, true);
+  assert.equal(first.intake.payload_hash, retry.intake.payload_hash, 'an identical retry is a replay, not a 409');
+  assert.notEqual(first.intake.client_metadata.submitted_at, retry.intake.client_metadata.submitted_at, 'the receipt time is still stored');
+  // a supplied time is part of the hash, so a changed one is a different payload
+  const supplied = normalizeExternalSellerIntake(base, { now: NOW });
+  const changed = normalizeExternalSellerIntake({ ...base, client: { ...base.client, submitted_at: '2026-08-31T15:05:00.000Z' } }, { now: NOW });
+  assert.notEqual(supplied.intake.payload_hash, changed.intake.payload_hash);
+});
+
+test('the duplicate-match key is the same whether the property resolves or not', async () => {
+  const keys = [];
+  const supabase = { rpc: async (name, params) => { keys.push([params.p_property_match_key, params.p_property_id]); return { data: { ok: true, submission_id: 's', lead_id: 'l' }, error: null }; } };
+  await ingestExternalSellerIntake(input(), { now: NOW, supabase, resolveProperty: async () => ({ status: 'NOT_FOUND' }) });
+  await ingestExternalSellerIntake(input({ idempotency_key: 'pco-test-key-0002' }), { now: NOW, supabase, resolveProperty: async () => ({ status: 'RESOLVED', property_id: 'property-test-1' }) });
+  assert.equal(keys[0][0], keys[1][0], 'a later resolution does not change the key, so the RPC matches the earlier submission');
+  assert.equal(keys[0][1], null);
+  assert.equal(keys[1][1], 'property-test-1', 'the resolved id is still passed for the opportunity and its fallback match');
+});

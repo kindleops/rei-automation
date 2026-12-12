@@ -56,5 +56,9 @@ A functional check ran in production as `service_role`, inside a transaction tha
 | Totals for the number | 1 opportunity, 2 submissions. |
 
 Rollback: the rollback file restores the 2026-09-08 definition, which fails for every new seller. It stays as the tested proof that the change can be reversed (the migration test runs it on the fixture). It is not the production response to an incident; see its header. If the corrected function misbehaves:
-1. Stop traffic: set the website's `INTAKE_LEADCOMMAND_FORWARD=off`, or remove `PROMINENT_INTAKE_SHARED_SECRET` so the route fails closed. The website keeps every request and retries it.
-2. Ship a forward correction, tested by the same migration test.
+1. Stop traffic at the edge, which takes effect at once:
+   - Cloudflare → zone `leadcommand.ai` → Security → WAF → Custom rules: block `http.host eq "ops.leadcommand.ai" and http.request.uri.path eq "/api/internal/acquisition/intake"`.
+   - Also set the website's `INTAKE_LEADCOMMAND_FORWARD=off`, so it stops sending. The website keeps every request and retries it once forwarding is back on.
+   - Removing `PROMINENT_INTAKE_SHARED_SECRET` is **not** a stop on its own. The Worker passes it to the container only when the container starts (`envVars`), and the route reads the container's `process.env`, so a warm container keeps accepting the old header until it restarts.
+2. Verify the stop: a POST to the route with a valid secret must be refused (403 from the rule). Check also that `external_seller_intake_submissions` gains no rows.
+3. Ship a forward correction, tested by the same migration test. Remove the rule only after it is verified.

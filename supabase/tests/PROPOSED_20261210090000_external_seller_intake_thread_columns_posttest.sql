@@ -8,6 +8,7 @@
 -- DISPOSABLE DATABASE ONLY (owner boundary 2026-10-15): never run against production.
 --   node scripts/db/run-migration-test.mjs --pg-bin <dir> --id external_seller_intake_thread_columns
 -- Expected last notice: "posttest(external_seller_intake_thread_columns): ALL OK (rolled back)".
+-- Every assertion is NULL-safe (IS DISTINCT FROM / IS NOT TRUE): a missing key or column fails it.
 \set ON_ERROR_STOP on
 begin;
 do $$
@@ -22,30 +23,39 @@ begin
       p_property_type => 'Single-family home', p_property_condition => 'Needs updates', p_seller_situation => 'Exploring my options',
       p_selling_timeline => 'ASAP', p_seller_note => 'synthetic fixture', p_attribution => '{"utm_source": "test", "landing_path": "/sell/"}'::jsonb,
       p_consent => '{"contact_requested": true, "marketing_opt_in": false}'::jsonb, p_client_metadata => '{"test": true}'::jsonb, p_submitted_at => '2026-11-20T15:04:05Z'::timestamptz);
-  if not (r->>'ok')::boolean or (r->>'idempotent_replay')::boolean or not (r->>'thread_created')::boolean
-     or (r->>'communication_queued')::boolean or (r->>'message_sent')::boolean or (r->>'matched_existing')::boolean then
+  if (r->>'ok')::boolean is not true or (r->>'idempotent_replay')::boolean is true or (r->>'thread_created')::boolean is not true
+     or (r->>'communication_queued')::boolean is distinct from false or (r->>'message_sent')::boolean is distinct from false
+     or (r->>'matched_existing')::boolean is true then
     raise exception 'assert A: new seller accepted, inert: %', r;
   end if;
   select * into o from public.acquisition_opportunities where id = (r->>'lead_id')::uuid;
-  if o.id is null or o.acquisition_stage <> 'needs_review' or o.opportunity_status <> 'active' or o.queue_state <> 'not_queued'
-     or o.workflow_state <> 'not_enrolled' or o.automation_state <> 'inactive' or o.source_application <> 'prominent_cash_offer'
-     or o.source_submission_id <> (r->>'submission_id')::uuid or o.stage_entered_at <> '2026-11-20T15:04:05Z'::timestamptz
-     or o.metadata->'attribution'->>'utm_source' <> 'test' or o.metadata->'consent'->>'contact_requested' <> 'true' then
-    raise exception 'assert A: opportunity inert, attributed, original time kept';
+  if o.id is null or o.acquisition_stage is distinct from 'needs_review' or o.opportunity_status is distinct from 'active'
+     or o.queue_state is distinct from 'not_queued' or o.workflow_state is distinct from 'not_enrolled'
+     or o.automation_state is distinct from 'inactive' or o.source_application is distinct from 'prominent_cash_offer'
+     or o.source_submission_id is distinct from (r->>'submission_id')::uuid
+     or o.stage_entered_at is distinct from '2026-11-20T15:04:05Z'::timestamptz
+     or o.metadata->'attribution'->>'utm_source' is distinct from 'test'
+     or o.metadata->'consent'->>'contact_requested' is distinct from 'true'
+     or o.metadata->'consent'->>'marketing_opt_in' is distinct from 'false' then
+    raise exception 'assert A: opportunity inert, attributed, consent kept, original time kept';
   end if;
   select * into t from public.inbox_thread_state where thread_key = '+15125550101';
-  if t.id is null or t.automation_state <> 'inactive' or t.automation_status <> 'inactive' or t.inbox_bucket <> 'needs_review'
-     or t.contactability_status <> 'contactable' or t.is_suppressed or t.source_submission_id <> (r->>'submission_id')::uuid then
+  if t.id is null or t.automation_state is distinct from 'inactive' or t.automation_status is distinct from 'inactive'
+     or t.inbox_bucket is distinct from 'needs_review' or t.contactability_status is distinct from 'contactable'
+     or t.is_suppressed is distinct from false or t.source_submission_id is distinct from (r->>'submission_id')::uuid then
     raise exception 'assert A: thread inert in needs_review';
   end if;
-  if (select created_at from public.external_seller_intake_submissions where id = (r->>'submission_id')::uuid) <> '2026-11-20T15:04:05Z'::timestamptz then
+  if (select created_at from public.external_seller_intake_submissions where id = (r->>'submission_id')::uuid) is distinct from '2026-11-20T15:04:05Z'::timestamptz then
     raise exception 'assert A: the submission keeps the original time';
   end if;
   if (select count(*) from public.acquisition_opportunity_history where opportunity_id = o.id and event_type = 'external_seller_intake_received') <> 1 then
     raise exception 'assert A: one history row';
   end if;
-  if (select count(*) from lc_sync.record_changes where entity_id in (o.id, t.id)) = 0 then
-    raise exception 'assert A: the record-sync feed sees the new opportunity and thread';
+  if not exists (select 1 from lc_sync.record_changes where entity_id = o.id) then
+    raise exception 'assert A: the record-sync feed sees the new opportunity';
+  end if;
+  if not exists (select 1 from lc_sync.record_changes where entity_id = t.id) then
+    raise exception 'assert A: the record-sync feed sees the new thread';
   end if;
 
   -- B. replay: same key, same payload
@@ -57,7 +67,8 @@ begin
       p_property_type => 'Single-family home', p_property_condition => 'Needs updates', p_seller_situation => 'Exploring my options',
       p_selling_timeline => 'ASAP', p_seller_note => 'synthetic fixture', p_attribution => '{"utm_source": "test", "landing_path": "/sell/"}'::jsonb,
       p_consent => '{"contact_requested": true, "marketing_opt_in": false}'::jsonb, p_client_metadata => '{"test": true}'::jsonb, p_submitted_at => '2026-11-20T15:04:05Z'::timestamptz);
-  if not (r2->>'idempotent_replay')::boolean or r2->>'lead_id' <> r->>'lead_id' or r2->>'submission_id' <> r->>'submission_id' then
+  if (r2->>'idempotent_replay')::boolean is not true or r2->>'lead_id' is distinct from r->>'lead_id'
+     or r2->>'submission_id' is distinct from r->>'submission_id' then
     raise exception 'assert B: replay returns the original result: %', r2;
   end if;
   if (select count(*) from public.acquisition_opportunities) <> 1 or (select count(*) from public.external_seller_intake_submissions) <> 1 then
@@ -73,7 +84,8 @@ begin
       p_property_type => 'Single-family home', p_property_condition => 'Needs updates', p_seller_situation => 'Exploring my options',
       p_selling_timeline => 'ASAP', p_seller_note => 'synthetic fixture', p_attribution => '{"utm_source": "test", "landing_path": "/sell/"}'::jsonb,
       p_consent => '{"contact_requested": true, "marketing_opt_in": false}'::jsonb, p_client_metadata => '{"test": true}'::jsonb, p_submitted_at => '2026-11-20T15:04:05Z'::timestamptz);
-  if (r3->>'ok')::boolean or (r3->>'status')::int <> 409 or r3->>'failure_code' <> 'idempotency_key_reused_with_different_payload' then
+  if (r3->>'ok')::boolean is distinct from false or (r3->>'status')::int is distinct from 409
+     or r3->>'failure_code' is distinct from 'idempotency_key_reused_with_different_payload' then
     raise exception 'assert C: reused key refused with 409: %', r3;
   end if;
 
@@ -86,7 +98,8 @@ begin
       p_property_type => 'Single-family home', p_property_condition => 'Needs updates', p_seller_situation => 'Exploring my options',
       p_selling_timeline => 'ASAP', p_seller_note => 'synthetic fixture', p_attribution => '{"utm_source": "test", "landing_path": "/sell/"}'::jsonb,
       p_consent => '{"contact_requested": true, "marketing_opt_in": false}'::jsonb, p_client_metadata => '{"test": true}'::jsonb, p_submitted_at => '2026-11-20T15:04:05Z'::timestamptz);
-  if not (r4->>'ok')::boolean or not (r4->>'matched_existing')::boolean or r4->>'lead_id' <> r->>'lead_id' or (r4->>'thread_created')::boolean then
+  if (r4->>'ok')::boolean is not true or (r4->>'matched_existing')::boolean is not true
+     or r4->>'lead_id' is distinct from r->>'lead_id' or (r4->>'thread_created')::boolean is true then
     raise exception 'assert D: duplicate submission matches the first opportunity: %', r4;
   end if;
   if (select count(*) from public.acquisition_opportunities) <> 1 or (select count(*) from public.inbox_thread_state) <> 1 then
@@ -104,11 +117,11 @@ begin
       p_property_type => 'Single-family home', p_property_condition => 'Needs updates', p_seller_situation => 'Exploring my options',
       p_selling_timeline => 'ASAP', p_seller_note => 'synthetic fixture', p_attribution => '{"utm_source": "test", "landing_path": "/sell/"}'::jsonb,
       p_consent => '{"contact_requested": false}'::jsonb, p_client_metadata => '{"test": true}'::jsonb, p_submitted_at => '2026-11-20T15:04:05Z'::timestamptz);
-  if not (r5->>'ok')::boolean or (r5->>'thread_created')::boolean then
+  if (r5->>'ok')::boolean is not true or (r5->>'thread_created')::boolean is true then
     raise exception 'assert E: accepted without a new thread: %', r5;
   end if;
   select * into t from public.inbox_thread_state where id = v_existing;
-  if t.lifecycle_stage <> 'offer_interest' or t.automation_state <> 'paused' or t.source_submission_id is not null then
+  if t.lifecycle_stage is distinct from 'offer_interest' or t.automation_state is distinct from 'paused' or t.source_submission_id is not null then
     raise exception 'assert E: the existing thread is untouched';
   end if;
   if (select count(*) from public.acquisition_opportunities where primary_thread_key = '+15125550199' and automation_state = 'inactive') <> 1 then

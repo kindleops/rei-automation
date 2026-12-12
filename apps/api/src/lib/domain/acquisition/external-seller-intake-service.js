@@ -23,9 +23,17 @@ const ATTRIBUTION_KEYS = [
   'fbclid',
 ];
 
+// Scalars only: an object or array in a text field (for example {"toString": null}) is treated as absent,
+// so it fails validation with a 422 instead of throwing during string conversion.
 function clean(value) {
-  return String(value ?? '').trim();
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value).trim();
+  return '';
 }
+
+// E.164: a plus sign and 8 to 15 digits, the first not zero. normalizePhone keeps formatted 10-digit US
+// numbers (+1XXXXXXXXXX) and does not bound longer input, so the result is checked here.
+const E164 = /^\+[1-9]\d{7,14}$/;
 
 function optional(value, max = 500) {
   const result = clean(value);
@@ -109,8 +117,9 @@ export function normalizeExternalSellerIntake(input = {}, { now = new Date() } =
   const sellerDisplayName = clean(seller.name);
   if (sellerDisplayName.length < 2 || sellerDisplayName.length > 160) errors.push('invalid_seller_name');
 
-  const normalizedPhone = normalizePhone(seller.phone);
-  if (!isValidUsPhone(seller.phone) || !normalizedPhone) errors.push('invalid_seller_phone');
+  const phoneInput = clean(seller.phone);
+  const normalizedPhone = normalizePhone(phoneInput);
+  if (!isValidUsPhone(phoneInput) || !E164.test(normalizedPhone)) errors.push('invalid_seller_phone');
 
   const email = normalizeEmail(seller.email);
   if (email && (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) {
@@ -120,7 +129,10 @@ export function normalizeExternalSellerIntake(input = {}, { now = new Date() } =
   const address = clean(property.address);
   if (address.length < 8 || address.length > 240) errors.push('invalid_property_address');
 
-  const submittedAt = validateDate(input.client?.submitted_at) || now.toISOString();
+  // The hash covers what the caller sent. A receipt time generated here (no client.submitted_at) is stored but
+  // kept out of the hash, so an identical retry is a replay, not a 409.
+  const suppliedSubmittedAt = validateDate(input.client?.submitted_at);
+  const submittedAt = suppliedSubmittedAt || now.toISOString();
   const consentCapturedAt = validateDate(consent.captured_at);
   if (consent.contact_requested !== true) errors.push('contact_consent_required');
   if (!consentCapturedAt) errors.push('invalid_consent_timestamp');
@@ -182,7 +194,10 @@ export function normalizeExternalSellerIntake(input = {}, { now = new Date() } =
     errors: [],
     intake: {
       ...draft,
-      payload_hash: buildExternalIntakePayloadHash(draft),
+      payload_hash: buildExternalIntakePayloadHash({
+        ...draft,
+        client_metadata: { ...draft.client_metadata, submitted_at: suppliedSubmittedAt },
+      }),
     },
   };
 }
@@ -191,9 +206,12 @@ function db(deps = {}) {
   return deps.supabase ?? deps.supabaseClient ?? getDefaultSupabaseClient();
 }
 
-function propertyMatchKey({ propertyId, normalizedAddress }) {
-  const basis = propertyId ? `property:${propertyId}` : `address:${normalizedAddress}`;
-  return crypto.createHash('sha256').update(basis).digest('hex');
+// Always the normalized address, whether or not the property resolves. A key built from the resolved property
+// id would change when the same address first resolves NOT_FOUND and later RESOLVED, and the RPC would then
+// miss the earlier submission and open a second opportunity. Alternate spellings of one resolved property are
+// still matched by the RPC's fallback on primary_property_id.
+function propertyMatchKey({ normalizedAddress }) {
+  return crypto.createHash('sha256').update(`address:${normalizedAddress}`).digest('hex');
 }
 
 async function resolveProperty(intake, deps, client) {
@@ -235,7 +253,7 @@ export async function ingestExternalSellerIntake(input, deps = {}) {
     p_seller_phone: intake.seller_phone,
     p_seller_email: intake.seller_email,
     p_property_address: intake.property_address,
-    p_property_match_key: propertyMatchKey({ propertyId: resolved.property_id, normalizedAddress: intake.normalized_address }),
+    p_property_match_key: propertyMatchKey({ normalizedAddress: intake.normalized_address }),
     p_property_id: resolved.property_id,
     p_property_type: intake.property_type,
     p_property_condition: intake.property_condition,

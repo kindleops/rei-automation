@@ -4,10 +4,13 @@
 --
 -- The correction was applied in production on 2026-12-11 (version 20261211100408). In production, this
 -- file is NOT the first response to an incident: it restores a known-broken function and stops all new
--- intake. If the corrected function misbehaves, first stop traffic (website INTAKE_LEADCOMMAND_FORWARD=off,
--- or remove LeadCommand's PROMINENT_INTAKE_SHARED_SECRET so the route fails closed; the website keeps
--- every request and retries it), then ship a forward correction tested by the same migration test. Run
--- this file in production only on the owner's explicit decision to return to the exact prior state.
+-- intake. If the corrected function misbehaves, first stop traffic at the edge: a Cloudflare WAF custom rule on
+-- zone leadcommand.ai blocking ops.leadcommand.ai /api/internal/acquisition/intake, plus the website's
+-- INTAKE_LEADCOMMAND_FORWARD=off (the website keeps every request and retries it). Removing
+-- PROMINENT_INTAKE_SHARED_SECRET alone does not stop a warm container: the secret reaches the container only at
+-- start. Verify that an authenticated POST is refused, then ship a forward correction tested by the same
+-- migration test. Run this file in production only on the owner's explicit decision to return to the exact
+-- prior state.
 BEGIN;
 
 CREATE OR REPLACE FUNCTION public.ingest_external_seller_intake(

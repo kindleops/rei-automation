@@ -30,6 +30,36 @@ function safeErrorResponse(status, error, request_id) {
 }
 
 /**
+ * Reads the JSON body without buffering more than maxBytes of the original request. A body stream is read
+ * chunk by chunk and abandoned as soon as it passes the limit, whatever Content-Length says (or omits).
+ * Request doubles without a stream fall back to json(); the post-parse check below still bounds those.
+ */
+async function readJsonBodyWithin(request, maxBytes) {
+  const stream = request?.body;
+  if (!stream || typeof stream.getReader !== 'function') {
+    return { body: await request.json().catch(() => null) };
+  }
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      return { tooLarge: true };
+    }
+    chunks.push(Buffer.from(value));
+  }
+  try {
+    return { body: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
+  } catch {
+    return { body: null };
+  }
+}
+
+/**
  * Server-to-server Prominent seller intake. This route is intentionally under
  * an internal path and fails closed when its dedicated shared secret is absent.
  */
@@ -59,7 +89,15 @@ export async function handleExternalSellerIntakeRequest(request, deps = {}) {
     return safeErrorResponse(413, 'payload_too_large', requestId);
   }
 
-  const body = await request.json().catch(() => null);
+  const read = await readJsonBodyWithin(request, EXTERNAL_INTAKE_MAX_BYTES);
+  if (read.tooLarge) {
+    routeLogger.warn('external_seller_intake.rejected', {
+      request_id: requestId,
+      failure_code: 'payload_too_large',
+    });
+    return safeErrorResponse(413, 'payload_too_large', requestId);
+  }
+  const body = read.body;
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     routeLogger.warn('external_seller_intake.rejected', {
       request_id: requestId,
@@ -68,9 +106,8 @@ export async function handleExternalSellerIntakeRequest(request, deps = {}) {
     return safeErrorResponse(400, 'malformed_json_body', requestId);
   }
 
-  // Content-Length is optional and can be absent on streamed requests. Enforce
-  // the limit again after parsing so the boundary cannot be bypassed by a
-  // missing or inaccurate header.
+  // The original body is bounded above when the request has a body stream. This
+  // second check bounds request doubles without one.
   if (Buffer.byteLength(JSON.stringify(body), 'utf8') > EXTERNAL_INTAKE_MAX_BYTES) {
     routeLogger.warn('external_seller_intake.rejected', {
       request_id: requestId,
