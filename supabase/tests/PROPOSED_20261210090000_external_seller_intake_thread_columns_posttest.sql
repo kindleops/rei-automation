@@ -23,9 +23,9 @@ begin
       p_property_type => 'Single-family home', p_property_condition => 'Needs updates', p_seller_situation => 'Exploring my options',
       p_selling_timeline => 'ASAP', p_seller_note => 'synthetic fixture', p_attribution => '{"utm_source": "test", "landing_path": "/sell/"}'::jsonb,
       p_consent => '{"contact_requested": true, "marketing_opt_in": false}'::jsonb, p_client_metadata => '{"test": true}'::jsonb, p_submitted_at => '2026-11-20T15:04:05Z'::timestamptz);
-  if (r->>'ok')::boolean is not true or (r->>'idempotent_replay')::boolean is true or (r->>'thread_created')::boolean is not true
+  if (r->>'ok')::boolean is not true or (r->>'idempotent_replay')::boolean is distinct from false or (r->>'thread_created')::boolean is not true
      or (r->>'communication_queued')::boolean is distinct from false or (r->>'message_sent')::boolean is distinct from false
-     or (r->>'matched_existing')::boolean is true then
+     or (r->>'matched_existing')::boolean is distinct from false then
     raise exception 'assert A: new seller accepted, inert: %', r;
   end if;
   select * into o from public.acquisition_opportunities where id = (r->>'lead_id')::uuid;
@@ -99,7 +99,7 @@ begin
       p_selling_timeline => 'ASAP', p_seller_note => 'synthetic fixture', p_attribution => '{"utm_source": "test", "landing_path": "/sell/"}'::jsonb,
       p_consent => '{"contact_requested": true, "marketing_opt_in": false}'::jsonb, p_client_metadata => '{"test": true}'::jsonb, p_submitted_at => '2026-11-20T15:04:05Z'::timestamptz);
   if (r4->>'ok')::boolean is not true or (r4->>'matched_existing')::boolean is not true
-     or r4->>'lead_id' is distinct from r->>'lead_id' or (r4->>'thread_created')::boolean is true then
+     or r4->>'lead_id' is distinct from r->>'lead_id' or (r4->>'thread_created')::boolean is distinct from false then
     raise exception 'assert D: duplicate submission matches the first opportunity: %', r4;
   end if;
   if (select count(*) from public.acquisition_opportunities) <> 1 or (select count(*) from public.inbox_thread_state) <> 1 then
@@ -117,7 +117,7 @@ begin
       p_property_type => 'Single-family home', p_property_condition => 'Needs updates', p_seller_situation => 'Exploring my options',
       p_selling_timeline => 'ASAP', p_seller_note => 'synthetic fixture', p_attribution => '{"utm_source": "test", "landing_path": "/sell/"}'::jsonb,
       p_consent => '{"contact_requested": false}'::jsonb, p_client_metadata => '{"test": true}'::jsonb, p_submitted_at => '2026-11-20T15:04:05Z'::timestamptz);
-  if (r5->>'ok')::boolean is not true or (r5->>'thread_created')::boolean is true then
+  if (r5->>'ok')::boolean is not true or (r5->>'thread_created')::boolean is distinct from false then
     raise exception 'assert E: accepted without a new thread: %', r5;
   end if;
   select * into t from public.inbox_thread_state where id = v_existing;

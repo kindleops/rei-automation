@@ -35,6 +35,12 @@ function clean(value) {
 // numbers (+1XXXXXXXXXX) and does not bound longer input, so the result is checked here.
 const E164 = /^\+[1-9]\d{7,14}$/;
 
+// A field that is present but neither a scalar nor null is malformed, not absent: an optional field
+// sent as an object or array fails with a 422 instead of being dropped.
+function isMalformed(value) {
+  return value !== undefined && value !== null && typeof value === 'object';
+}
+
 function optional(value, max = 500) {
   const result = clean(value);
   if (!result) return null;
@@ -122,8 +128,11 @@ export function normalizeExternalSellerIntake(input = {}, { now = new Date() } =
   if (!isValidUsPhone(phoneInput) || !E164.test(normalizedPhone)) errors.push('invalid_seller_phone');
 
   const email = normalizeEmail(seller.email);
-  if (email && (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) {
+  if (isMalformed(seller.email) || (email && (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)))) {
     errors.push('invalid_seller_email');
+  }
+  if (['property_type', 'condition', 'situation', 'timeline', 'note'].some((field) => isMalformed(context[field]))) {
+    errors.push('invalid_property_context');
   }
 
   const address = clean(property.address);

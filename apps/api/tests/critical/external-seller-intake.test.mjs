@@ -275,6 +275,22 @@ test('object-valued text fields fail validation (422 path) instead of throwing',
     ingestExternalSellerIntake: async () => { throw new Error('must not write'); },
   });
   assert.equal(response.status, 422);
+
+  // Optional fields: present but malformed is rejected, not dropped; absent or null stays valid.
+  const badEmail = normalizeExternalSellerIntake({ ...base, seller: { ...base.seller, email: { address: 'x@example.test' } } }, { now: NOW });
+  assert.equal(badEmail.ok, false);
+  assert.deepEqual(badEmail.errors, ['invalid_seller_email']);
+  const badContext = normalizeExternalSellerIntake({ ...base, property: { ...base.property, context: { situation: ['probate'] } } }, { now: NOW });
+  assert.equal(badContext.ok, false);
+  assert.deepEqual(badContext.errors, ['invalid_property_context']);
+  const noEmail = normalizeExternalSellerIntake({ ...base, seller: { ...base.seller, email: null } }, { now: NOW });
+  assert.equal(noEmail.ok, true);
+  const emailResponse = await handleExternalSellerIntakeRequest(request({ ...base, seller: { ...base.seller, email: ['x@example.test'] } }, { 'x-prominent-intake-secret': 'test-secret' }), {
+    expectedSecret: 'test-secret',
+    logger: { warn() {}, error() {}, info() {} },
+    ingestExternalSellerIntake: async () => { throw new Error('must not write'); },
+  });
+  assert.equal(emailResponse.status, 422);
 });
 
 test('seller phone must be E.164 after normalization; formatted 10-digit US numbers still pass', () => {
