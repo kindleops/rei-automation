@@ -261,6 +261,21 @@ test('route bounds the original body bytes, not the re-serialized JSON (whitespa
     body: '{"not json',
   });
   assert.equal((await handleExternalSellerIntakeRequest(broken, deps)).status, 400);
+
+  // A body stream that fails mid-read is answered with 400, not a rejected handler.
+  const failing = new Request('https://intake.test/api/internal/acquisition/intake', {
+    method: 'POST',
+    headers: { 'x-prominent-intake-secret': 'test-secret', 'content-type': 'application/json' },
+    body: new ReadableStream({
+      pull(controller) { controller.error(new Error('client aborted')); },
+    }),
+    duplex: 'half',
+  });
+  const failed = await handleExternalSellerIntakeRequest(failing, {
+    ...deps,
+    ingestExternalSellerIntake: async () => { throw new Error('must not write'); },
+  });
+  assert.equal(failed.status, 400);
 });
 
 test('object-valued text fields fail validation (422 path) instead of throwing', async () => {

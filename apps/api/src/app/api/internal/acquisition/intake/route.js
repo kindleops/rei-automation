@@ -42,15 +42,20 @@ async function readJsonBodyWithin(request, maxBytes) {
   const reader = stream.getReader();
   const chunks = [];
   let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel().catch(() => {});
-      return { tooLarge: true };
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { tooLarge: true };
+      }
+      chunks.push(Buffer.from(value));
     }
-    chunks.push(Buffer.from(value));
+  } catch {
+    // A failed or aborted body stream is answered like an unreadable body (400), as request.json() was.
+    return { body: null };
   }
   try {
     return { body: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
