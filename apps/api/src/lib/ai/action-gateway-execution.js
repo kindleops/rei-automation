@@ -316,8 +316,13 @@ export function createGatewayExecution({ supabase, env = process.env, provider =
       const [rv] = a ? await rows(supabase.from('negotiation_send_authorization_revocations').select('send_authorization_id').eq('send_authorization_id', clean(intent.params.send_permit_id)).limit(1)).catch(() => [{ revoked: true }]) : []
       if (a && !rv && Date.parse(a.expires_at) > now()) moneyAuthority = { ceiling: Number(a.ceiling), send_permit_id: clean(a.send_authorization_id) }
     }
+    // founder 2026-12-17: the conversation's established seller-facing alias, never the internal agent's name
+    const { establishedSellerAlias } = await import('@/lib/domain/action-gateway/actions/agent-text/index.js')
+    let alias
+    try { alias = await establishedSellerAlias(supabase, lead.phone) } catch { return refuse('held', 'PERSONA_CONTINUITY_UNREADABLE') }
+    if (!alias.ok) return refuse('refused', 'PERSONA_CONFLICT', { reasons: alias.reasons.slice(0, 6).map((x) => code(x, 60)) })
     const { validateAgentText } = await import('@/lib/domain/conversation-ai/agent-text-validator.js')
-    const v = validateAgentText(sub.body, { purpose, messages, policy, companyIdentity, authorEmployee: sub.attribution.employee, moneyAuthority, property,
+    const v = validateAgentText(sub.body, { purpose, messages, policy, companyIdentity, authorEmployee: null, establishedPersona: alias.persona, moneyAuthority, property,
       firstName: clean(target?.metadata?.candidate_snapshot?.seller_first_name) || clean(prospect?.first_name) || null, now: at })
     if (!v.ok) return refuse('refused', v.code, { reasons: v.reasons.slice(0, 12).map((x) => code(x, 60)), ...(v.non_owner?.non_owner ? { ownership: v.non_owner.ownership } : {}) })
     if (intent.params?.money_amount != null && Number(intent.params.money_amount) !== v.money.amount) return refuse('refused', 'MONEY_NOT_AUTHORIZED', { reason: 'amount_not_the_authorized_one' })
@@ -335,7 +340,6 @@ export function createGatewayExecution({ supabase, env = process.env, provider =
     // 7. ONE immutable ledger record of the agent's exact words (its author, its attribution) — no model ran
     const { buildAgentTextMessage, insertAiGeneratedMessage, lookupAiGeneratedMessageByQueueKey, recordAiGeneratedMessageEvent } = await import('@/lib/domain/messages/ai-generated-message.js')
     const author = clean(sub.attribution.employee)
-    const authorName = author.split(/[\s._-]+/)[0].replace(/^./, (c) => c.toUpperCase())
     const prior = await lookupAiGeneratedMessageByQueueKey(supabase, queueKey)
     let rec = prior.record
     if (!rec) {
@@ -360,7 +364,7 @@ export function createGatewayExecution({ supabase, env = process.env, provider =
     const payload = {
       queue_key: queueKey, queue_id: queueKey, dedupe_key: queueKey, queue_status: 'queued', scheduled_for: at, scheduled_for_utc: at, scheduled_for_local: at,
       timezone: (g.timing?.zones || []).length === 1 ? g.timing.zones[0] : null, send_priority: 5, retry_count: 0, max_retries: 1,
-      message_body: rec.message_body, message_text: rec.message_body, seller_first_name: firstName, to_phone_number: lead.phone, from_phone_number: sender, agent_name: authorName,
+      message_body: rec.message_body, message_text: rec.message_body, seller_first_name: firstName, to_phone_number: lead.phone, from_phone_number: sender, agent_name: alias.persona || null, // the seller-facing alias shown (founder 2026-12-17); the internal author stays in the ai_generated record
       master_owner_id: lead.master_owner_id || null, prospect_id: lead.prospect_id || null, property_id: lead.property_id || null, property_address: clean(target?.property_address) || clean(property?.property_address) || null,
       message_origin: 'ai_generated', template_id: null, selected_template_id: null, template_source: 'ai_generated',
       // an ANSWER is a reply-shaped row bound to its inbound (the runner's in-session rule judges it like any reply); an
