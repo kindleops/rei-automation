@@ -51,3 +51,13 @@ test('claim:sent_or_will_send: seller-send requests pass, our own send claims ar
     assert.equal(claim(bad), true, bad)
   assert.equal(typeof v3Style, 'function')
 })
+
+test('commitment:offer_price_or_terms: a question asking the seller for their number passes; our offers and terms (statement or question) are refused', () => {
+  const CI = normalizeCompanyIdentity({ name: 'Prominent Cash Offer LLC', website: 'https://prominentcashoffer.com', website_verified: true, human_review: false, persona_descriptor: null, practices: [] })
+  const msgs = [{ id: 'o1', direction: 'outbound', body: 'Hi Denise, are you still the owner of 7002 Coachcreek Dr?', at: '2026-10-01T15:00:00Z' }, { id: 'i1', direction: 'inbound', body: 'yes I am', at: '2026-10-01T16:00:00Z' }]
+  const offer = (t) => validateAgentText(t, { purpose: 'follow-up', companyIdentity: CI, policy: { ...DEFAULT_AGENT_TEXT_POLICY }, messages: msgs, now: '2026-12-17T18:00:00Z' }).reasons.includes('commitment:offer_price_or_terms_without_authority')
+  for (const ok of ['Hi Denise, it has been about 2 months since we talked about 7002 Coachcreek Dr. Before I put numbers together, what price would you want for it?', 'What number would make it worth it for you?', 'Do you have a price in mind?', 'What would you want to get for it, if I may ask?'])
+    assert.equal(offer(ok), false, ok)
+  for (const bad of ['Would you take 90,000 if we close in two weeks?', 'Could we close by Friday at your price?', 'I can offer $95,000.', 'We will pay your closing costs.', 'How about we meet in the middle on price?', 'Would you accept our offer if I raise it?', 'Our offer stands.', 'Would our offer work for you if it came in fair?', 'Can I send you my numbers?'])
+    assert.equal(offer(bad), true, bad)
+})

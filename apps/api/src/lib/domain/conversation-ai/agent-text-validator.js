@@ -52,8 +52,17 @@ const FORTHCOMING_RE = /\b(?:can'?t|cannot|can\s+not|don'?t|do\s+not|won'?t|not\
 // A QUESTION about the seller's own price or other offers stays allowed ("Do you have a price in mind?").
 const OFFER_TERMS_RE = /\b(?:offers?|(?<!\b(?:phone|this|that|best|right|wrong|your|cell|text|contact|good)\s)numbers?|price|pricing|ballpark|figures?|quotes?|estimates?|valuations?|apprais\w+|closing\s+(?:dates?|costs?|timeline)|close\s+(?:date|by|on|before|in|within|quickly|fast)|terms|fees?|commissions?|moving\s+costs?|earnest|contracts?|in\s+writing)\b/i
 const FIRST_PERSON_RE = /\b(?:I|I'?m|I'?d|I'?ll|me|my|we|we'?re|we'?d|we'?ll|us|our)\b/i
+// founder 2026-12-17 (shared validator, by class): a QUESTION that asks the seller for THEIR number ("Before I put numbers
+// together, what price would you want for it?") is not an offer even when it says "I"/"we": a question is offer terms only
+// when it carries an amount or OUR commitment (we offer/pay/give/cover/close/buy, make an offer, would you take/accept)
+const MONEY_IN_SENTENCE_RE = /\$\s?\d|\b\d{2,3}(?:,\d{3})+\b|\b\d+(?:\.\d+)?\s?(?:k|grand|thousand)\b/i
+const OUR_COMMITMENT_RE = /\b(?:i|we)(?:'ll|'d|\s+will|\s+would|\s+can|\s+could|\s+are\s+able\s+to|\s+am\s+able\s+to)?\s+(?:offer|pay|give|cover|close|buy)\b|\b(?:our|my)\s+(?:offers?|price|pricing|numbers?|figures?|terms|quote|estimate)\b|\bmake\s+(?:you\s+)?(?:an?\s+|our\s+)?offer\b|\bwould\s+you\s+(?:take|accept|consider\s+taking|do)\b|\bhow\s+about\b/i
 function offerTermsSentences(t) {
-  return t.split(/(?<=[.?!])\s+/).filter((sentence) => OFFER_TERMS_RE.test(sentence) && (!/\?\s*$/.test(sentence) || FIRST_PERSON_RE.test(sentence)))
+  return t.split(/(?<=[.?!])\s+/).filter((sentence) => {
+    if (!OFFER_TERMS_RE.test(sentence)) return false
+    if (!/\?\s*$/.test(sentence)) return true
+    return FIRST_PERSON_RE.test(sentence) && (MONEY_IN_SENTENCE_RE.test(sentence) || OUR_COMMITMENT_RE.test(sentence))
+  })
 }
 // where the seller's number or details came from ("your number is linked to … in public property records", "we found
 // you on a list"): an account of the company's data the record does not back; a person answers that question
