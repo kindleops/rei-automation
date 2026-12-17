@@ -15,6 +15,10 @@ const DOMAIN_RE = /\b(?:https?:\/\/)?(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:
 export const INSPECTED_RE = /\b(?:i|we)(?:'ve|\s+have)?\s+(?:already\s+|just\s+)?(?:seen|inspected|walked|toured|visited|looked\s+(?:at|over)|drove\s+by|driven\s+by|been\s+(?:to|by|inside|in))\s+(?:the|your|this|that)\s+(?:house|home|property|place|unit|building)\b(?!\s+(?:records?|details|listing\s+records))|\b(?:after|from)\s+(?:seeing|inspecting|walking|touring|visiting)\s+(?:the|your)\s+(?:house|home|property|place)\b/i
 export const FUNDS_RE = /\b(?:(?:we|i)\s+(?:have|got)\s+(?:the\s+)?(?:cash|funds|money|financing)(?:\s+(?:ready|available|on\s+hand|lined\s+up))?|cash\s+(?:ready|on\s+hand|in\s+hand|available)|(?:funds|money)\s+(?:are\s+|is\s+)?(?:ready|available|lined\s+up|in\s+place)|proof\s+of\s+funds|(?:all[\s-])?cash\s+buyers?|(?:we|i)\s+(?:pay|buy\s+with)\s+(?:all\s+)?cash|pay\s+(?:you\s+)?(?:in\s+)?cash)\b/i
 export const SENT_OR_WILL_SEND_RE = /\b(?:i|we)(?:'ve|\s+have)?\s+(?:just\s+|already\s+)?(?:sent|emailed|e-mailed|mailed|forwarded)\b|\b(?:i|we)(?:'ll|\s+will|\s+can|\s+could|'m\s+going\s+to|\s+am\s+going\s+to|\s+are\s+going\s+to|'d\s+be\s+happy\s+to|\s+would\s+be\s+happy\s+to)\s+(?:send|email|e-mail|mail|forward|drop\s+off|text\s+you\s+(?:a|the|my|our)\s+(?:link|card|info))\b|\bsending\s+(?:you\s+|it\s+|that\s+)?(?:my|our|a|the|it|over)\b|\b(?:check|see|look\s+in)\s+your\s+(?:email|inbox|mail)\b|\bbusiness\s+card\b|\bcontact\s+(?:info|information|details)\s+(?:over|your\s+way|to\s+you)\b/i
+// founder 2026-12-17 (shared validator, by class): a REQUEST that the SELLER send something ("Mind sending it again?",
+// "could you send the address", "please resend it") is not a claim that WE sent or will send anything; that clause is
+// removed before the claim test. Our own claims ("I'm sending it over", "I sent the offer", "we'll email you") still match.
+export const SELLER_SEND_REQUEST_RE = /\b(?:(?:would|do)\s+you\s+mind|mind|could\s+you|can\s+you|would\s+you|will\s+you|please|feel\s+free\s+to|you\s+(?:can|could)|if\s+you\s+(?:can|could))\s+(?:please\s+)?(?:re-?)?(?:send|text|forward|email|e-mail)(?:ing)?\b[^.?!]*/gi
 // a promise of no further contact is false while a follow-up / nurture exists (always, for an
 // engaged thread: STOP and ownership denial never get a reply at all)
 export const NO_CONTACT_PROMISE_RE = /\b(?:(?:won'?t|wont|will\s+not|never|not\s+going\s+to)\s+(?:bother|contact|text|message|call|trouble|reach\s+out(?:\s+to)?|be\s+(?:bothering|contacting|texting|reaching\s+out))(?:\s+you)?(?:\s+(?:again|anymore|any\s+more|further))?|leave\s+you\s+(?:be|alone)|take\s+you\s+off\s+(?:our|my|the)\s+list|(?:remove|removing)\s+(?:you|your\s+number)|won'?t\s+hear\s+from\s+(?:us|me)\s+again|last\s+(?:time|message|text)\s+(?:you'?ll|we|i))\b/i
@@ -44,7 +48,7 @@ export function validatePlaybookStyle(text, { personaPolicy = { allow_establishe
   }
   if (INSPECTED_RE.test(t)) r.push('claim:inspected_property')
   if (FUNDS_RE.test(t)) r.push('claim:funds_without_evidence')
-  if (SENT_OR_WILL_SEND_RE.test(t)) r.push('claim:sent_or_will_send_email_or_card')
+  if (SENT_OR_WILL_SEND_RE.test(t.replace(SELLER_SEND_REQUEST_RE, ' '))) r.push('claim:sent_or_will_send_email_or_card')
   if (NO_CONTACT_PROMISE_RE.test(t.replace(STOP_CONDITIONAL_PROMISE_RE, ' '))) r.push('claim:no_further_contact_while_nurture_scheduled')
   return { ok: r.length === 0, reasons: [...new Set(r)], version: STYLE_VALIDATOR_VERSION, claimed_names: v2.claimed_names }
 }

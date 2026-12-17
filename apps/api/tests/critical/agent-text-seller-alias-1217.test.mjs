@@ -40,3 +40,14 @@ test('validator: the established alias may sign; another name, or the internal a
   assert.equal(named(v("Hi Lewellyn, it's Jake. Is the house on Oak still something you'd sell?", null)), true)
   assert.equal(named(v("Hi Lewellyn, is the house on Oak still something you'd sell?", null)), false)
 })
+
+// founder 2026-12-17: a request that the seller send something is not our claim to have sent / to send
+import { validatePlaybookStyle as v3Style, SENT_OR_WILL_SEND_RE, SELLER_SEND_REQUEST_RE } from '../../src/lib/domain/conversation-ai/playbook/v3/style-validator.js'
+test('claim:sent_or_will_send: seller-send requests pass, our own send claims are still refused', () => {
+  const claim = (t) => SENT_OR_WILL_SEND_RE.test(t.toLowerCase().replace(SELLER_SEND_REQUEST_RE, ' '))
+  for (const ok of ['Hi Lewellyn, your last text about Sheldon came through blank on my end. Mind sending it again?', 'Could you send me the address of the second house?', 'Would you mind sending the addresses?', 'Please resend it when you get a chance.', 'Can you text me the other address?', 'If you could forward the details that would help.'])
+    assert.equal(claim(ok), false, ok)
+  for (const bad of ["I'm sending it over now.", 'I sent the offer this morning.', "We'll email you the contract.", 'Sending you the details now.', 'I can send you our card.', 'Mind the gap. I just sent it.'])
+    assert.equal(claim(bad), true, bad)
+  assert.equal(typeof v3Style, 'function')
+})
