@@ -1,0 +1,42 @@
+// Founder 2026-12-17: preserve each conversation's established seller-facing alias; the internal agent name is never a
+// seller-facing name; two aliases shown => held; an agent_text row counts only by the name its text signs.
+import '../helpers/critical-test-environment.mjs'
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { establishedSellerAlias } from '../../src/lib/domain/action-gateway/actions/agent-text/index.js'
+import { validateAgentText } from '../../src/lib/domain/conversation-ai/agent-text-validator.js'
+import { normalizeCompanyIdentity } from '../../src/lib/domain/conversation-ai/company-identity.js'
+import { DEFAULT_AGENT_TEXT_POLICY } from '../../src/lib/domain/outreach/agent-text.js'
+
+const client = (rows, error = null) => ({ from: () => { const q = { select: () => q, eq: () => q, order: () => q, limit: async () => ({ data: rows, error }) }; return q } })
+const row = (o) => ({ queue_status: 'delivered', created_at: '2026-10-01T15:00:00Z', message_body: 'Hi, are you still the owner?', ...o })
+
+test('the alias the seller was shown on the thread (campaign row agent_name) is the established alias', async () => {
+  assert.deepEqual(await establishedSellerAlias(client([row({ agent_name: 'Jake' })]), '+1'), { ok: true, persona: 'Jake', reasons: [] })
+})
+test('an agent_text row stamped with the internal agent name does not establish or conflict', async () => {
+  const a = await establishedSellerAlias(client([row({ agent_name: 'Sloane', message_type: 'agent_text', created_at: '2026-12-17T12:10:00Z', message_body: 'Hi Robby, mostly single family houses.' }), row({ agent_name: 'Jake' })]), '+1')
+  assert.deepEqual(a, { ok: true, persona: 'Jake', reasons: [] })
+})
+test('two different aliases shown to the seller => not ok (held, never switched)', async () => {
+  const a = await establishedSellerAlias(client([row({ agent_name: 'Tyler', created_at: '2026-11-01T15:00:00Z' }), row({ agent_name: 'Jake' })]), '+1')
+  assert.equal(a.ok, false); assert.equal(a.persona, null)
+})
+test('nothing shown => no alias; queued/failed rows never establish one', async () => {
+  assert.deepEqual(await establishedSellerAlias(client([]), '+1'), { ok: true, persona: null, reasons: [] })
+  assert.deepEqual(await establishedSellerAlias(client([row({ agent_name: 'Jake', queue_status: 'failed' })]), '+1'), { ok: true, persona: null, reasons: [] })
+})
+test('an unreadable send_queue throws (the caller fails closed)', async () => {
+  await assert.rejects(establishedSellerAlias(client(null, { message: 'x' }), '+1'))
+})
+test('validator: the established alias may sign; another name, or the internal agent name, is refused', () => {
+  const CI = normalizeCompanyIdentity({ name: 'Prominent Cash Offer LLC', website: 'https://prominentcashoffer.com', website_verified: true, human_review: false, persona_descriptor: null, practices: ['as_is'] })
+  const v = (t, persona) => validateAgentText(t, { purpose: 'follow-up', companyIdentity: CI, policy: { ...DEFAULT_AGENT_TEXT_POLICY }, authorEmployee: null, establishedPersona: persona, now: '2026-12-17T18:00:00Z',
+    messages: [{ id: 'o1', direction: 'outbound', body: 'Hi Lewellyn, this is Jake. Are you still the owner of the house on Oak?', at: '2026-10-01T15:00:00Z' }, { id: 'i1', direction: 'inbound', body: 'yes', at: '2026-10-01T16:00:00Z' }] })
+  const named = (r) => r.reasons.includes('persona:name_not_established')
+  assert.equal(named(v("Hi Lewellyn, it's Jake. Is the house on Oak still something you'd sell?", 'Jake')), false)
+  assert.equal(named(v("Hi Lewellyn, it's Sloane. Is the house on Oak still something you'd sell?", 'Jake')), true)
+  assert.equal(named(v("Hi Lewellyn, it's Tyler. Is the house on Oak still something you'd sell?", 'Jake')), true)
+  assert.equal(named(v("Hi Lewellyn, it's Jake. Is the house on Oak still something you'd sell?", null)), true)
+  assert.equal(named(v("Hi Lewellyn, is the house on Oak still something you'd sell?", null)), false)
+})

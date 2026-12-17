@@ -28,6 +28,7 @@ import { UUID, obj, str, enumOf } from '../../../../agent/capabilities/defs/_sch
 import { normalizeSendPolicy, AI_SEND_POLICY_KEY } from '../../../conversation-ai/send-policy.js'
 import { normalizeCompanyIdentity, COMPANY_IDENTITY_KEY } from '../../../conversation-ai/company-identity.js'
 import { validateAgentText } from '../../../conversation-ai/agent-text-validator.js'
+import { resolveThreadContinuity } from '../../../conversation-ai/persona-continuity.js'
 import { moneyMentions } from '../../../conversation-ai/validator.js'
 import { loadThreadHistory } from '../../../outreach/agent-message.js'
 import {
@@ -52,6 +53,27 @@ async function definerRead(reads, fn, args) {
   return r?.data ?? null
 }
 /** The database's ONE agent-text verdict + policy + the lead (+ owner, usage, latest message) for the gateway role. */
+/**
+ * Founder 2026-12-17: "Preserve the established seller-facing identity for each conversation ... LeadCommand and AGNTEI
+ * must distinguish between internal agent identities and established seller-facing aliases." The alias is the persona
+ * the seller has been SHOWN on this thread (persona-continuity, as LeadCommand's own replies): every sent or delivered
+ * row's persona. An agent-composed row (message_type 'agent_text') counts only by a name its text itself signs: its
+ * agent_name was the internal agent's name before this fix and was never shown to the seller. Two different aliases
+ * shown => { ok: false } (held: never switch); none shown => persona null (the text names no one). The internal agent
+ * name is never a seller-facing name.
+ * @returns {Promise<{ ok: boolean, persona: string|null, reasons: string[] }>}
+ */
+export async function establishedSellerAlias(client, threadKey) {
+  const r = await client.from('send_queue').select('id,queue_status,created_at,agent_name,metadata,message_body,from_phone_number,message_type').eq('thread_key', threadKey).order('created_at', { ascending: false }).limit(500)
+  if (r?.error) throw new Error('send_queue unreadable')
+  const rows = (r?.data || []).map((row) => (row?.message_type === 'agent_text'
+    ? { ...row, agent_name: null, agent_persona: null, metadata: { ...(row.metadata && typeof row.metadata === 'object' ? row.metadata : {}), agent_name: null, agent_persona: null } }
+    : row))
+  const c = resolveThreadContinuity({ sentRows: rows })
+  if (c.persona_source !== 'none_established' && !c.persona_name) return { ok: false, persona: null, reasons: c.reasons.filter((x) => !/^sender_number/.test(x)) }
+  return { ok: true, persona: c.persona_name || null, reasons: [] }
+}
+
 export const agentTextState = (reads, { campaign_target_id = null, thread_id = null, grant_id = null } = {}) =>
   definerRead(reads, 'action_gateway_agent_text_state', { p_campaign_target_id: campaign_target_id, p_thread_id: thread_id, p_grant_id: grant_id })
 
@@ -152,10 +174,17 @@ export const QUEUE_AGENT_TEXT_LOGIC = Object.freeze({
     if (input.send_permit_id && lead.thread_id && lead.property_id) {
       try { moneyAuthority = moneyAuthorityOf(await store.negotiationState(lead.thread_id, lead.property_id), input.send_permit_id, now()) } catch { moneyAuthority = null }
     }
-    const v = validateAgentText(input.body, { purpose: input.purpose, messages, policy, companyIdentity, authorEmployee: input.attribution?.employee || null, moneyAuthority, property,
+    // founder 2026-12-17: the seller-facing identity is the conversation's ESTABLISHED alias (establishedSellerAlias)
+    let established = null
+    try {
+      const a = await establishedSellerAlias(reads.client, lead.phone)
+      if (!a.ok) return deny('PERSONA_CONFLICT', { reasons: a.reasons })
+      established = a.persona
+    } catch { return deny('PERSONA_CONTINUITY_UNREADABLE') }
+    const v = validateAgentText(input.body, { purpose: input.purpose, messages, policy, companyIdentity, authorEmployee: null, establishedPersona: established, moneyAuthority, property,
       firstName: st.target?.seller_first_name || prospect?.first_name || null, now: at })
     if (!v.ok) return deny(v.code, { reasons: v.reasons.slice(0, 20), ...(v.non_owner?.non_owner ? { ownership: v.non_owner.ownership, non_owner_kinds: v.non_owner.kinds } : {}) })
-    return { decision: 'allow', evidence: { ...g.evidence, owner: 'self', composer: 'agent', validator: v.version, purpose: input.purpose, answers: pv.answers ? 'latest_inbound' : null, priced: v.money.amount != null } }
+    return { decision: 'allow', evidence: { ...g.evidence, owner: 'self', composer: 'agent', validator: v.version, persona: established, purpose: input.purpose, answers: pv.answers ? 'latest_inbound' : null, priced: v.money.amount != null } }
   },
   summary: (params) => [`Agent-composed ${params.purpose} text: the exact words of ${params.author_employee || 'the agent'} (LeadCommand writes nothing), validated deterministically and re-checked at execution and dispatch.`, 'Seller-facing (T3): a human approves this one use (unless an owner granted standing seller-facing authority for it).'],
 })
