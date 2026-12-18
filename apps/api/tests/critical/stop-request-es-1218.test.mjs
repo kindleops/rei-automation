@@ -10,6 +10,9 @@
 // over a channel preference. Operator rulings, NOT stops: an offer qualified by its level ("ofertas tan bajas"), a call
 // refusal with its reason ("no me llame, estoy en el trabajo"), voicemail ("no quiero mensajes de voz"), a time that
 // applies to coordinated verbs ("ni me escriban ni me llamen antes del lunes"), frequency ("no me escriban tanto").
+// Round 3: a call refusal is carved only for a situational, temporary reason (never a hostile / legal one); a temporary
+// "stop writing" ("no me escriba por ahora", "don't text me for now") is a stop; end / quit / cancel / basta / alto are
+// carrier keywords only as a standalone sentence.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { isStopRequest } from '../../src/lib/domain/conversation-ai/stop-request.js'
@@ -55,7 +58,12 @@ const STOP_ES = [
   "déjeme en paz de una vez por todas", "déjeme en paz señor", "no me vuelva a escribir señor",
   "no me molesten amigo", "no me vuelvan a llamar joven", "No me llame, escríbame. STOP",
   "no me llame ni me escriba nunca", "déjame en paz, ya te dije que lo pienso", "eliminen mis datos",
-  "no me hable de la casa",
+  "no me hable de la casa", "no me llame porque voy a demandar", "no me llame, voy a reportarlos",
+  "no me llame, voy a bloquear su número", "no me llame, estoy harto de ustedes", "no me llames, estoy cansado",
+  "no me llame, estoy cansado de sus llamadas", "no me llame que estoy harto", "no me llame, tengo abogado",
+  "no me llamen, estamos hartos de sus llamadas", "no me escriba por ahora", "no me escriba por un tiempo",
+  "no me escriba ahora", "voy a reportarlos si me vuelven a escribir", "no quiero saber nada de ustedes",
+  "olvídense de mí",
 ]
 const STOP_EN = [
   "don't text me again", "remove me from your list", "leave me alone", "lose my number", "don't contact me",
@@ -74,6 +82,8 @@ const STOP_EN = [
   "Stop! Don't call me, just text", "STOP don't call text only", "don't call me, text me STOP",
   "don't ever call or text me again", "never call or text me", "don't call or text me ever",
   "I do not wish to be contacted", "I don't want to hear from you again", "off your list please", "don‘t text me",
+  "don't text me for now", "leave me the f*** alone", "block", "never again", "f off", "do n't text me",
+  "remove my number", "don't bother",
 ]
 const NOT_STOP_ES = [
   "no me interesa por ahora", "no estoy vendiendo", "¿me puede escribir mañana?", "escríbame más tarde",
@@ -108,6 +118,7 @@ const NOT_STOP_ES = [
   "no me moleste con preguntas tontas pero dígame el precio", "deje de mandarme ofertas tan bajas",
   "no me vuelva a mandar ofertas tan bajas", "no me llame, estoy en el trabajo", "no me llame que estoy manejando",
   "no quiero mensajes de voz", "ni me escriban ni me llamen antes del lunes", "no me escriban tanto",
+  "no me llame, escríbame, el precio está muy alto", "me parece alto el precio, no me llame, mándeme mensaje",
 ]
 const NOT_STOP_EN = [
   "text me tomorrow", "can you call me again later", "I didn't get your text", "nobody contacted me",
@@ -121,6 +132,8 @@ const NOT_STOP_EN = [
   "I don't want any more calls, texting is fine", "I don't want your calls, text only",
   "don't ever call me at work, text me", "never even call, just text", "don't e-mail me the contract, text it",
   "don't reach out to the tenants", "I don't want these messages to go to my wife",
+  "text me at the end of the week, don't call", "don't call me, text me if you need to cancel",
+  "I quit my job, don't call me, just text",
 ]
 
 const fold = (s) => s.normalize('NFD').replace(/[̀-ͯ]/g, '')
@@ -145,4 +158,15 @@ test('Spanish non-stops stay contactable: disinterest, a later time, reports, a 
 
 test('English non-stops stay contactable: moving out, a deed / loan / listing, a language, a channel preference, a third party', () => {
   for (const p of NOT_STOP_EN) for (const v of variants(p)) assert.equal(isStopRequest(v), false, `not a stop request: ${v}`)
+})
+
+test('a channel preference with an ordinary "end" / "cancel" / "quit" / "alto" is never a stop reading; explicit STOP is', () => {
+  for (const t of ["text me at the end of the week, don't call", "don't call me, text me if you need to cancel", "I quit my job, don't call me, just text", 'no me llame, escríbame, el precio está muy alto', 'me parece alto el precio, no me llame, mándeme mensaje']) {
+    const r = readStop({ text: t })
+    assert.equal(r.confirmed || r.uncertain, false, `no hold: ${t} ${JSON.stringify(r)}`)
+  }
+  for (const t of ["STOP. don't call me, text me", 'No me llame, escríbame. STOP']) {
+    const r = readStop({ text: t })
+    assert.equal(r.confirmed || r.uncertain, true, `never contactable: ${t}`)
+  }
 })

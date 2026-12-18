@@ -24,12 +24,14 @@ export const STOP_REQUEST_RE = /stop(?!\s+(?:by|over|in|off|past|on\s+by|and\s+(
 // that keep a mid-deal seller contactable: a language / time / topic / third-party / non-message-object qualifier, a
 // call-only refusal next to a text affirmative, a non-contact list or document, a preterite. A channel preference
 // ("don't call, text me") is never a stop request, as readStop already reads it.
-const CARRIER_KEYWORD_RE = /\b(?:stop|unsubscribe|basta|alto|end|quit|cancel)\b/i
+// stop / unsubscribe anywhere; end, quit, cancel, basta, alto only as a standalone sentence (the carrier convention), so
+// "text me at the end of the week" or "el precio está muy alto" is not one
+const CARRIER_KEYWORD_RE = /\b(?:stop|unsubscribe)\b|(?:^|[.,;!?\n¡¿])\s*(?:ya\s+)?(?:end|quit|cancel|basta|alto)(?:\s+(?:ya|por\s+favor|please|now|already))?\s*(?=$|[.,;!?\n])/i
 
 export function isStopRequest(text) {
   const t = String(text ?? '')
-  // a channel preference is not a stop request, unless the message also carries a standalone carrier keyword: explicit
-  // STOP anywhere is suppression (owner rule)
+  // a channel preference is not a stop request, unless the message also carries a carrier keyword: explicit STOP
+  // anywhere is suppression (owner rule)
   if (isChannelPreferenceOnly(t) && !CARRIER_KEYWORD_RE.test(t)) return false
   if (STOP_REQUEST_RE.test(t) && STOP_REQUEST_RE.test(stopSpansAimedAtUs(t))) return true
   return spanishOptOut(t) || englishOptOut(t)
