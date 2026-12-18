@@ -1,61 +1,99 @@
-// 2026-12-18 contact protection: a refusal of further contact is a stop request in any wording, English or Spanish.
-// isStopRequest is the only stop reading several gates ask (send policy, action-gateway execution, the row gate, the
-// fact ledger, the lead events); before this fix it missed common Spanish opt-outs ("No me vuelva a escribir",
-// "Bórreme de su lista", "Déjeme en paz"). Table tests, both ways, each phrase also accent-free, upper-case and in
-// mixed case.
+// 2026-12-18 contact protection: a refusal of further contact is a stop request in any wording, English or Spanish,
+// and a mid-deal seller who narrows contact (a language, a time, a topic, a channel, a third party, a document, an
+// object other than our messages) is NOT one. isStopRequest is the only stop reading several gates ask (send policy,
+// action-gateway execution, the row gate, the fact ledger, the lead events). Table tests both ways; each phrase is also
+// checked accent-free, upper-case, lower-case and in mixed case. The same table runs in AGNTEI
+// (packages/engine/test/acq-stop-es-1218.test.ts).
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { isStopRequest } from '../../src/lib/domain/conversation-ai/stop-request.js'
 import { readStop } from '../../src/lib/domain/conversation-ai/stop-reading.js'
 
+// Spanish stops: the production misses first, then (no | nunca | ya no) + (me | nos) + [vuelva(n) a] + a contact verb in
+// every person / clitic placement, stop + de, a wish, removal from the list, leave me alone, enough, a threat.
+// Judged NOT a stop (ambiguous, listed with the non-stops): "no me moleste con preguntas tontas pero dígame el precio"
+// (a refusal narrowed to a topic, with a request to continue: the class of "déjenme en paz con eso del precio").
 const STOP_ES = [
-  // the production misses
-  'No me vuelva a escribir', 'No, y no me vuelva a contactar', 'Bórreme de su lista', 'Déjeme en paz', 'No vuelva a escribirme más adelante',
-  // (no | nunca | ya no) + (me | nos) + [vuelva(n) a] + a contact verb, any person / clitic placement
-  'No me vuelvan a contactar', 'no me vuelvas a textear', 'nunca me vuelva a llamar', 'Ya no me llamen', 'no nos vuelvan a escribir',
-  'No vuelvan a llamarme', 'no vuelva a contactarme', 'no me vuelva a mandar mensajes', 'no me vuelva a buscar', 'no me vuelvan a enviar nada',
-  'NUNCA ME VUELVAN A ESCRIBIR', 'nunca más me escriba', 'no me escriban nunca más', 'ya no me escriban más', 'no me envíen más mensajes',
-  'no me envíe mensajes', 'no me textee más', 'no me busquen más', 'No me contacten', 'no me hablen más', 'no me manden más textos',
-  'no me sigan escribiendo', 'no me estén molestando', 'no me llamen ni me escriban', 'favor de no contactarme',
-  // stop + de + a contact verb
-  'Deje de escribirme', 'dejen de mandarme mensajes', 'deja de llamarme', 'dejen de molestarme', 'Deje de contactarme por favor',
-  // no quiero (más) mensajes / no quiero que me escriban / no me interesa que me escriban
-  'no quiero más mensajes', 'no quiero mensajes', 'No quiero que me escriban', 'No quiero que me vuelvan a contactar', 'no me interesa que me escriban',
-  // removal from the list / database
-  'Elimíneme de su base de datos', 'Quíteme de su lista', 'Sáqueme de su lista', 'Bórrenme de su lista por favor', 'quítenme de la lista',
-  'elimínenme de sus contactos', 'sáquenme de su base de datos', 'me pueden quitar de su lista', 'borre mi número',
-  // leave me alone / don't bother me
-  'Déjenme en paz', 'déjame en paz', 'No me moleste', 'No me molesten más', 'Por favor no me vuelvan a molestar',
-  // with surrounding words
-  'Gracias pero no me vuelva a escribir', 'No, gracias. Y no me vuelvan a llamar.',
-  // forms that were already recognised
-  'No me escriba más', 'Ya no me mande mensajes', 'No me contacte más',
-  // judged a stop (ambiguous): "don't bother me" is a contact refusal even with a price question attached; the
-  // conservative reading wins (and LeadCommand's revocation grammar already confirms it)
-  'no me moleste con preguntas tontas pero dígame el precio',
+  "No me vuelva a escribir", "No, y no me vuelva a contactar", "Bórreme de su lista", "Déjeme en paz",
+  "No vuelva a escribirme más adelante", "No me vuelvan a contactar", "no me vuelvas a textear",
+  "nunca me vuelva a llamar", "Ya no me llamen", "no nos vuelvan a escribir", "No vuelvan a llamarme",
+  "no vuelva a contactarme", "no me vuelva a mandar mensajes", "no me vuelva a buscar",
+  "no me vuelvan a enviar nada", "NUNCA ME VUELVAN A ESCRIBIR", "nunca más me escriba", "no me escriban nunca más",
+  "ya no me escriban más", "no me envíen más mensajes", "no me envíe mensajes", "no me textee más",
+  "no me busquen más", "No me contacten", "no me hablen más", "no me manden más textos", "no me sigan escribiendo",
+  "no me estén molestando", "no me llamen ni me escriban", "favor de no contactarme", "Deje de escribirme",
+  "dejen de mandarme mensajes", "deja de llamarme", "dejen de molestarme", "Deje de contactarme por favor",
+  "paren de escribirme", "dejen de mandar mensajes", "absténgase de contactarme", "no quiero más mensajes",
+  "no quiero mensajes", "No quiero que me escriban", "No quiero que me vuelvan a contactar",
+  "no me interesa que me escriban", "Elimíneme de su base de datos", "Quíteme de su lista", "Sáqueme de su lista",
+  "Bórrenme de su lista por favor", "quítenme de la lista", "elimínenme de sus contactos",
+  "sáquenme de su base de datos", "sáquenme de su lista de contactos", "me pueden quitar de su lista",
+  "quiero que me borren de su lista", "borre mi número", "Déjenme en paz", "déjame en paz",
+  "quiero que me dejen en paz", "Déjenme tranquilo", "Déjenme en paz por favor", "No me moleste",
+  "No me molesten más", "Por favor no me vuelvan a molestar", "Gracias pero no me vuelva a escribir",
+  "No, gracias. Y no me vuelvan a llamar.", "No me escriba más", "Ya no me mande mensajes", "No me contacte más",
+  "dame de baja", "denme de baja", "me quiero dar de baja", "no escriban", "no escriban más", "no llamen más",
+  "no molesten", "dejen de llamar", "deje de molestar", "dejen de molestar", "paren de escribir", "no más textos",
+  "ya basta de mensajes", "basta ya", "alto ya", "párenle con los mensajes", "no deseo ser contactado",
+  "cancelen mi suscripción", "olvide mi número", "pierda mi número", "si me vuelven a escribir los demando",
+  "no vuelvan a buscarme",
 ]
 const STOP_EN = [
-  "don't text me again", 'remove me from your list', 'leave me alone', 'lose my number', "don't contact me", 'do not text me anymore',
-  'stop texting me', "please don't call me again", 'take me off your list', 'never contact me again', 'quit texting me', 'delete my number',
-  'no more texts', 'unsubscribe me', 'dont text me again', "Don't message me", "don't ever text me", "don't bother me again",
-  "Don't text me no more", 'do not contact me ever again', "No thanks, and don't text me again", 'don’t text me',
-  'please do not ever contact me again', 'take my number off your list', 'erase my number', "I don't want any more texts", 'STOP',
+  "don't text me again", "remove me from your list", "leave me alone", "lose my number", "don't contact me",
+  "do not text me anymore", "stop texting me", "please don't call me again", "take me off your list",
+  "never contact me again", "quit texting me", "delete my number", "no more texts", "unsubscribe me",
+  "dont text me again", "Don't message me", "don't ever text me", "don't bother me again", "Don't text me no more",
+  "do not contact me ever again", "No thanks, and don't text me again", "don’t text me",
+  "please do not ever contact me again", "take my number off your list", "erase my number",
+  "I don't want any more texts", "STOP", "I don't want to be contacted", "get me off your list",
+  "I want off your list", "delete my info", "erase this number", "take this number off your list",
+  "don't write to me again", "cease and desist", "leave me the f alone", "leave us alone", "lose this number",
+  "no further contact", "DNC", "I'll sue if you text again", "remove us from your list",
 ]
 const NOT_STOP_ES = [
-  'no me interesa por ahora', 'no estoy vendiendo', '¿me puede escribir mañana?', 'escríbame más tarde', 'no me escribió nadie',
-  'no, no me han escrito', 'déjeme pensarlo', 'no me ha llamado nadie', '¿me vuelve a escribir la próxima semana?', 'vuelva a escribirme en enero',
-  'No me llamó', 'déjeme consultarlo con mi esposa', 'no me molesta que me escriban', 'no me interesa vender', 'no sé, escríbame mañana',
-  'no me mandó la oferta', 'no me mandaron nada', 'no me han llamado', 'no me escribieron', '¿no me va a llamar?', 'no me contestó',
-  'No, no me han contactado', 'no me llama nadie', 'no me escribe nunca', 'me dejaron en paz', '¿me quitaron de la lista?',
-  '¿por qué no me llaman?',
+  "no me interesa por ahora", "no estoy vendiendo", "¿me puede escribir mañana?", "escríbame más tarde",
+  "no me escribió nadie", "no, no me han escrito", "déjeme pensarlo", "no me ha llamado nadie",
+  "¿me vuelve a escribir la próxima semana?", "vuelva a escribirme en enero", "No me llamó",
+  "déjeme consultarlo con mi esposa", "no me molesta que me escriban", "no me interesa vender",
+  "no sé, escríbame mañana", "no me mandó la oferta", "no me mandaron nada", "no me han llamado",
+  "no me escribieron", "¿no me va a llamar?", "no me contestó", "No, no me han contactado", "no me llama nadie",
+  "no me escribe nunca", "me dejaron en paz", "¿me quitaron de la lista?", "¿por qué no me llaman?",
+  "no quiero vender", "quiero quitar mi nombre de la escritura", "hay que quitar mi nombre del título",
+  "quiten mi nombre de la hipoteca", "remueva mi nombre del préstamo",
+  "borra mi nombre del contrato, ya no soy dueña", "necesito sacar mis datos del contrato viejo",
+  "no me hable en inglés, hábleme en español", "no me hables en inglés", "no nos escriba en inglés por favor",
+  "no me vuelvan a escribir en inglés", "no nos manden la oferta en inglés",
+  "no quiero que me llamen, mándeme mensaje", "no quiero que me llamen, prefiero texto",
+  "no me siga llamando, escríbame", "no me esté llamando, mejor mándeme texto",
+  "mejor no me hable por teléfono, escríbame", "no quiero llamadas, solo mensajes", "no quiero correos, solo texto",
+  "no quiero mensajes de voz, solo texto", "no me interesa que me llamen, escríbame",
+  "no me hable de comisiones, ustedes pagan el cierre", "ni me hablen de reparaciones",
+  "no me hable de precio todavía", "no me interesa que me hablen de financiamiento", "no me insista con el precio",
+  "no me insistan, lo voy a pensar", "no me hable así", "no me escriban antes del lunes, estoy de viaje",
+  "no me escriban hasta que tenga la escritura", "no me manden nada hasta que hable con el abogado",
+  "es mejor no llamarme antes de las 5", "favor de no llamarme al trabajo", "no me llamen hoy",
+  "no me molesten los domingos", "no me busquen los sábados", "no me busque en la casa, búsqueme en el trabajo",
+  "nunca me escriba antes de las 9", "no vuelva a escribirme antes de las 9",
+  "déjeme tranquilo un par de días, lo estoy pensando", "déjenme en paz con eso del precio",
+  "no quiero que me mande la oferta todavía", "le pido no mandarme el contrato todavía",
+  "deje de llamarme señora, dígame Ana", "pare de mandarme fotos de otras casas",
+  "¿me puede quitar de la lista de espera?", "sáquenme de la lista de herederos",
+  "ya dejé de mandarle mensajes a mi hermano", "le dejé de mandar mensajes", "dejé de buscar casa",
+  "Ya dejé de buscar casa, pero dígame su oferta", "no me sacó de la lista",
+  "no me moleste con preguntas tontas pero dígame el precio",
 ]
-// the preterite is told from the usted imperative by its accent ("dejé de buscar" = I stopped looking; "deje de
-// buscar" = stop looking): checked as written and upper-case, never accent-folded
-const NOT_STOP_ES_ACCENTED = ['dejé de buscar casa', 'Ya dejé de buscar casa, pero dígame su oferta']
 const NOT_STOP_EN = [
-  'text me tomorrow', 'can you call me again later', "I didn't get your text", 'nobody contacted me', 'you can text me again in March',
-  'no one called me', 'leave the offer with me', 'not interested right now', 'did you remove the listing?', "I'm not selling",
-  'can you stop by Thursday at 3',
+  "text me tomorrow", "can you call me again later", "I didn't get your text", "nobody contacted me",
+  "you can text me again in March", "no one called me", "leave the offer with me", "not interested right now",
+  "did you remove the listing?", "I'm not selling", "can you stop by Thursday at 3",
+  "We need a week to remove our things from the house", "we have to remove our stuff first",
+  "can you remove our old address from the contract", "remove us from the loan first",
+  "my ex wants to take my name off the deed", "I need to take my name off the mortgage",
+  "take my info off the listing", "erase my name from the listing", "delete my number from the old listing",
+  "please don't write to me in Spanish", "never write to me in Spanish",
+  "I don't want any more calls, texting is fine", "I don't want your calls, text only",
+  "don't ever call me at work, text me", "never even call, just text", "don't e-mail me the contract, text it",
+  "don't reach out to the tenants", "I don't want these messages to go to my wife",
 ]
 
 const fold = (s) => s.normalize('NFD').replace(/[̀-ͯ]/g, '')
@@ -65,19 +103,19 @@ const variants = (p) => [...new Set([p, fold(p), p.toUpperCase(), fold(p).toLowe
 test('Spanish refusals of further contact are stop requests in every person, clitic placement, accent and case', () => {
   for (const p of STOP_ES) for (const v of variants(p)) {
     assert.equal(isStopRequest(v), true, `stop request: ${v}`)
-    assert.equal(readStop({ text: v }).confirmed || readStop({ text: v }).uncertain, true, `stop reading (never contactable): ${v}`)
+    const r = readStop({ text: v })
+    assert.equal(r.confirmed || r.uncertain, true, `stop reading (never contactable): ${v}`)
   }
 })
 
-test('English refusals of further contact are stop requests (curly apostrophes, adverbs, removal of the number)', () => {
+test('English refusals of further contact are stop requests', () => {
   for (const p of STOP_EN) for (const v of variants(p)) assert.equal(isStopRequest(v), true, `stop request: ${v}`)
 })
 
-test('Spanish non-stops stay contactable: disinterest, a request to write later, past-tense reports, "déjeme pensarlo"', () => {
+test('Spanish non-stops stay contactable: disinterest, a later time, reports, a language / time / topic / channel / document carve', () => {
   for (const p of NOT_STOP_ES) for (const v of variants(p)) assert.equal(isStopRequest(v), false, `not a stop request: ${v}`)
-  for (const p of NOT_STOP_ES_ACCENTED) for (const v of [p, p.toUpperCase()]) assert.equal(isStopRequest(v), false, `not a stop request: ${v}`)
 })
 
-test('English non-stops stay contactable', () => {
+test('English non-stops stay contactable: moving out, a deed / loan / listing, a language, a channel preference, a third party', () => {
   for (const p of NOT_STOP_EN) for (const v of variants(p)) assert.equal(isStopRequest(v), false, `not a stop request: ${v}`)
 })
