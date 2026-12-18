@@ -22,6 +22,9 @@
 // estoy trabajando" are stops); an offer type ("en efectivo", "de contado") or a price / value / terms question in the
 // same message keeps "no quiero ofertas" negotiation; a standalone carrier word does not count in a question or after
 // "no" ("Cancel?", "no end").
+// Round 6: the price exception fails closed: "no quiero ofertas" is negotiation only when that clause is nothing more, the
+// rest of the message is itself no stop, and nothing absolute or dismissive is said ("cuánto vale da igual"); a sender
+// ("no quiero ofertas de ustedes, cuánto vale") or an agent ("no quiero ofertas, quiero un agente") keeps it a stop.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { isStopRequest } from '../../src/lib/domain/conversation-ai/stop-request.js'
@@ -84,6 +87,11 @@ const STOP_ES = [
   "ya no me llame, estoy manejando", "ya no me llamen, estoy ocupado", "no me sigan llamando, estoy trabajando",
   "no me esté llamando, estoy en el trabajo", "deje de llamarme, estoy trabajando",
   "dejen de llamarme, estoy en el trabajo", "favor de no llamarme, estoy trabajando",
+  "no quiero ofertas ni que me escriban, cuánto vale da igual",
+  "no quiero ofertas ni llamadas, cuánto vale mi casa no es su problema",
+  "no quiero ofertas, nunca, cuánto paga da igual", "ni que me escriban", "y ni que me llamen",
+  "tampoco quiero que me escriban", "no quiero ofertas, quiero un agente", "no quiero más ofertas, quiero un agente",
+  "no quiero ofertas de ustedes, cuánto vale",
 ]
 const STOP_EN = [
   "don't text me again", "remove me from your list", "leave me alone", "lose my number", "don't contact me",
@@ -143,7 +151,8 @@ const NOT_STOP_ES = [
   "no me llame, estoy en una junta, le marco luego", "no me llame, estoy comiendo, más tarde",
   "no puedo contestar ahorita", "deje de molestarme con eso", "no quiero ofertas en efectivo, quiero financiamiento",
   "no quiero ofertas, quiero precio de mercado", "no quiero ofertas, solo quiero saber el valor",
-  "no quiero propuestas, dígame cuánto paga",
+  "no quiero propuestas, dígame cuánto paga", "no quiero más ofertas, dígame cuánto paga",
+  "no quiero ofertas en cash",
 ]
 const NOT_STOP_EN = [
   "text me tomorrow", "can you call me again later", "I didn't get your text", "nobody contacted me",

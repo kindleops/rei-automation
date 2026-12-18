@@ -102,6 +102,9 @@ const ES_RULES = [
   // nothing more to do with us
   es(String.raw`\bno\s+(?:quiero|queremos)\s+saber\s+(?:nada|mas)\s+de\s+(?:ustedes|usted|ti|su\s+(?:empresa|compania))\b|\bno\s+(?:quiero|queremos)\s+saber\s+(?:nada|mas)(?:\s+mas)?\s*(?=$|[.,;!?])|\bolvid(?:ense|ese|ate|en)\s+de\s+(?:mi|nosotros)\b`, 'none'),
   es(String.raw`\b(?:voy|vamos)\s+a\s+(?:demandar|denunciar|reportar|bloquear)\w*[^.!?]{0,40}\bsi\s+${CL}\s+(?:vuelve|vuelven|vuelves|siguen|sigue|sigues)\b`, 'none'),
+  // coordinated refusals: "ni que me escriban", "tampoco quiero que me llamen", "no quiero ofertas ni llamadas"
+  es(String.raw`\b(?:ni|tampoco\s+(?:quiero|queremos|deseo))\s+que\s+${CL}\s+(?:${S_SUBJ}|${AGAIN}\s+${S_INF}|sig(?:a|an)\s+${S_GER})\b`, 'request'),
+  es(String.raw`\bni\s+(?:mas\s+)?(?:mensajes\s+de\s+voz|llamadas|mensajes|mensajitos|textos|msjs|sms|correos|whats\w*)\b`, 'noun'),
   // a threat if contacted again
   es(String.raw`\bsi\s+${CL}\s+(?:vuelve|vuelven|vuelves|siguen|sigue|sigues)\s+(?:a\s+)?(?:escribi|llama|manda|envia|molesta|contacta|textea|busca)\w*[^.!?]{0,60}\b(?:demand|denunci|report|polic|abogad)`, 'none'),
 ];
@@ -112,9 +115,11 @@ const ES_INTENSIFIER = /\b(?:mas|nunca|jamas|otra vez|de nuevo)\b/;
 const ES_ABSOLUTE = /\b(?:para\s+nada|de\s+ninguna\s+(?:manera|forma)|por\s+ningun\s+(?:motivo|medio|lado)|hasta\s+nuevo\s+aviso|de\s+una\s+vez|ni\s+nunca|nunca|jamas|de\s+esa\s+(?:forma|manera)|en\s+(?:la|su)\s+vida)\b/;
 const ES_MESSAGE_OBJECT = /^(?:(?:mas|ningun\w*|sus|tus|esos|estos)\s+)*(?:nada|mensajes?\s+de\s+voz|mensajes?|mensajitos|textos?|msjs?|mjs|sms|whats\w*|correos?|e-?mails?|propuestas|ofertas|informacion|info|cosas|publicidad|spam|propaganda|promociones|eso|esto)\b/;
 /** An offer qualified by its level is negotiation, not a stop ("deje de mandarme ofertas tan bajas"). */
-const ES_OFFER_LEVEL = /^(?:tan\b|asi\b|(?:muy\s+)?(?:bajas?|baratas?|ridiculas?|insultantes?|chiquitas?|pequenas?|menores)\b|por\s+(?:debajo|menos)\b|de\s+(?:ese|este|tan)\s+\w+|con\s+(?:ese|esos|este)\s+precio|en\s+efectivo|de\s+contado|cash\b)/;
+const ES_OFFER_LEVEL = /^(?:tan\b|asi\b|(?:muy\s+)?(?:bajas?|baratas?|ridiculas?|insultantes?|chiquitas?|pequenas?|menores)\b|por\s+(?:debajo|menos)\b|de\s+(?:ese|este|tan)\s+\w+|con\s+(?:ese|esos|este)\s+precio|en\s+efectivo|de\s+contado|(?:en\s+)?cash\b)/;
 /** The same message asks for a price, the value or terms: "no quiero ofertas, dígame cuánto paga" is negotiation. */
-const ES_PRICE_ASK = /\bcuanto\s+(?:paga|pagan|pagaria|pagarian|ofrece|ofrecen|ofreceria|da|dan|daria|me\s+da|me\s+dan|vale)\b|\b(?:quiero|queremos|necesito|deme|digame|dame|denme)\s+(?:\w+\s+){0,3}(?:precio|valor|financiamiento|agente|realtor|terminos)\b|\b(?:saber|conocer)\s+(?:el\s+|su\s+)?(?:valor|precio)\b|\bprecio\s+de\s+mercado\b/;
+/** A dismissive price phrase: the price question is not a real ask ("cuánto vale da igual"). */
+const ES_PRICE_DISMISSED = /\b(?:da\s+igual|no\s+importa|me\s+vale|no\s+es\s+(?:su|tu)\s+problema|me\s+tiene\s+sin\s+cuidado)\b/;
+const ES_PRICE_ASK = /\bcuanto\s+(?:paga|pagan|pagaria|pagarian|ofrece|ofrecen|ofreceria|da|dan|daria|me\s+da|me\s+dan|vale)\b|\b(?:quiero|queremos|necesito|deme|digame|dame|denme)\s+(?:\w+\s+){0,3}(?:precio|valor|financiamiento|terminos)\b|\b(?:saber|conocer)\s+(?:el\s+|su\s+)?(?:valor|precio)\b|\bprecio\s+de\s+mercado\b/;
 /** Our outreach subject or a message / sender noun: a "topic" that is the outreach itself, never a carve. */
 const ES_OUTREACH = String.raw`(?:(?:la|su|sus|mi|mis|esta|esa|nuestra|el|los|las|estos|esos|tus|parte\s+de)\s+)*(?:casa|propiedad|venta|terreno|lote|inmueble|vivienda|ofertas?|propuestas?|vender\w*|compra|comprar\w*|mensajes?|textos?|texto|llamadas?|correos?|whats\w*|empresa|compania|negocio|equipo|oficina|ustedes|usted|numero|tema\s+de\s+la\s+(?:casa|propiedad|venta))\b`;
 const ES_CARVE = new RegExp(`^(?:${[
@@ -165,11 +170,11 @@ function clauseAfter(view, end) {
 
 /** Is a matched request narrowed by the rest of its clause (or a channel preference)? */
 function esCarved(view, m, kind) {
-  const said = m[0]; const end = m.index + said.length;
+  const said = m[0]; const idx = m.index ?? 0; const end = idx + said.length;
   const callOnly = ES_CALLISH.test(said) && !ES_TEXTISH.test(said);
   // the situational carve applies ONLY to a plain "no me llame(n)" / "no me marque(n)" [por favor]: never "vuelva a",
   // "nunca", "jamás", "ya no", "siga(n) llamando", "esté(n) llamando", "deje(n) de", "favor de no" or an intensifier
-  const plainCall = /^no\s+(?:(?:por favor|porfa)\s+)?(?:me|nos)\s+(?:llam(?:e|en|es)|marqu(?:e|en|es))$/.test(said) && !/\b(?:ya|de)\s*$/.test(view.slice(0, m.index));
+  const plainCall = /^no\s+(?:(?:por favor|porfa)\s+)?(?:me|nos)\s+(?:llam(?:e|en|es)|marqu(?:e|en|es))$/.test(said) && !/\b(?:ya|de)\s*$/.test(view.slice(0, idx));
   if (callOnly && (esTextOk(view) || (plainCall && ES_CALL_REASON.test(view.slice(end))))) return true;
   if (kind === 'none') return false;
   const { rest, question } = clauseAfter(view, end);
@@ -180,7 +185,16 @@ function esCarved(view, m, kind) {
   if (kind === 'bare') return question || r !== '';
   if (kind === 'number') return /^(?:del?|en)\s/.test(r) && !new RegExp(`^de\\s+${LIST}`).test(r);
   if (kind === 'noun' && /voz\b/.test(said)) return true; // voicemail is a channel, never a stop of texting
-  if (kind === 'noun' && /(?:ofertas?|propuestas?)$/.test(said) && (ES_OFFER_LEVEL.test(r) || ES_PRICE_ASK.test(view))) return true; // negotiation
+  if (kind === 'noun' && /(?:ofertas?|propuestas?)$/.test(said)) {
+    if (ES_OFFER_LEVEL.test(r)) return true; // an offer level or type: negotiation
+    // the price exception fails closed: the offer clause is only that, the rest of the message is itself no stop, and
+    // nothing absolute or dismissive is said ("no quiero ofertas ni que me escriban, cuánto vale da igual" is a stop)
+    if (r === '' && ES_PRICE_ASK.test(view) && !ES_ABSOLUTE.test(view) && !ES_PRICE_DISMISSED.test(view)) {
+      const clauseEnd = end + rest.length;
+      const other = `${view.slice(0, idx)} ${view.slice(clauseEnd)}`;
+      if (!spanishOptOut(other) && !englishOptOut(other)) return true;
+    }
+  }
   // mandar / enviar name contact only with no object or a message object; an offer qualified by its level is negotiation
   if (/\b(?:mand|envi)\w*$/.test(said)) {
     const o = ES_MESSAGE_OBJECT.exec(r);
@@ -198,12 +212,9 @@ function esCarved(view, m, kind) {
 export function spanishOptOut(text) {
   const view = spanishView(text);
   if (!view) return false;
+  // matchAll iterates on its own copy of each rule: esCarved may re-read a shorter text (the price exception)
   for (const { re, kind } of ES_RULES) {
-    re.lastIndex = 0;
-    for (let m = re.exec(view); m; m = re.exec(view)) {
-      if (!esCarved(view, m, kind)) return true;
-      if (m[0] === '') re.lastIndex += 1;
-    }
+    for (const m of view.matchAll(re)) if (!esCarved(view, m, kind)) return true;
   }
   return false;
 }
@@ -249,12 +260,11 @@ export function englishOptOut(text) {
   const view = enView(text);
   if (!view) return false;
   for (const { re, kind } of EN_RULES) {
-    re.lastIndex = 0;
-    for (let m = re.exec(view); m; m = re.exec(view)) {
+    for (const m of view.matchAll(re)) {
       const said = m[0];
       if (EN_CALLISH.test(said) && !EN_TEXTISH.test(said) && enTextOk(view)) continue;
       if (kind === 'none') return true;
-      const { rest } = clauseAfter(view, m.index + said.length);
+      const { rest } = clauseAfter(view, (m.index ?? 0) + said.length);
       const r = rest.slice((EN_FILLERS.exec(rest) ?? [''])[0].length).trim();
       if (kind === 'number') { if (/^(?:from|off|on|in)\s/.test(r) && !/^(?:from|off)\s+(?:your|ur|the|this)\s+(?:list|database|system|records|contacts)\b/.test(r)) continue; return true; }
       if (kind === 'transfer' && /^(?:the|a|an|that|this|it|your|those|these|any\s+(?!more))\b/.test(r)) continue;
