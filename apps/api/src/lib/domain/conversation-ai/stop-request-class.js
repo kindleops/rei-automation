@@ -92,6 +92,7 @@ const ES_RULES = [
   es(String.raw`\b${CL}\s+${REMOVE}(?:e|en|es|a|an|as)\s+de\s+${LIST}`, 'none'),
   es(String.raw`\b${REMOVE}\w*\s+(?:mi|mis|nuestro|nuestros)\s+(?:nombre|datos|informacion|numero|telefono|celular|contacto)\s+de\s+${LIST}`, 'none'),
   es(String.raw`\b(?:${REMOVE}|olvid|pierd)(?:e|en|a|ar|ad)\s+(?:mi|este|nuestro)\s+(?:numero|telefono|celular|cel)\b`, 'number'),
+  es(String.raw`\b${REMOVE}(?:e|en|a|ad)\s+(?:(?:mis|nuestros)\s+datos|(?:mi|nuestra)\s+informacion)\b`, 'number'),
   es(String.raw`\bd(?:a|e|en|ar)${CL}\s+de\s+baja\b|\b${CL}\s+(?:quiero|queremos|quisiera|deseo)\s+dar\s+de\s+baja\b|\b(?:quiero|queremos|deseo)\s+dar(?:me|nos)\s+de\s+baja\b`, 'none'),
   es(String.raw`\bcancel(?:e|en|a|ar)\s+(?:mi|la|nuestra)\s+suscripcion\b`, 'none'),
   // leave me alone
@@ -104,20 +105,45 @@ const ES_RULES = [
 
 const ES_FILLERS = /^\s*(?:(?:mas|ya|nunca|jamas|usted|ustedes|tu|por favor|porfa|otra vez|de nuevo)(?:\s+|$))*/;
 const ES_INTENSIFIER = /\b(?:mas|nunca|jamas|otra vez|de nuevo)\b/;
+/** Intensifiers make a request absolute: never a carve ("no me escriba para nada", "ahora ni nunca", "hasta nuevo aviso"). */
+const ES_ABSOLUTE = /\b(?:para\s+nada|de\s+ninguna\s+(?:manera|forma)|por\s+ningun\s+(?:motivo|medio|lado)|hasta\s+nuevo\s+aviso|de\s+una\s+vez|ni\s+nunca|nunca|jamas|de\s+esa\s+(?:forma|manera)|en\s+(?:la|su)\s+vida)\b/;
 const ES_MESSAGE_OBJECT = /^(?:(?:mas|ningun\w*|sus|tus|esos|estos)\s+)*(?:nada|mensajes?\s+de\s+voz|mensajes?|mensajitos|textos?|msjs?|mjs|sms|whats\w*|correos?|e-?mails?|propuestas|ofertas|informacion|info|cosas|publicidad|spam|propaganda|promociones|eso|esto)\b/;
+/** An offer qualified by its level is negotiation, not a stop ("deje de mandarme ofertas tan bajas"). */
+const ES_OFFER_LEVEL = /^(?:tan\b|asi\b|(?:muy\s+)?(?:bajas?|baratas?|ridiculas?|insultantes?|chiquitas?|pequenas?|menores)\b|por\s+(?:debajo|menos)\b|de\s+(?:ese|este|tan)\s+\w+|con\s+(?:ese|esos|este)\s+precio)/;
+/** Our outreach subject or a message / sender noun: a "topic" that is the outreach itself, never a carve. */
+const ES_OUTREACH = String.raw`(?:(?:la|su|sus|mi|mis|esta|esa|nuestra|el|los|las|estos|esos|tus|parte\s+de)\s+)*(?:casa|propiedad|venta|terreno|lote|inmueble|vivienda|ofertas?|propuestas?|vender\w*|compra|comprar\w*|mensajes?|textos?|texto|llamadas?|correos?|whats\w*|empresa|compania|negocio|equipo|oficina|ustedes|usted|numero|tema\s+de\s+la\s+(?:casa|propiedad|venta))\b`;
 const ES_CARVE = new RegExp(`^(?:${[
   String.raw`en\s+(?:ingles|espanol|english|spanish|otro\s+idioma)`,
   String.raw`(?:antes|despues)\s+de|hasta\b|hoy\b|manana\b|ahorita|ahora\b|todavia|aun\b|tan\s+(?:temprano|tarde)|temprano|tarde\b|a\s+estas?\s+horas?`,
   String.raw`de\s+(?:noche|madrugada)|en\s+la\s+(?:noche|manana|tarde|madrugada)|por\s+(?:la|las)\s+(?:noches?|mananas?|tardes?)|por\s+(?:ahora|ahorita|un\s+tiempo|unos\s+dias|el\s+momento|lo\s+pronto|un\s+rato)`,
   String.raw`(?:los|el|este|esta|cada)\s+(?:lunes|martes|miercoles|jueves|viernes|sabados?|domingos?|fines?\s+de\s+semana|semana|mes|noches?|tardes?|mananas?)`,
   String.raw`al\s+trabajo|en\s+el\s+trabajo|en\s+(?:la\s+)?casa|a\s+la\s+casa|un\s+(?:par|rato|ratito|momento|tiempo)|unos\s+(?:dias|meses)`,
-  String.raw`(?:de|sobre|con|acerca\s+de|para)\s+(?!nuevo\b)`,
-  String.raw`asi\b|(?:senor|senora|senorita|don|dona|sr|sra|mami|mija|mijo|amigo|amiga|joven|jefe|jefa|corazon|mi\s+amor|por\s+mi\s+nombre)\b`,
+  String.raw`tanto\b|tan\s+(?:seguido|frecuente\w*|a\s+menudo)|a\s+cada\s+rato|cada\s+rato|todos\s+los\s+dias|tantas\s+veces`,
+  String.raw`(?:de|sobre|con|acerca\s+de|para|respecto\s+(?:a|de))\s+(?!nuevo\b)(?!${ES_OUTREACH})`,
   String.raw`a\s+(?:mi|mis|su|sus|la|el|los|las|ese|esa)\s+(?!numero|telefono|celular|cel\b|whats)`,
 ].map((s) => `(?:${s})`).join('|')})`);
+/** llamar in its naming sense ("deje de llamarme señora", "no me llame así"): never escribir, "vuelva a llamar", "déjeme en paz". */
+const ES_NAMING = /^(?:asi\b|(?:senor|senora|senorita|don|dona|sr|sra|mami|mija|mijo|amigo|amiga|joven|jefe|jefa|corazon|mi\s+amor|por\s+mi\s+nombre)\b)/;
+/** A call refusal with its reason ("no me llame, estoy en el trabajo", "no me llame que estoy manejando"). */
+const ES_CALL_REASON = /^\s*[,.;]?\s*(?:que\s+|porque\s+|pues\s+|ya\s+que\s+)?(?:estoy|ando|voy|estamos|andamos|tengo|no\s+puedo\s+(?:contestar|hablar))\b/;
+/** A coordinated contact request ("ni me escriban ni me llamen antes del lunes"): the qualifier after it applies to both. */
+const ES_COORDINATED = new RegExp(String.raw`^(?:(?:ni|y|o)\s+(?:no\s+)?(?:(?:me|nos)\s+)?(?:${S_SUBJ}|${W_SUBJ}|${S_INF}(?:me|nos)?)\b\s*)+`);
 const ES_CALLISH = /\b(?:llam|marc|telefone|voz|correo|e-?mail)/;
 const ES_TEXTISH = /\b(?:escrib|mand|envi|texte|texe|mensaj(?!es\s+de\s+voz)|contact|molest|acos|fastidi|whats|sms|textos?)/;
-const ES_TEXT_OK = /\b(?:mandeme|mandame|mandenme|envieme|enviame|envienme|escribame|escribeme|escribanme|escribime|texteeme|texteame|texteenme|mensajeeme)\b|\b(?:prefiero|mejor|solo|solamente|unicamente|nada\s+mas)\s+(?:por\s+)?(?:un\s+|el\s+)?(?:mensajes?|mensajitos?|textos?|whats\w*|sms|escrito)\b|\b(?:mensajes?|textos?|whats\w*)\s+(?:esta|estan)\s+bien\b/;
+const ES_TEXT_OK = /\b(?:mandeme|mandame|mandenme|envieme|enviame|envienme|escribame|escribeme|escribanme|escribime|texteeme|texteame|texteenme|mensajeeme)\b|\b(?:prefiero|mejor|solo|solamente|unicamente|nada\s+mas)\s+(?:por\s+)?(?:un\s+|el\s+)?(?:mensajes?|mensajitos?|textos?|whats\w*|sms|escrito)\b|\b(?:mensajes?|textos?|whats\w*)\s+(?:esta|estan)\s+bien\b/g;
+/** A carrier keyword as a word anywhere: explicit STOP is suppression whatever else the message says (owner rule). */
+const CARRIER = /\b(?:stop|unsubscribe|basta|alto|end|quit|cancel)\b/;
+
+/** A text affirmative that is not itself negated in its clause ("no me llame ni me escriba" has none). */
+function affirmative(view, re, neg) {
+  re.lastIndex = 0;
+  for (let m = re.exec(view); m; m = re.exec(view)) {
+    const before = view.slice(0, m.index); const cut = Math.max(before.lastIndexOf(','), before.lastIndexOf('.'), before.lastIndexOf(';'), before.lastIndexOf('!'), before.lastIndexOf('?'));
+    if (!neg.test(before.slice(cut + 1))) return true;
+  }
+  return false;
+}
+const esTextOk = (view) => !CARRIER.test(view) && affirmative(view, ES_TEXT_OK, /\b(?:no|ni|nunca|jamas)\b/);
 
 function clauseAfter(view, end) {
   const tail = view.slice(end);
@@ -127,21 +153,28 @@ function clauseAfter(view, end) {
 
 /** Is a matched request narrowed by the rest of its clause (or a channel preference)? */
 function esCarved(view, m, kind) {
-  const said = m[0];
-  if (ES_CALLISH.test(said) && !ES_TEXTISH.test(said) && ES_TEXT_OK.test(view)) return true;
+  const said = m[0]; const end = m.index + said.length;
+  const callOnly = ES_CALLISH.test(said) && !ES_TEXTISH.test(said);
+  if (callOnly && (esTextOk(view) || ES_CALL_REASON.test(view.slice(end)))) return true;
   if (kind === 'none') return false;
-  const { rest, question } = clauseAfter(view, m.index + said.length);
+  const { rest, question } = clauseAfter(view, end);
+  if (ES_ABSOLUTE.test(rest)) return false;
   const lead = (ES_FILLERS.exec(rest) ?? [''])[0];
   let r = rest.slice(lead.length).trim();
-  if (kind === 'weak') return !((ES_INTENSIFIER.test(lead) || /vuelv/.test(said)) && r === '');
+  if (kind === 'weak') return !(((ES_INTENSIFIER.test(lead) || /vuelv/.test(said)) && r === '') || new RegExp(`^(?:de|sobre|acerca\\s+de)\\s+${ES_OUTREACH}`).test(r));
   if (kind === 'bare') return question || r !== '';
   if (kind === 'number') return /^(?:del?|en)\s/.test(r) && !new RegExp(`^de\\s+${LIST}`).test(r);
-  // mandar / enviar name contact only with no object or a message object
+  if (kind === 'noun' && /voz\b/.test(said)) return true; // voicemail is a channel, never a stop of texting
+  // mandar / enviar name contact only with no object or a message object; an offer qualified by its level is negotiation
   if (/\b(?:mand|envi)\w*$/.test(said)) {
     const o = ES_MESSAGE_OBJECT.exec(r);
-    if (o) r = r.slice(o[0].length).replace(ES_FILLERS, '').trim();
-    else if (r !== '') return true;
+    if (o) {
+      r = r.slice(o[0].length).replace(ES_FILLERS, '').trim();
+      if (/(?:ofertas|propuestas)$/.test(o[0]) && ES_OFFER_LEVEL.test(r)) return true;
+    } else if (r !== '') return true;
   }
+  r = r.replace(ES_COORDINATED, '').trim();
+  if (/\bllam/.test(said) && !/vuelv/.test(said) && ES_NAMING.test(r)) return true;
   return ES_CARVE.test(r);
 }
 
@@ -163,35 +196,35 @@ export function spanishOptOut(text) {
 const enView = (text) => String(text ?? '').normalize('NFKC').toLowerCase().replace(/[‘’ʼ′`]/g, "'").replace(/\s+/g, ' ').trim();
 const DONT = String.raw`\b(?:do\s*n'?t|dont|do\s+not|never)`;
 const ADV = String.raw`(?:(?:ever|again|even|please|pls)\s+)`;
+const NOT_WANT = String.raw`\b(?:do\s*n'?t|dont|do\s+not)\s+(?:want|wish|need)`;
 const en = (re, kind) => ({ re: new RegExp(re, 'g'), kind });
 const EN_RULES = [
   en(String.raw`${DONT}\s+${ADV}+(?:text|contact|message|msg|call|bother)(?:ing)?\b`, 'request'),
+  en(String.raw`${DONT}\s+${ADV}*(?:call|text|contact|message|msg)\s+(?:or|nor|and|n|&)\s+(?:me\s+)?(?:text|call|message|msg|contact|e-?mail)\b`, 'request'),
   en(String.raw`${DONT}\s+${ADV}*write\s+(?:to\s+)?(?:me|us)\b`, 'request'),
   en(String.raw`${DONT}\s+${ADV}*e-?mail\s+(?:me|us)\b`, 'transfer'),
   en(String.raw`${DONT}\s+${ADV}*reach\s+out\s+(?:to\s+)?(?:me|us)\b`, 'request'),
   en(String.raw`${DONT}\s+${ADV}*reach\s+out(?:\s+again|\s+anymore)?\s*(?:$|[.,;!])`, 'none'),
-  en(String.raw`\b(?:do\s*n'?t|dont|do\s+not)\s+want\s+(?:any\s*more|any|your|these|no\s+more|more)\s+(?:texts?|messages?|calls?|e-?mails?|voicemails?)\b`, 'want'),
-  en(String.raw`\b(?:do\s*n'?t|dont|do\s+not)\s+want\s+to\s+be\s+(?:contacted|texted|messaged|called|bothered|reached)\b`, 'request'),
+  en(String.raw`${NOT_WANT}\s+(?:any\s*more|any|your|these|no\s+more|more)\s+(?:texts?|messages?|calls?|e-?mails?|voicemails?)\b`, 'want'),
+  en(String.raw`${NOT_WANT}\s+to\s+be\s+(?:contacted|texted|messaged|called|bothered|reached)\b`, 'request'),
+  en(String.raw`${NOT_WANT}\s+to\s+hear\s+from\s+(?:you|u|y'?all|your\s+(?:company|team))\b`, 'request'),
   en(String.raw`\b(?:get|take|remove|delete|drop)\s+(?:me|us|my\s+(?:number|name|info)|this\s+number|our\s+(?:number|names?))\s+(?:off|from|out\s+of)\s+(?:of\s+)?(?:your|the|this|ur|that|all\s+(?:your|ur))\s+(?:list|lists|database|system|records|contacts|mailing\s+list|call\s+list|texting\s+list|marketing\s+list)\b`, 'none'),
-  en(String.raw`\bi\s+want\s+(?:off|out\s+of)\s+(?:your|the|this|ur)\s+(?:list|lists|database|system)\b|\bremove\s+us\s*[.!]*$`, 'none'),
+  en(String.raw`\bi\s+want\s+(?:off|out\s+of)\s+(?:your|the|this|ur)\s+(?:list|lists|database|system)\b|\bremove\s+us\s*[.!]*$|\boff\s+(?:of\s+)?(?:your|ur|the|this)\s+(?:list|lists|mailing\s+list|call\s+list|texting\s+list|contact\s+list)\b(?!\s+of\s+(?!contacts))`, 'none'),
   en(String.raw`\b(?:delete|erase|lose|forget)\s+(?:my|this|our)\s+(?:number|phone\s+number|cell(?:\s+number)?|info|information|contact(?:\s+info)?)\b`, 'number'),
   en(String.raw`\bcease\s+and\s+desist\b|\bleave\s+(?:me|us)\s+(?:the\s+)?(?:f+|fuck\w*|f\*+k\w*|hell|heck|freak\w*|frick\w*|frig\w*)?\s*alone\b|\bno\s+(?:further|more)\s+(?:contact|communication|outreach)\b`, 'none'),
   en(String.raw`^\s*dnc\s*[.!]*$|\b(?:put|add|place)\s+(?:me|us|this\s+number|my\s+number)\s+(?:on|to)\s+(?:your|the|ur)\s+(?:dnc|do\s+not\s+(?:call|contact|text))\s+list\b`, 'none'),
   en(String.raw`\b(?:sue|report|lawyer|attorney|lawsuit|police)\b[^.!?]{0,40}\bif\s+(?:you|u)\s+(?:text|call|contact|message)|\bif\s+(?:you|u)\s+(?:text|call|contact|message)\s+(?:me\s+|us\s+)?again\b[^.!?]{0,40}\b(?:sue|report|lawyer|attorney|police)\b`, 'none'),
 ];
 const EN_FILLERS = /^\s*(?:(?:me|us|again|anymore|any\s+more|ever|please|pls|ok|okay|thanks?|thank\s+you)(?:\s+|$))*/;
-const EN_CARVE = /^(?:in\s+(?:spanish|english|another\s+language)|before|after|until|till|at\s+(?:work|night|home|this\s+hour)|on\s+(?:weekends?|sundays?|saturdays?|the\s+weekend|my\s+(?:work|office))|today|tonight|this\s+(?:week|weekend|morning|afternoon|evening)|so\s+(?:early|late)|right\s+now|for\s+(?:now|a\s+(?:while|bit|few\s+days|week))|yet\b|during|about\b|regarding\b|to\s+(?:the|my|his|her|their)\s+(?!number|phone|cell))/;
+const EN_ABSOLUTE = /\b(?:at\s+all|for\s+any\s+reason|in\s+any\s+way|until\s+further\s+notice|ever\s+again|never\s+again)\b/;
+/** Our outreach subject: "about selling", "regarding my home", "about the house" are the outreach itself, never a carve. */
+const EN_OUTREACH = String.raw`(?:(?:the|my|this|that|your|our|a|any)\s+)*(?:sell\w*|sale|house|home|property|properties|land|lot|place|offers?|buy\w*|it|this|that|real\s+estate)\b`;
+const EN_CARVE = new RegExp(String.raw`^(?:in\s+(?:spanish|english|another\s+language)|before|after|until|till|at\s+(?:work|night|home|this\s+hour)|on\s+(?:weekends?|sundays?|saturdays?|the\s+weekend|my\s+(?:work|office))|today|tonight|this\s+(?:week|weekend|morning|afternoon|evening)|so\s+(?:early|late|much|often)|right\s+now|for\s+(?:now|a\s+(?:while|bit|few\s+days|week))|yet\b|during|(?:about|regarding|re:?)\s+(?!${EN_OUTREACH})|to\s+(?:the|my|his|her|their)\s+(?!number|phone|cell))`);
 const EN_CALLISH = /\b(?:call|phone|e-?mail|voicemail)/;
 const EN_TEXTISH = /\b(?:text|message|msg|contact|bother|write|sms|reach)/;
 const EN_TEXT_OK = /\btext(?:ing)?\s+(?:is\s+)?(?:fine|ok|okay|better|good|works|only|instead)|\btexts?\s+(?:are|is)\s+(?:fine|ok|okay|better)|\btext\s+(?:me|it|us)\b|\bjust\s+text|\btext\s+only|\bprefer\s+(?:to\s+)?text|\brather\s+text|\byou\s+can\s+text|\bsend\s+(?:me\s+)?a\s+text|\bmessage\s+me\b/g;
-/** A text affirmative that is not itself negated ("text me" in "don't text me" is not one). */
-function enTextOk(view) {
-  EN_TEXT_OK.lastIndex = 0;
-  for (let m = EN_TEXT_OK.exec(view); m; m = EN_TEXT_OK.exec(view)) {
-    if (!/(?:do\s*n'?t|dont|do\s+not|never|no|stop|quit)\s+(?:\w+\s+){0,2}$/.test(view.slice(Math.max(0, m.index - 30), m.index))) return true;
-  }
-  return false;
-}
+/** A text affirmative not negated in its own clause ("text me" in "don't call or text me" is not one), and no STOP. */
+const enTextOk = (view) => !CARRIER.test(view) && affirmative(view, EN_TEXT_OK, /\b(?:do\s*n'?t|dont|do\s+not|never|no|not|stop|quit)\b/);
 
 /** An English refusal of further contact beyond the carrier keywords, read by class with its carves. */
 export function englishOptOut(text) {
@@ -201,15 +234,14 @@ export function englishOptOut(text) {
     re.lastIndex = 0;
     for (let m = re.exec(view); m; m = re.exec(view)) {
       const said = m[0];
-      const channel = EN_CALLISH.test(said) && !EN_TEXTISH.test(said) && enTextOk(view);
-      if (channel) continue;
+      if (EN_CALLISH.test(said) && !EN_TEXTISH.test(said) && enTextOk(view)) continue;
       if (kind === 'none') return true;
       const { rest } = clauseAfter(view, m.index + said.length);
       const r = rest.slice((EN_FILLERS.exec(rest) ?? [''])[0].length).trim();
       if (kind === 'number') { if (/^(?:from|off|on|in)\s/.test(r) && !/^(?:from|off)\s+(?:your|ur|the|this)\s+(?:list|database|system|records|contacts)\b/.test(r)) continue; return true; }
       if (kind === 'transfer' && /^(?:the|a|an|that|this|it|your|those|these|any\s+(?!more))\b/.test(r)) continue;
       if (kind === 'want' && /^(?:to|going|for|sent|from\s+(?!you|u\b|y'?all))\b/.test(r)) continue;
-      if (EN_CARVE.test(r)) continue;
+      if (!EN_ABSOLUTE.test(rest) && EN_CARVE.test(r)) continue;
       return true;
     }
   }

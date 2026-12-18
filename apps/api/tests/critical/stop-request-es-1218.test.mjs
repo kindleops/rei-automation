@@ -4,6 +4,12 @@
 // action-gateway execution, the row gate, the fact ledger, the lead events). Table tests both ways; each phrase is also
 // checked accent-free, upper-case, lower-case and in mixed case. The same table runs in AGNTEI
 // (packages/engine/test/acq-stop-es-1218.test.ts).
+// Round-2 rulings: intensifiers ("para nada", "de ninguna manera", "hasta nuevo aviso", "ni nunca", "de una vez") and our
+// outreach subject / a message or sender noun ("sobre la casa", "de su empresa", "con sus mensajes") are stops, never
+// carves; a vocative carves only llamar in its naming sense ("deje de llamarme señora"); explicit STOP anywhere wins
+// over a channel preference. Operator rulings, NOT stops: an offer qualified by its level ("ofertas tan bajas"), a call
+// refusal with its reason ("no me llame, estoy en el trabajo"), voicemail ("no quiero mensajes de voz"), a time that
+// applies to coordinated verbs ("ni me escriban ni me llamen antes del lunes"), frequency ("no me escriban tanto").
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { isStopRequest } from '../../src/lib/domain/conversation-ai/stop-request.js'
@@ -36,7 +42,20 @@ const STOP_ES = [
   "no molesten", "dejen de llamar", "deje de molestar", "dejen de molestar", "paren de escribir", "no más textos",
   "ya basta de mensajes", "basta ya", "alto ya", "párenle con los mensajes", "no deseo ser contactado",
   "cancelen mi suscripción", "olvide mi número", "pierda mi número", "si me vuelven a escribir los demando",
-  "no vuelvan a buscarme",
+  "no vuelvan a buscarme", "no me escriba para nada", "no me contacte de ninguna manera",
+  "no me contacte de ninguna forma", "no me escriba más sobre la casa", "no me mande más mensajes sobre la casa",
+  "no me mande más ofertas de la casa", "no me escriba señora", "No me escriba más señor",
+  "no me mande mensajes señora", "no me escriba ahora ni nunca", "no me escriba hoy ni mañana ni nunca",
+  "no me escriba de esa forma", "no me llame para nada", "deje de escribirme sobre la casa",
+  "deje de escribirme señor", "no me escriban para nada más", "no me escriban hasta nuevo aviso",
+  "no me escriban con sus ofertas", "no me vuelva a escribir sobre la casa", "no me envíen mensajes de texto",
+  "no quiero más mensajes de ustedes", "no quiero mensajes de su empresa",
+  "paren de mandarme mensajes de su compañía", "no quiero que me escriban de su compañía",
+  "no me molesten con sus mensajes", "déjenme en paz con sus mensajes", "déjeme en paz de una vez",
+  "déjeme en paz de una vez por todas", "déjeme en paz señor", "no me vuelva a escribir señor",
+  "no me molesten amigo", "no me vuelvan a llamar joven", "No me llame, escríbame. STOP",
+  "no me llame ni me escriba nunca", "déjame en paz, ya te dije que lo pienso", "eliminen mis datos",
+  "no me hable de la casa",
 ]
 const STOP_EN = [
   "don't text me again", "remove me from your list", "leave me alone", "lose my number", "don't contact me",
@@ -49,6 +68,12 @@ const STOP_EN = [
   "I want off your list", "delete my info", "erase this number", "take this number off your list",
   "don't write to me again", "cease and desist", "leave me the f alone", "leave us alone", "lose this number",
   "no further contact", "DNC", "I'll sue if you text again", "remove us from your list",
+  "don't ever text me about selling", "do not ever contact me regarding my home",
+  "don't write to me about the house", "I don't want any more texts about the house",
+  "I don't want to be contacted about the property", "STOP. don't call me, text me",
+  "Stop! Don't call me, just text", "STOP don't call text only", "don't call me, text me STOP",
+  "don't ever call or text me again", "never call or text me", "don't call or text me ever",
+  "I do not wish to be contacted", "I don't want to hear from you again", "off your list please", "don‘t text me",
 ]
 const NOT_STOP_ES = [
   "no me interesa por ahora", "no estoy vendiendo", "¿me puede escribir mañana?", "escríbame más tarde",
@@ -80,7 +105,9 @@ const NOT_STOP_ES = [
   "¿me puede quitar de la lista de espera?", "sáquenme de la lista de herederos",
   "ya dejé de mandarle mensajes a mi hermano", "le dejé de mandar mensajes", "dejé de buscar casa",
   "Ya dejé de buscar casa, pero dígame su oferta", "no me sacó de la lista",
-  "no me moleste con preguntas tontas pero dígame el precio",
+  "no me moleste con preguntas tontas pero dígame el precio", "deje de mandarme ofertas tan bajas",
+  "no me vuelva a mandar ofertas tan bajas", "no me llame, estoy en el trabajo", "no me llame que estoy manejando",
+  "no quiero mensajes de voz", "ni me escriban ni me llamen antes del lunes", "no me escriban tanto",
 ]
 const NOT_STOP_EN = [
   "text me tomorrow", "can you call me again later", "I didn't get your text", "nobody contacted me",
