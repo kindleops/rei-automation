@@ -61,7 +61,7 @@ const CL = '(?:me|nos)';
 const NEG = String.raw`\b(?:no|nunca|jamas|ni)(?:\s+(?:mas|nunca|jamas))?(?:\s+(?:por favor|porfa))?`;
 const AGAIN = String.raw`vuelv(?:a|an|as|amos)\s+a`;
 const CONT = String.raw`(?:sig(?:a|an|as)|est(?:e|en|es|expret))`;
-const NOUN = String.raw`(?:mensajes\s+de\s+voz|llamadas?|correos?|e-?mails?|mensajes?|mensajitos|textos?|msjs?|sms|whats\w*|contacto|publicidad|spam)`;
+const NOUN = String.raw`(?:mensajes\s+de\s+voz|llamadas?|correos?|e-?mails?|mensajes?|mensajitos|textos?|msjs?|sms|whats\w*|contacto|publicidad|spam|ofertas?|propuestas?)`;
 const LIST = String.raw`(?:(?:su|sus|la|las|el|los|tu|tus|esta|este|esa|ese|vuestra)\s+)?(?:listas?|listado|bases?\s+de\s+datos|contactos|registros?|sistema|directorio|agenda|campana|envios)\b(?!\s+de\s+(?!(?:contactos|envios|mensajes|correos?|clientes|llamadas|marketing|difusion|distribucion|prospectos|vendedores|propietarios|duenos|ustedes|la\s+empresa|su\s+empresa)\b))`;
 const REMOVE = '(?:borr|elimin|quit|saqu|sac|retir|remuev|remov|tach|baj|excluy|suprim|desapunt)';
 
@@ -100,7 +100,7 @@ const ES_RULES = [
   // enough
   es(String.raw`\bbasta\s+(?:ya\s+)?(?:de|con)\s+(?:(?:los|sus|tus|tanto|tantos|estos|esos)\s+)?(?:mensajes|mensajitos|textos|llamadas|sms|msjs|molestar|escribir\w*|mandar\w*)\b|\bparen(?:le)?\s+(?:ya\s+)?(?:con|de)\s+(?:(?:los|sus|tus|tanto|tantos)\s+)?(?:mensajes|mensajitos|textos|llamadas|msjs)\b|^(?:ya\s+)?(?:basta|alto|parenle)(?:\s+ya)?(?:\s+por\s+favor)?[.!¡ ]*$`, 'none'),
   // nothing more to do with us
-  es(String.raw`\bno\s+(?:quiero|queremos)\s+saber\s+(?:nada|mas)\s+de\s+(?:ustedes|usted|ti|su\s+(?:empresa|compania))\b|\bolvid(?:ense|ese|ate|en)\s+de\s+(?:mi|nosotros)\b`, 'none'),
+  es(String.raw`\bno\s+(?:quiero|queremos)\s+saber\s+(?:nada|mas)\s+de\s+(?:ustedes|usted|ti|su\s+(?:empresa|compania))\b|\bno\s+(?:quiero|queremos)\s+saber\s+(?:nada|mas)(?:\s+mas)?\s*(?=$|[.,;!?])|\bolvid(?:ense|ese|ate|en)\s+de\s+(?:mi|nosotros)\b`, 'none'),
   es(String.raw`\b(?:voy|vamos)\s+a\s+(?:demandar|denunciar|reportar|bloquear)\w*[^.!?]{0,40}\bsi\s+${CL}\s+(?:vuelve|vuelven|vuelves|siguen|sigue|sigues)\b`, 'none'),
   // a threat if contacted again
   es(String.raw`\bsi\s+${CL}\s+(?:vuelve|vuelven|vuelves|siguen|sigue|sigues)\s+(?:a\s+)?(?:escribi|llama|manda|envia|molesta|contacta|textea|busca)\w*[^.!?]{0,60}\b(?:demand|denunci|report|polic|abogad)`, 'none'),
@@ -127,10 +127,15 @@ const ES_CARVE = new RegExp(`^(?:${[
 ].map((s) => `(?:${s})`).join('|')})`);
 /** llamar in its naming sense ("deje de llamarme señora", "no me llame así"): never escribir, "vuelva a llamar", "déjeme en paz". */
 const ES_NAMING = /^(?:asi\b|(?:senor|senora|senorita|don|dona|sr|sra|mami|mija|mijo|amigo|amiga|joven|jefe|jefa|corazon|mi\s+amor|por\s+mi\s+nombre)\b)/;
-/** A call refusal with its reason ("no me llame, estoy en el trabajo", "no me llame que estoy manejando"). */
-const ES_CALL_REASON = /^\s*[,.;]?\s*(?:que\s+|porque\s+|pues\s+|ya\s+que\s+)?(?:(?:estoy|ando|estamos|andamos|voy|vamos)\s+(?:en\s+(?:el\s+|la\s+|una\s+)?(?:trabajo|junta|reunion|clase|iglesia|hospital|camino|carro|escuela|cita|consulta)|manejando|trabajando|ocupad[oa]s?|comiendo|durmiendo|de\s+viaje|afuera|fuera|con\s+(?:clientes|mi\s+familia|los\s+ninos))|(?:ahorita\s+|ahora\s+)?no\s+puedo\s+(?:contestar|hablar)(?:\s+(?:ahorita|ahora|en\s+este\s+momento))?)\b/;
-/** A hostile, legal or refusing reason is never a situational one ("no me llame, voy a reportarlos", "estoy harto"). */
-const ES_HOSTILE_REASON = /\b(?:hart[oa]s?|cansad[oa]s?|molest\w*|bloque\w*|report\w*|demand\w*|denunci\w*|abogad\w*|polic\w*|no\s+me\s+interesa|ya\s+(?:les|le|te)\s+dije)\b/;
+/**
+ * A call refusal with a situational, temporary reason is a channel / time note, not a stop, ONLY when the whole rest of
+ * the message is one reason from this closed list, optionally followed by one callback phrase ("no me llame, estoy en una
+ * junta, le marco luego"). Anything else after it (a permanence word, an insult, a refusal, "no vendo", "por su culpa")
+ * fails closed: a stop, as on base.
+ */
+const ES_SITUATION = String.raw`(?:(?:estoy|ando|estamos|andamos|voy|vamos)\s+(?:en\s+(?:el\s+|la\s+|una\s+)?(?:trabajo|junta|reunion|clase|iglesia|hospital|camino|carro|escuela|cita|consulta)|manejando|trabajando|ocupad[oa]s?|comiendo|durmiendo|de\s+viaje|afuera|fuera|con\s+(?:clientes|mi\s+familia|los\s+ninos))|(?:ahorita\s+|ahora\s+)?no\s+puedo\s+(?:contestar|hablar)(?:\s+(?:ahorita|ahora|en\s+este\s+momento))?)`;
+const ES_CALLBACK = String.raw`(?:(?:yo\s+)?(?:le|te|les)\s+(?:escribo|llamo|marco|hablo|contesto|regreso\s+la\s+llamada)(?:\s+(?:luego|mas\s+tarde|despues|ahorita|en\s+un\s+rato|manana))?|luego|mas\s+tarde|despues|ahorita|en\s+un\s+rato|manana|hoy\s+no)`;
+const ES_CALL_REASON = new RegExp(String.raw`^\s*[,.;]?\s*(?:que\s+|porque\s+|pues\s+|ya\s+que\s+)?${ES_SITUATION}(?:\s*[,.;]?\s*(?:y\s+)?${ES_CALLBACK})?\s*[.!]*\s*$`);
 /** A coordinated contact request ("ni me escriban ni me llamen antes del lunes"): the qualifier after it applies to both. */
 const ES_COORDINATED = new RegExp(String.raw`^(?:(?:ni|y|o)\s+(?:no\s+)?(?:(?:me|nos)\s+)?(?:${S_SUBJ}|${W_SUBJ}|${S_INF}(?:me|nos)?)\b\s*)+`);
 const ES_CALLISH = /\b(?:llam|marc|telefone|voz|correo|e-?mail)/;
@@ -160,7 +165,7 @@ function clauseAfter(view, end) {
 function esCarved(view, m, kind) {
   const said = m[0]; const end = m.index + said.length;
   const callOnly = ES_CALLISH.test(said) && !ES_TEXTISH.test(said);
-  if (callOnly && (esTextOk(view) || (ES_CALL_REASON.test(view.slice(end)) && !ES_HOSTILE_REASON.test(view.slice(end))))) return true;
+  if (callOnly && (esTextOk(view) || ES_CALL_REASON.test(view.slice(end)))) return true;
   if (kind === 'none') return false;
   const { rest, question } = clauseAfter(view, end);
   if (ES_ABSOLUTE.test(rest)) return false;
@@ -170,6 +175,7 @@ function esCarved(view, m, kind) {
   if (kind === 'bare') return question || r !== '';
   if (kind === 'number') return /^(?:del?|en)\s/.test(r) && !new RegExp(`^de\\s+${LIST}`).test(r);
   if (kind === 'noun' && /voz\b/.test(said)) return true; // voicemail is a channel, never a stop of texting
+  if (kind === 'noun' && /(?:ofertas?|propuestas?)$/.test(said) && ES_OFFER_LEVEL.test(r)) return true; // negotiation
   // mandar / enviar name contact only with no object or a message object; an offer qualified by its level is negotiation
   if (/\b(?:mand|envi)\w*$/.test(said)) {
     const o = ES_MESSAGE_OBJECT.exec(r);
@@ -215,6 +221,7 @@ const EN_RULES = [
   en(String.raw`${NOT_WANT}\s+to\s+hear\s+from\s+(?:you|u|y'?all|your\s+(?:company|team))\b`, 'request'),
   en(String.raw`\b(?:get|take|remove|delete|drop)\s+(?:me|us|my\s+(?:number|name|info)|this\s+number|our\s+(?:number|names?))\s+(?:off|from|out\s+of)\s+(?:of\s+)?(?:your|the|this|ur|that|all\s+(?:your|ur))\s+(?:list|lists|database|system|records|contacts|mailing\s+list|call\s+list|texting\s+list|marketing\s+list)\b`, 'none'),
   en(String.raw`\bi\s+want\s+(?:off|out\s+of)\s+(?:your|the|this|ur)\s+(?:list|lists|database|system)\b|\bremove\s+us\s*[.!]*$|\boff\s+(?:of\s+)?(?:your|ur|the|this)\s+(?:list|lists|mailing\s+list|call\s+list|texting\s+list|contact\s+list)\b(?!\s+of\s+(?!contacts))`, 'none'),
+  en(String.raw`(?:^|[.,;!?]\s*)(?:just\s+|please\s+|now\s+)?go\s+away\b|(?:^|[.,;!?\n])\s*(?:ok\s+|okay\s+|no\s+)?(?:end|quit(?:\s+it)?|cancel|stop\s+it)(?:\s+(?:please|pls|now|already))?\s*(?=$|[.,;!?\n])`, 'none'),
   en(String.raw`^\s*(?:block(?:\s+(?:me|this\s+number|my\s+number))?|never\s+again|(?:please\s+)?(?:do\s*n'?t|dont|do\s+not)\s+bother(?:\s+(?:me|us))?(?:\s+(?:again|anymore|any\s+more))?)\s*[.!]*$|\bf+\s+off\b|\bf[*#@]+(?:k)?\s*off\b`, 'none'),
   en(String.raw`\b(?:delete|erase|lose|forget|remove)\s+(?:my|this|our)\s+(?:number|phone\s+number|cell(?:\s+number)?|info|information|contact(?:\s+info)?)\b`, 'number'),
   en(String.raw`\bcease\s+and\s+desist\b|\bleave\s+(?:me|us)\s+(?:the\s+)?(?:f+|fuck\w*|f[*#@]+(?:k\w*)?|hell|heck|freak\w*|frick\w*|frig\w*)?\s*alone\b|\bno\s+(?:further|more)\s+(?:contact|communication|outreach)\b`, 'none'),

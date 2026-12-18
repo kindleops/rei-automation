@@ -13,6 +13,10 @@
 // Round 3: a call refusal is carved only for a situational, temporary reason (never a hostile / legal one); a temporary
 // "stop writing" ("no me escriba por ahora", "don't text me for now") is a stop; end / quit / cancel / basta / alto are
 // carrier keywords only as a standalone sentence.
+// Round 4: a call refusal is carved as situational ONLY when the whole rest of the message is one reason from a closed
+// list, optionally followed by one callback phrase ("no me llame, estoy en una junta, le marco luego"); anything else
+// fails closed ("no me llame, estoy ocupado, no vendo" is a stop). Ruling (safe side): a refusal qualified by "ahorita"
+// before its reason stays a stop ("no me llame ahorita, estoy ocupado", "no me moleste ahorita, estoy trabajando").
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { isStopRequest } from '../../src/lib/domain/conversation-ai/stop-request.js'
@@ -63,7 +67,13 @@ const STOP_ES = [
   "no me llame, estoy cansado de sus llamadas", "no me llame que estoy harto", "no me llame, tengo abogado",
   "no me llamen, estamos hartos de sus llamadas", "no me escriba por ahora", "no me escriba por un tiempo",
   "no me escriba ahora", "voy a reportarlos si me vuelven a escribir", "no quiero saber nada de ustedes",
-  "olvídense de mí",
+  "olvídense de mí", "no me llame, estoy ocupado, nunca más", "no me llame, estoy ocupado para siempre",
+  "no me llame, estoy ocupado siempre", "no me llame, estoy en el trabajo todo el tiempo",
+  "no me llame, estoy de viaje permanentemente", "no me llame, estoy en el trabajo, pinches estafadores",
+  "no me llame, estoy en el hospital por su culpa", "no me llame, estoy ocupado, ya no quiero nada",
+  "no me llamen, estamos ocupados, no queremos vender nunca", "no me llame, estoy ocupado, no vendo",
+  "no me llame ahorita, estoy ocupado", "no me moleste ahorita, estoy trabajando", "no quiero ofertas",
+  "no quiero más ofertas", "no quiero saber nada más",
 ]
 const STOP_EN = [
   "don't text me again", "remove me from your list", "leave me alone", "lose my number", "don't contact me",
@@ -83,7 +93,7 @@ const STOP_EN = [
   "don't ever call or text me again", "never call or text me", "don't call or text me ever",
   "I do not wish to be contacted", "I don't want to hear from you again", "off your list please", "don‘t text me",
   "don't text me for now", "leave me the f*** alone", "block", "never again", "f off", "do n't text me",
-  "remove my number", "don't bother",
+  "remove my number", "don't bother", "go away", "cancel please", "ok. end", "no. quit.", "Quit it",
 ]
 const NOT_STOP_ES = [
   "no me interesa por ahora", "no estoy vendiendo", "¿me puede escribir mañana?", "escríbame más tarde",
@@ -119,6 +129,8 @@ const NOT_STOP_ES = [
   "no me vuelva a mandar ofertas tan bajas", "no me llame, estoy en el trabajo", "no me llame que estoy manejando",
   "no quiero mensajes de voz", "ni me escriban ni me llamen antes del lunes", "no me escriban tanto",
   "no me llame, escríbame, el precio está muy alto", "me parece alto el precio, no me llame, mándeme mensaje",
+  "no me llame, estoy en una junta, le marco luego", "no me llame, estoy comiendo, más tarde",
+  "no puedo contestar ahorita", "deje de molestarme con eso",
 ]
 const NOT_STOP_EN = [
   "text me tomorrow", "can you call me again later", "I didn't get your text", "nobody contacted me",
