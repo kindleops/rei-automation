@@ -52,16 +52,19 @@ const FORTHCOMING_RE = /\b(?:can'?t|cannot|can\s+not|don'?t|do\s+not|won'?t|not\
 // A QUESTION about the seller's own price or other offers stays allowed ("Do you have a price in mind?").
 const OFFER_TERMS_RE = /\b(?:offers?|(?<!\b(?:phone|this|that|best|right|wrong|your|cell|text|contact|good)\s)numbers?|price|pricing|ballpark|figures?|quotes?|estimates?|valuations?|apprais\w+|closing\s+(?:dates?|costs?|timeline)|close\s+(?:date|by|on|before|in|within|quickly|fast)|terms|fees?|commissions?|moving\s+costs?|earnest|contracts?|in\s+writing)\b/i
 const FIRST_PERSON_RE = /\b(?:I|I'?m|I'?d|I'?ll|me|my|we|we'?re|we'?d|we'?ll|us|our)\b/i
-// founder 2026-12-17 (shared validator, by class): a QUESTION that asks the seller for THEIR number ("Before I put numbers
-// together, what price would you want for it?") is not an offer even when it says "I"/"we": a question is offer terms only
-// when it carries an amount or OUR commitment (we offer/pay/give/cover/close/buy, make an offer, would you take/accept)
+// founder 2026-12-17 (shared validator, by class): a first-person QUESTION is offer terms unless it asks the SELLER for THEIR
+// own figure ("Before I put numbers together, what price would you want for it?"): it passes only when it is that ask,
+// carries no amount, and offers nothing of ours (our offer/price/numbers, covering/paying/waiving/handling costs, sending or
+// getting the seller an offer or numbers, closing dates, would you take/accept, how about, what if we/I).
 const MONEY_IN_SENTENCE_RE = /\$\s?\d|\b\d{2,3}(?:,\d{3})+\b|\b\d+(?:\.\d+)?\s?(?:k|grand|thousand)\b/i
-const OUR_COMMITMENT_RE = /\b(?:i|we)(?:'ll|'d|\s+will|\s+would|\s+can|\s+could|\s+are\s+able\s+to|\s+am\s+able\s+to)?\s+(?:offer|pay|give|cover|close|buy)\b|\b(?:our|my)\s+(?:offers?|price|pricing|numbers?|figures?|terms|quote|estimate)\b|\bmake\s+(?:you\s+)?(?:an?\s+|our\s+)?offer\b|\bwould\s+you\s+(?:take|accept|consider\s+taking|do)\b|\bhow\s+about\b/i
+const SELLER_FIGURE_ASK_RE = /\b(?:what|how\s+much|which)\b[^.?!]*?\byou(?:'d|'re)?\b[^.?!]*?\b(?:want|need|take|accept|ask|asking|looking\s+for|expect|expecting|hope|hoping|have\s+in\s+mind|get|sell|consider)\b|\b(?:do|would)\s+you\s+have\s+(?:a|an)\s+(?:price|number|figure|amount)\s+in\s+mind\b/i
+const OUR_TERMS_RE = /\b(?:our|my)\s+(?:offers?|price|pricing|numbers?|figures?|terms|quote|estimate|ballpark)\b|\b(?:i|we|us)\b[^.?!]{0,30}?\b(?:cover(?:ed|ing|s)?|pa(?:y|ys|id|ying)|waiv(?:e|ed|es|ing)|handl(?:e|ed|es|ing)|offer(?:ed|ing|s)?|giv(?:e|es|ing)|gave|buy(?:ing|s)?|bought|clos(?:e|ed|ing)\s+(?:on|by|in|within|before)|send(?:ing|s)?\s+(?:you|over)|sent\s+you|get\s+you|make\s+you)\b|\bwould\s+you\s+(?:take|accept|consider\s+taking|do)\b|\bhow\s+about\b|\bwhat\s+if\s+(?:i|we)\b/i
 function offerTermsSentences(t) {
   return t.split(/(?<=[.?!])\s+/).filter((sentence) => {
     if (!OFFER_TERMS_RE.test(sentence)) return false
     if (!/\?\s*$/.test(sentence)) return true
-    return FIRST_PERSON_RE.test(sentence) && (MONEY_IN_SENTENCE_RE.test(sentence) || OUR_COMMITMENT_RE.test(sentence))
+    if (!FIRST_PERSON_RE.test(sentence)) return false
+    return !(SELLER_FIGURE_ASK_RE.test(sentence) && !MONEY_IN_SENTENCE_RE.test(sentence) && !OUR_TERMS_RE.test(sentence))
   })
 }
 // where the seller's number or details came from ("your number is linked to … in public property records", "we found
