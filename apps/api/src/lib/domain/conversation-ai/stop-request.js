@@ -25,8 +25,8 @@ export const STOP_REQUEST_RE = /stop(?!\s+(?:by|over|in|off|past|on\s+by|and\s+(
 // call-only refusal next to a text affirmative, a non-contact list or document, a preterite. A channel preference
 // ("don't call, text me") is never a stop request, as readStop already reads it.
 // stop / unsubscribe anywhere; end, quit, cancel, basta, alto only as a standalone sentence (the carrier convention), so
-// "text me at the end of the week" or "el precio está muy alto" is not one
-const CARRIER_KEYWORD_RE = /\b(?:stop|unsubscribe)\b|(?:^|[.,;!?\n¡¿])\s*(?:ya\s+)?(?:end|quit|cancel|basta|alto)(?:\s+(?:ya|por\s+favor|please|now|already))?\s*(?=$|[.,;!?\n])/i
+// "text me at the end of the week", "el precio está muy alto", "Cancel?" or "no cancel" is not one
+const CARRIER_KEYWORD_RE = /\b(?:stop|unsubscribe)\b|(?:^|[.,;!?\n¡¿])\s*(?:ya\s+)?(?:end|quit|cancel|basta|alto)(?:\s+(?:ya|por\s+favor|please|now|already))?\s*(?=$|[.,;!\n])/i
 
 export function isStopRequest(text) {
   const t = String(text ?? '')
