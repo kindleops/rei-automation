@@ -62,6 +62,8 @@ const NEG = String.raw`\b(?:no|nunca|jamas|ni)(?:\s+(?:mas|nunca|jamas))?(?:\s+(
 const AGAIN = String.raw`vuelv(?:a|an|as|amos)\s+a`;
 const CONT = String.raw`(?:sig(?:a|an|as)|est(?:e|en|es|expret))`;
 const NOUN = String.raw`(?:mensajes\s+de\s+voz|llamadas?|correos?|e-?mails?|mensajes?|mensajitos|textos?|msjs?|sms|whats\w*|contacto|publicidad|spam|ofertas?|propuestas?)`;
+const ES_WISH = String.raw`\b(?:no\s+(?:quiero|queremos|deseo|deseamos|necesito|necesitamos)|no\s+(?:me|nos)\s+(?:mand|envi)\w*|nada\s+de|no\s+mas)\b`;
+const NI_NOUN = String.raw`(?:mensajes\s+de\s+voz|llamadas|mensajes|mensajitos|textos|msjs|sms|correos|whats\w*)`;
 const LIST = String.raw`(?:(?:su|sus|la|las|el|los|tu|tus|esta|este|esa|ese|vuestra)\s+)?(?:listas?|listado|bases?\s+de\s+datos|contactos|registros?|sistema|directorio|agenda|campana|envios)\b(?!\s+de\s+(?!(?:contactos|envios|mensajes|correos?|clientes|llamadas|marketing|difusion|distribucion|prospectos|vendedores|propietarios|duenos|ustedes|la\s+empresa|su\s+empresa)\b))`;
 const REMOVE = '(?:borr|elimin|quit|saqu|sac|retir|remuev|remov|tach|baj|excluy|suprim|desapunt)';
 
@@ -102,9 +104,17 @@ const ES_RULES = [
   // nothing more to do with us
   es(String.raw`\bno\s+(?:quiero|queremos)\s+saber\s+(?:nada|mas)\s+de\s+(?:ustedes|usted|ti|su\s+(?:empresa|compania))\b|\bno\s+(?:quiero|queremos)\s+saber\s+(?:nada|mas)(?:\s+mas)?\s*(?=$|[.,;!?])|\bolvid(?:ense|ese|ate|en)\s+de\s+(?:mi|nosotros)\b`, 'none'),
   es(String.raw`\b(?:voy|vamos)\s+a\s+(?:demandar|denunciar|reportar|bloquear)\w*[^.!?]{0,40}\bsi\s+${CL}\s+(?:vuelve|vuelven|vuelves|siguen|sigue|sigues)\b`, 'none'),
-  // coordinated refusals: "ni que me escriban", "tampoco quiero que me llamen", "no quiero ofertas ni llamadas"
-  es(String.raw`\b(?:ni|tampoco\s+(?:quiero|queremos|deseo))\s+que\s+${CL}\s+(?:${S_SUBJ}|${AGAIN}\s+${S_INF}|sig(?:a|an)\s+${S_GER})\b`, 'request'),
-  es(String.raw`\bni\s+(?:mas\s+)?(?:mensajes\s+de\s+voz|llamadas|mensajes|mensajitos|textos|msjs|sms|correos|whats\w*)\b`, 'noun'),
+  // coordinated refusals, only joined to a refusal / wish or as the whole message: "no quiero ofertas ni mensajes", "no
+  // me manden ofertas ni mensajes", "nada de ofertas ni llamadas", "ni mensajes ni llamadas", "tampoco quiero que me
+  // escriban", "no quiero ofertas ni que me escriban", "y ni que me llamen"; never a report ("no me han dado ni
+  // llamadas", "ni mensajes me contestan") or the concessive "ni que me llame el presidente vendo"
+  es(String.raw`\btampoco\s+(?:quiero|queremos|deseo)\s+que\s+${CL}\s+(?:${S_SUBJ}|${AGAIN}\s+${S_INF}|sig(?:a|an)\s+${S_GER})\b`, 'request'),
+  es(String.raw`${ES_WISH}[^.!?;]{0,80}?\bni\s+que\s+${CL}\s+(?:${S_SUBJ}|${AGAIN}\s+${S_INF}|sig(?:a|an)\s+${S_GER})\b`, 'request'),
+  es(String.raw`^\s*(?:y\s+)?ni\s+que\s+${CL}\s+(?:${S_SUBJ}|${AGAIN}\s+${S_INF})(?:\s+(?:mas|nunca|por\s+favor|porfa))*\s*[.!]*\s*$`, 'none'),
+  es(String.raw`${ES_WISH}[^.!?;]{0,80}?\bni\s+(?:mas\s+)?${NI_NOUN}\b(?!\s+(?:me|nos|le|les|se|te|lo|la)\s)`, 'noun'),
+  es(String.raw`^\s*(?:y\s+)?ni\s+${NI_NOUN}(?:\s+ni\s+(?:${NI_NOUN}|nada))*(?:\s+(?:por\s+favor|porfa|gracias))?\s*[.!]*\s*$`, 'noun'),
+  // a bare removal imperative as its own sentence: "Bórreme", "bórrenme", "quíteme", "Bórreme por favor", "Sáquenme ya"
+  es(String.raw`(?:^|[.;!?\n])\s*(?:ya\s+|por\s+favor\s+)?(?:borr|elimin|quit|saqu|retir|remuev|excluy|suprim)\w*${CL}(?:\s+(?:por\s+favor|porfa|ya|ahora|ahorita|de\s+una\s+vez))*\s*(?=$|[.;!?\n])`, 'none'),
   // a threat if contacted again
   es(String.raw`\bsi\s+${CL}\s+(?:vuelve|vuelven|vuelves|siguen|sigue|sigues)\s+(?:a\s+)?(?:escribi|llama|manda|envia|molesta|contacta|textea|busca)\w*[^.!?]{0,60}\b(?:demand|denunci|report|polic|abogad)`, 'none'),
 ];
@@ -118,7 +128,7 @@ const ES_MESSAGE_OBJECT = /^(?:(?:mas|ningun\w*|sus|tus|esos|estos)\s+)*(?:nada|
 const ES_OFFER_LEVEL = /^(?:tan\b|asi\b|(?:muy\s+)?(?:bajas?|baratas?|ridiculas?|insultantes?|chiquitas?|pequenas?|menores)\b|por\s+(?:debajo|menos)\b|de\s+(?:ese|este|tan)\s+\w+|con\s+(?:ese|esos|este)\s+precio|en\s+efectivo|de\s+contado|(?:en\s+)?cash\b)/;
 /** The same message asks for a price, the value or terms: "no quiero ofertas, dígame cuánto paga" is negotiation. */
 /** A dismissive price phrase: the price question is not a real ask ("cuánto vale da igual"). */
-const ES_PRICE_DISMISSED = /\b(?:da\s+igual|no\s+importa|me\s+vale|no\s+es\s+(?:su|tu)\s+problema|me\s+tiene\s+sin\s+cuidado)\b/;
+const ES_PRICE_DISMISSED = /\b(?:da\s+igual|no\s+(?:me\s+)?importa|me\s+vale|no\s+es\s+(?:su|tu)\s+problema|me\s+tiene\s+sin\s+cuidado)\b/;
 const ES_PRICE_ASK = /\bcuanto\s+(?:paga|pagan|pagaria|pagarian|ofrece|ofrecen|ofreceria|da|dan|daria|me\s+da|me\s+dan|vale)\b|\b(?:quiero|queremos|necesito|deme|digame|dame|denme)\s+(?:\w+\s+){0,3}(?:precio|valor|financiamiento|terminos)\b|\b(?:saber|conocer)\s+(?:el\s+|su\s+)?(?:valor|precio)\b|\bprecio\s+de\s+mercado\b/;
 /** Our outreach subject or a message / sender noun: a "topic" that is the outreach itself, never a carve. */
 const ES_OUTREACH = String.raw`(?:(?:la|su|sus|mi|mis|esta|esa|nuestra|el|los|las|estos|esos|tus|parte\s+de)\s+)*(?:casa|propiedad|venta|terreno|lote|inmueble|vivienda|ofertas?|propuestas?|vender\w*|compra|comprar\w*|mensajes?|textos?|texto|llamadas?|correos?|whats\w*|empresa|compania|negocio|equipo|oficina|ustedes|usted|numero|tema\s+de\s+la\s+(?:casa|propiedad|venta))\b`;
@@ -168,8 +178,22 @@ function clauseAfter(view, end) {
   return { rest: m ? tail.slice(0, m.index) : tail, question: !!m && m[0] === '?' };
 }
 
+/**
+ * The price exception's fail-closed check, computed ONCE per message and never recursively: every bare offer refusal
+ * ("no quiero (más) ofertas", "no más propuestas" ending its clause) is removed and the rest is read with the price
+ * carve disabled; any stop there keeps the offer refusal a stop.
+ */
+const ES_OFFER_CLAUSE = /\bno\s+(?:(?:quiero|queremos|deseo|deseamos|necesito|necesitamos)\s+(?:recibir\s+)?(?:(?:mas|ningun\w*|sus|tus|esos|estos|otros)\s+)*|mas\s+)(?:ofertas?|propuestas?)\b(?=\s*(?:$|[.,;!?\n¿¡]))/g;
+function otherClauseIsStop(ctx) {
+  if (ctx.otherStop === null) {
+    const other = ctx.view.replace(ES_OFFER_CLAUSE, ' ');
+    ctx.otherStop = spanishOptOut(other, { noPriceCarve: true }) || englishOptOut(other);
+  }
+  return ctx.otherStop;
+}
+
 /** Is a matched request narrowed by the rest of its clause (or a channel preference)? */
-function esCarved(view, m, kind) {
+function esCarved(view, m, kind, ctx) {
   const said = m[0]; const idx = m.index ?? 0; const end = idx + said.length;
   const callOnly = ES_CALLISH.test(said) && !ES_TEXTISH.test(said);
   // the situational carve applies ONLY to a plain "no me llame(n)" / "no me marque(n)" [por favor]: never "vuelva a",
@@ -189,11 +213,7 @@ function esCarved(view, m, kind) {
     if (ES_OFFER_LEVEL.test(r)) return true; // an offer level or type: negotiation
     // the price exception fails closed: the offer clause is only that, the rest of the message is itself no stop, and
     // nothing absolute or dismissive is said ("no quiero ofertas ni que me escriban, cuánto vale da igual" is a stop)
-    if (r === '' && ES_PRICE_ASK.test(view) && !ES_ABSOLUTE.test(view) && !ES_PRICE_DISMISSED.test(view)) {
-      const clauseEnd = end + rest.length;
-      const other = `${view.slice(0, idx)} ${view.slice(clauseEnd)}`;
-      if (!spanishOptOut(other) && !englishOptOut(other)) return true;
-    }
+    if (!ctx.noPriceCarve && r === '' && ES_PRICE_ASK.test(view) && !ES_ABSOLUTE.test(view) && !ES_PRICE_DISMISSED.test(view) && !otherClauseIsStop(ctx)) return true;
   }
   // mandar / enviar name contact only with no object or a message object; an offer qualified by its level is negotiation
   if (/\b(?:mand|envi)\w*$/.test(said)) {
@@ -209,12 +229,12 @@ function esCarved(view, m, kind) {
 }
 
 /** A Spanish refusal of further contact (a stop), read by class with its carves. */
-export function spanishOptOut(text) {
+export function spanishOptOut(text, o = {}) {
   const view = spanishView(text);
   if (!view) return false;
-  // matchAll iterates on its own copy of each rule: esCarved may re-read a shorter text (the price exception)
+  const ctx = { view, noPriceCarve: !!o.noPriceCarve, otherStop: null };
   for (const { re, kind } of ES_RULES) {
-    for (const m of view.matchAll(re)) if (!esCarved(view, m, kind)) return true;
+    for (const m of view.matchAll(re)) if (!esCarved(view, m, kind, ctx)) return true;
   }
   return false;
 }
