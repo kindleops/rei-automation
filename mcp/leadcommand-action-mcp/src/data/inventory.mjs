@@ -30,6 +30,9 @@ export const RECORD_RPCS = Object.freeze(['action_gateway_dw_record_change', 'ac
 /** The service principals link's RPCs (the service + delegation lookup, the campaign-draft writer): pinned to that migration by test/inventory.test.mjs. */
 export const SERVICE_RPCS = Object.freeze(['action_gateway_service_principal', 'action_gateway_dw_campaign_draft'])
 
+/** The campaign autopilot's RPC (the ONE autopilot request writer): pinned to PROPOSED_20261219120000_campaign_autopilot.sql by test/inventory.test.mjs. */
+export const AUTOPILOT_RPCS = Object.freeze(['action_gateway_dw_autopilot_request'])
+
 /** The Workforce × Agntei RPCs (PROPOSED_20261022110000_workforce_agntei.sql): pinned to that migration by test/inventory.test.mjs. */
 export const WF_RPCS = Object.freeze(['action_gateway_workforce_read', 'action_gateway_dw_workforce'])
 
@@ -53,4 +56,6 @@ export const RPCS = Object.freeze(['action_gateway_controls', 'action_gateway_pr
   // link 10 (PROPOSED_20261101120000_record_sync.sql): apply_record_change / apply_person_record_change, get_record_state / _history
   ...RECORD_RPCS,
   // service principals (PROPOSED_20261105120000_action_gateway_service_principals.sql): service credentials, campaign drafts
-  ...SERVICE_RPCS])
+  ...SERVICE_RPCS,
+  // campaign autopilot (PROPOSED_20261219120000_campaign_autopilot.sql): the four autopilot request actions' writer
+  ...AUTOPILOT_RPCS])

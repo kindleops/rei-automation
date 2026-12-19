@@ -14,6 +14,7 @@ import { AGENT_SOURCE_RE, neverReviveCode } from '../../../domain/action-gateway
 import { dispositionRuleVerdict } from '../../../domain/action-gateway/actions/t2/update-lead-disposition.js'
 import { temperatureRuleVerdict } from '../../../domain/action-gateway/actions/t2/update-lead-temperature.js'
 import { planAdjustmentVerdict } from '../../../domain/action-gateway/actions/t2/adjust-campaign-plan.js'
+import { BUILDABLE } from '../../../domain/action-gateway/actions/campaigns/autopilot.js'
 
 const gatewayOnly = async () => ({ ok: false, code: 'FILED_BY_ACTION_GATEWAY_ONLY' })
 const fromAgent = (change) => AGENT_SOURCE_RE.test(String(change?.source || ''))
@@ -150,6 +151,70 @@ export const actionGatewayRequestCapabilities = [
       if (v) return refused(v.code)
       const r = await ctx.services.campaigns.update(change.campaign_id, { ...change.changes })
       return { ok: r?.ok === true, code: r?.ok ? 'CAMPAIGN_PLAN_ADJUSTED' : String(r?.error || 'UPDATE_REFUSED').slice(0, 80) }
+    },
+    audit: (input) => ({ campaign_id: input?.campaign_id || null }),
+  }),
+  // ── the campaign autopilot's requests (actions/campaigns/autopilot.js; PROPOSED_20261219120000_campaign_autopilot.sql).
+  // Decided by the OWNER's standing campaign autopilot policy (campaign-autopilot-runner.js → approvals.decideByPolicy)
+  // when the request is inside it, else by a named operator through the one decide path. request_campaign_launch reuses
+  // campaigns.prepare_launch_approval (defs/campaigns.js) unchanged.
+  base({
+    id: 'campaigns.prepare_build_targets_approval',
+    domain: 'campaigns',
+    title: 'Build a campaign\'s targets (agent request)',
+    description: 'A decision on an agent\'s request to (re)build ONE campaign\'s targets from its saved filters. Approving runs the campaign target build (unresolved filters refuse it; no queue rows are written).',
+    input_schema: obj({ campaign_id: UUID }, ['campaign_id']),
+    side_effect: 'internal_write',
+    approval_class: 'campaign_launch',
+    touches: ['campaign_targets'],
+    wraps: { service: 'campaigns/campaign-automation-service#buildCampaignTargets', module: 'apps/api/src/lib/domain/campaigns/campaign-automation-service.js' },
+    compensation: { kind: 'pause_campaign', note: 'Targets are rebuilt from the saved filters; a running campaign is paused from Campaign Command (pause_campaign) if the audience is wrong.' },
+    idempotency: (input) => hashCanonical({ c: input.campaign_id, a: 'build_targets' }),
+    async snapshot(target, ctx) { return campaignSnapshot(await ctx.services.campaigns.row(target.campaign_id), target.campaign_id) },
+    async executeApproved(change, ctx) {
+      if (!fromAgent(change)) return refused('SOURCE_NOT_AN_AGENT')
+      const row = await ctx.services.campaigns.row(change.campaign_id)
+      if (!row) return refused('CAMPAIGN_NOT_FOUND')
+      const status = String(row.status || '').trim().toLowerCase()
+      if (!BUILDABLE.includes(status)) return refused('CAMPAIGN_NOT_BUILDABLE')
+      if (row.emergency_stop_at) return refused('CAMPAIGN_EMERGENCY_STOP')
+      const r = await ctx.services.campaigns.buildTargets(change.campaign_id, { internal_authorized: false })
+      const ready = Number(r?.preview?.ready_to_queue)
+      return { ok: r?.ok === true, code: r?.ok ? 'CAMPAIGN_TARGETS_BUILT' : String(r?.error || 'BUILD_REFUSED').slice(0, 80), inserted: Number(r?.built_count) || 0, ready: Number.isFinite(ready) ? ready : null }
+    },
+    audit: (input) => ({ campaign_id: input?.campaign_id || null }),
+  }),
+  base({
+    id: 'campaigns.prepare_throughput_approval',
+    domain: 'campaigns',
+    title: 'Set a campaign\'s throughput (agent request)',
+    description: 'A decision on an agent\'s request to set ONE campaign\'s daily_cap and / or send_interval_seconds. Approving writes exactly those fields through the campaign editor\'s validation (under the owner\'s autopilot policy the cap is the policy-clamped value).',
+    input_schema: obj({ campaign_id: UUID }, ['campaign_id']),
+    side_effect: 'internal_write',
+    approval_class: 'campaign_launch',
+    touches: ['campaign_plan'],
+    wraps: { service: 'campaigns/campaign-automation-service#updateCampaign (daily_cap, send_interval_seconds)', module: 'apps/api/src/lib/domain/campaigns/campaign-automation-service.js' },
+    compensation: { kind: 'inverse_adjustment', note: 'The intended change records the previous values (before); a new request sets them back.' },
+    idempotency: (input) => hashCanonical({ c: input.campaign_id, a: 'throughput' }),
+    async snapshot(target, ctx) { return campaignSnapshot(await ctx.services.campaigns.row(target.campaign_id), target.campaign_id) },
+    async executeApproved(change, ctx) {
+      if (!fromAgent(change)) return refused('SOURCE_NOT_AN_AGENT')
+      const row = await ctx.services.campaigns.row(change.campaign_id)
+      if (!row) return refused('CAMPAIGN_NOT_FOUND')
+      // the owner's policy decides the CLAMPED values (ctx.autopilot.throughput); a human approves exactly the request
+      const values = ctx.autopilot?.throughput || change.changes || {}
+      const patch = {}
+      if (values.daily_cap !== undefined) {
+        if (!Number.isInteger(values.daily_cap) || values.daily_cap < 0 || values.daily_cap > 10_000) return refused('THROUGHPUT_OUT_OF_BOUNDS')
+        patch.daily_cap = values.daily_cap
+      }
+      if (values.send_interval_seconds !== undefined) {
+        if (!Number.isInteger(values.send_interval_seconds) || values.send_interval_seconds < 2 || values.send_interval_seconds > 3600) return refused('THROUGHPUT_OUT_OF_BOUNDS')
+        patch.send_interval_seconds = values.send_interval_seconds
+      }
+      if (!Object.keys(patch).length) return refused('NOTHING_TO_ADJUST')
+      const r = await ctx.services.campaigns.update(change.campaign_id, patch)
+      return { ok: r?.ok === true, code: r?.ok ? 'CAMPAIGN_THROUGHPUT_SET' : String(r?.error || 'UPDATE_REFUSED').slice(0, 80), daily_cap: patch.daily_cap ?? null, send_interval_seconds: patch.send_interval_seconds ?? null, clamped: Boolean(ctx.autopilot?.clamped) }
     },
     audit: (input) => ({ campaign_id: input?.campaign_id || null }),
   }),

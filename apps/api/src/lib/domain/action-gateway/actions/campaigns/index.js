@@ -22,6 +22,7 @@ import { TIERS } from '../../constants.js'
 import { gwErr } from '../../errors.js'
 import { client, TEXT } from '../t2/_schema.js'
 import { cleanText, neverReviveCode, deny, allow } from '../t2/shared.js'
+import { AUTOPILOT_ACTIONS, AUTOPILOT_LOGIC } from './autopilot.js'
 
 export const CAMPAIGN_DRAFT_WRITE = 'action_gateway_dw_campaign_draft'
 /** The Composer's strategies and their canonical stage codes (campaign-composer.js#COMPOSER_STRATEGIES; a unit test pins them). */
@@ -87,6 +88,8 @@ export function campaignView(row) {
 }
 
 export const CAMPAIGN_LOGIC = Object.freeze({
+  // the campaign autopilot's four request actions (actions/campaigns/autopilot.js)
+  ...AUTOPILOT_LOGIC,
   create_campaign_draft: {
     async resolve(input, { reads }) {
       const ids = new Set((input.property_ids || []).map(String))
@@ -167,6 +170,6 @@ async function ineligiblePins(propertyIds, threadIds, reads) {
   return { count: bad.size, reasons: [...reasons].sort() }
 }
 
-export const CAMPAIGN_ACTIONS = Object.freeze([CREATE_DRAFT_SPEC])
+export const CAMPAIGN_ACTIONS = Object.freeze([CREATE_DRAFT_SPEC, ...AUTOPILOT_ACTIONS])
 export const CAMPAIGN_READS = Object.freeze([GET_CAMPAIGN_SPEC])
 export const CAMPAIGN_NAMES = Object.freeze([...CAMPAIGN_ACTIONS, ...CAMPAIGN_READS].map((s) => s.name))

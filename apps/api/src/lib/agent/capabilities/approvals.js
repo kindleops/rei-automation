@@ -144,7 +144,11 @@ export function createCapabilityApprovals({ store, registry, services, now = () 
       return r ? { ok: false, code: 'STATE_DRIFTED', state: 'refused_drift', approval_id: a.approval_id } : recorded(await store.getApproval(org_id, a.approval_id))
     }
 
-    // claim: exactly one approver/process moves pending → executing
+    return claimAndExecute({ org_id, a, spec, ctx, by, at })
+  }
+
+  /** claim (pending → executing: exactly one approver / process wins), execute the EXISTING service path, record the real outcome. */
+  async function claimAndExecute({ org_id, a, spec, ctx, by, at, stamp = null }) {
     const claimed = await store.transitionApproval(org_id, a.approval_id, ['pending'], 'executing', { decided_by: by, decided_at: at, decision: 'approve' })
     if (!claimed) {
       const cur = await store.getApproval(org_id, a.approval_id)
@@ -159,18 +163,65 @@ export function createCapabilityApprovals({ store, registry, services, now = () 
       failed = { error: String(e?.code || 'EXECUTION_ERROR').slice(0, 80) }
     }
     const ok = !failed && result && result.ok !== false
-    const execution_result = failed || sanitizeResult(result)
+    const execution_result = stamp ? sanitizeResult({ ...(failed || result || {}), ...(failed ? { ok: false } : {}), ...stamp }) : (failed || sanitizeResult(result))
     const final = await store.transitionApproval(org_id, a.approval_id, ['executing'], ok ? 'executed' : 'failed', { execution_result, executed_at: new Date(now()).toISOString() })
     return { ok, replayed: false, state: final?.state || (ok ? 'executed' : 'failed'), approval_id: a.approval_id, execution_result }
   }
 
-  return { request, list, get, decide }
+  /**
+   * THE OWNER'S STANDING POLICY decides (campaign autopilot). Not a human act on this approval: the authority is a policy
+   * the org OWNER granted ahead of time, recorded as such. decided_by = that owner (the database requires a member, and the
+   * owner is the accountable human); execution_result.authority = 'auto_approved' + the policy id. Then EXACTLY the path a
+   * human approval runs: drift re-check (refused_drift), single claim, spec.executeApproved (every existing gate).
+   *   authority { policy_id, granted_by }   the policy in force (the caller verified it is enabled + unexpired)
+   *   judge(a, spec, ctx) → { ok, code, ctx_extra? }   the policy verdict on THIS approval, from fresh reads; not ok ⇒ the
+   *                                          approval stays PENDING for a human (nothing is recorded on it)
+   *   spec   optional: a runner-owned spec for a capability no human decides through the plane (auto-enqueue)
+   */
+  async function decideByPolicy({ org_id, approval_id, authority, judge, spec: ownSpec = null }) {
+    const by = String(authority?.granted_by || '')
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(by) || !authority?.policy_id) return { ok: false, code: 'POLICY_AUTHORITY_INVALID' }
+    if (typeof judge !== 'function') return { ok: false, code: 'POLICY_JUDGE_REQUIRED' }
+    const member = await store.membership(org_id, by)
+    if (!member || member.role !== 'owner') return { ok: false, code: 'POLICY_GRANTOR_NOT_OWNER' }
+    const a = await store.getApproval(org_id, String(approval_id || ''))
+    if (!a) return { ok: false, code: 'APPROVAL_NOT_FOUND' }
+    if (a.state !== 'pending') return { ok: false, code: `APPROVAL_${String(a.state).toUpperCase()}`, state: a.state, approval_id: a.approval_id }
+    if (Date.parse(a.expires_at) <= now()) return { ok: false, code: 'APPROVAL_EXPIRED', state: 'pending', approval_id: a.approval_id }
+    const spec = ownSpec || registry.get(a.capability_id)
+    if (!spec || spec.id !== a.capability_id || spec.version !== a.capability_version) return { ok: false, code: 'CAPABILITY_NOT_DECIDABLE_BY_POLICY' }
+    const at = new Date(now()).toISOString()
+    const base = { org_id, actor: by, approver: by, source: 'policy', services, now, approval_id: a.approval_id, idempotency_key: a.idempotency_key, policy_id: authority.policy_id }
+    let verdict
+    try {
+      verdict = await judge(a, spec, Object.freeze({ ...base }))
+    } catch (e) {
+      return { ok: false, code: 'POLICY_JUDGE_FAILED', detail: String(e?.code || 'judge_failed').slice(0, 60), human_required: true }
+    }
+    if (!verdict?.ok) return { ok: false, code: verdict?.code || 'OUTSIDE_POLICY', human_required: true, checks: verdict?.checks || null }
+    const ctx = Object.freeze({ ...base, ...(verdict.ctx_extra || {}) })
+    let current
+    try {
+      current = await spec.snapshot(a.target, ctx, a.intended_change)
+    } catch (e) {
+      return { ok: false, code: 'STATE_UNREADABLE', detail: String(e?.code || 'read_failed').slice(0, 60) }
+    }
+    const nowHash = snapshotHash(current)
+    if (nowHash !== a.snapshot_hash) {
+      const r = await store.transitionApproval(org_id, a.approval_id, ['pending'], 'refused_drift', { decided_by: by, decided_at: at, decision: 'approve', execution_result: { refused: 'STATE_DRIFTED', authority: 'auto_approved', policy_id: authority.policy_id } })
+      return r ? { ok: false, code: 'STATE_DRIFTED', state: 'refused_drift', approval_id: a.approval_id } : recorded(await store.getApproval(org_id, a.approval_id))
+    }
+    const out = await claimAndExecute({ org_id, a, spec, ctx, by, at, stamp: { authority: 'auto_approved', policy_id: authority.policy_id } })
+    return { ...out, authority: 'auto_approved', policy_id: authority.policy_id, checks: verdict.checks || null }
+  }
+
+  return { request, list, get, decide, decideByPolicy }
 }
 
 /** Execution results are stored and shown: ids, codes, counts, states only (the DB CHECK re-verifies). */
 export function sanitizeResult(r) {
   const out = {}
-  const allow = /^(ok|status|code|reason|state|campaign_id|opportunity_id|queue_id|queue_row_id|message_event_id|provider_attempted|provider_accepted|provider_status|delivery_status|eligible|inserted|mode|scheduled_for|from_stage|to_stage|readback|stage|event|job_id|exists|active|blocked|hard_block|idempotent|error)$/
+  const allow = /^(ok|status|code|reason|state|campaign_id|opportunity_id|queue_id|queue_row_id|message_event_id|provider_attempted|provider_accepted|provider_status|delivery_status|eligible|inserted|mode|scheduled_for|from_stage|to_stage|readback|stage|event|job_id|exists|active|blocked|hard_block|idempotent|error|authority|policy_id|clamped|daily_cap|send_interval_seconds|ready)$/
   const walk = (v, depth) => {
     if (depth > 3 || v == null) return v ?? null
     if (Array.isArray(v)) return v.slice(0, 10).map((x) => walk(x, depth + 1))

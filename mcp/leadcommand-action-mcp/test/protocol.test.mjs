@@ -218,9 +218,11 @@ test('campaign drafts + record sync: create_campaign_draft (T1 internal write, d
     assert.deepEqual(g.inputSchema.required, ['campaign_id'])
     for (const n of ['apply_record_change', 'apply_person_record_change', 'get_record_state', 'get_record_history']) assert.ok(by[n] && by[n]._meta['leadcommand/implemented'], n)
     assert.deepEqual([by.apply_record_change._meta['leadcommand/tier'], by.get_record_state._meta['leadcommand/risk']], ['T2', 'read'])
-    // nothing advertised can launch / schedule / activate / send a campaign (pause is the only lifecycle write; resume is a human request)
-    for (const t of tools) assert.ok(!/(launch|activate|schedule_campaign|send_campaign|start_campaign)/.test(t.name), t.name)
-    for (const t of tools.filter((x) => x._meta['leadcommand/capability'].startsWith('campaigns.'))) assert.ok(['campaigns.create_draft', 'campaigns.read', 'campaigns.pause', 'campaigns.request_resume', 'campaigns.adjust_plan'].includes(t._meta['leadcommand/capability']), t.name)
+    // nothing advertised can launch / schedule / activate / send a campaign by itself (pause is the only lifecycle write;
+    // resume and the campaign autopilot's launch are REQUESTS: one pending decision the owner's policy or a human makes)
+    for (const t of tools) if (/(launch|activate|schedule_campaign|send_campaign|start_campaign)/.test(t.name)) assert.deepEqual([t.name, t._meta['leadcommand/tier']], ['request_campaign_launch', 'T2'], t.name)
+    for (const t of tools.filter((x) => x._meta['leadcommand/capability'].startsWith('campaigns.'))) assert.ok(['campaigns.create_draft', 'campaigns.read', 'campaigns.pause', 'campaigns.request_resume', 'campaigns.adjust_plan',
+      'campaigns.request_launch', 'campaigns.build_targets', 'campaigns.set_throughput', 'campaigns.request_auto_enqueue'].includes(t._meta['leadcommand/capability']), t.name)
     await c.client.callTool({ name: 'create_campaign_draft', arguments: { client_request_id: 'draft-0000001', name: 'Oak St pinned', property_ids: ['2128263281'] } })
     assert.equal(c.gateway.calls.at(-1).tool, 'create_campaign_draft')
     assert.equal(c.gateway.calls.at(-1).actingAgent, undefined, 'stdio carries no acting agent')

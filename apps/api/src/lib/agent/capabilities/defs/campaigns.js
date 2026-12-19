@@ -64,8 +64,8 @@ function campaignDigest(res) {
   }
 }
 
-/** The state a launch approval is bound to (drift ⇒ refuse). */
-function launchSnapshot(res) {
+/** The state a launch approval is bound to (drift ⇒ refuse). Shared with the gateway's request_campaign_launch (raw row as res.campaign). */
+export function launchSnapshot(res) {
   const c = res?.campaign || {}
   const md = c.metadata && typeof c.metadata === 'object' ? c.metadata : {}
   return { campaign_id: c.id || null, status: lower(c.status), total_cap: n(c.total_cap), daily_cap: n(c.daily_cap), campaign_size: md.composer_campaign_size || null, stage_code: md.stage_code || null, template_use_case: md.template_use_case || null, filters_hash: hashCanonical(md.target_filters || {}) }

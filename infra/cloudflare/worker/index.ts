@@ -883,6 +883,19 @@ const CAMPAIGN_FEED: CronJob = {
 };
 
 /**
+ * Campaign autopilot (founder 2026-12-19: "This needs to be automated ... I want to and need to be fully hands off").
+ * Decides the agents' pending campaign requests (launch, build targets, throughput, feeder on) under the OWNER's
+ * standing policy (public.campaign_autopilot_policy). Inert without an enabled, unexpired owner policy; decides nothing
+ * while any emergency stop is set. Never transmits: approved work runs through the same services a human approval
+ * runs (Composer launch, target build, campaign edit); queue/run stays the only sender.
+ */
+const CAMPAIGN_AUTOPILOT: CronJob = {
+  id: "campaign_autopilot",
+  enabledBy: "CRON_CAMPAIGN_AUTOPILOT_ENABLED",
+  path: "/api/internal/campaigns/autopilot",
+};
+
+/**
  * Closing automation (2026-09-29): routine title / buyer follow-ups,
  * stop conditions, escalation. It never sends — it writes
  * closing_email_requests for the email system — and never moves a stage or
@@ -1065,6 +1078,7 @@ const PRODUCTION_CRON_JOBS: Record<string, CronJob[]> = {
     QUEUE_RECONCILE,
     CAMPAIGN_ACTIVATE_DUE,
     CAMPAIGN_FEED,
+    CAMPAIGN_AUTOPILOT,
     CLOSING_AUTOMATION,
     WORKFLOW_ORCHESTRATOR,
     SIGNAL_EVALUATE,

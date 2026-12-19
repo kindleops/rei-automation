@@ -215,7 +215,8 @@ test('the Workforce tools bind the employee to the agent\'s own credential: refu
 
 test('campaign drafts: T1 internal write of the ONE draft writer; closed schema; draft-only params; validation refusals; no launch / schedule / send path anywhere in the catalog', async () => {
   const c = createActionCatalog()
-  assert.deepEqual([...CAMPAIGN_TOOLS].sort(), ['create_campaign_draft', 'get_campaign'])
+  // + the campaign autopilot's four REQUEST actions (founder 2026-12-19; actions/campaigns/autopilot.js)
+  assert.deepEqual([...CAMPAIGN_TOOLS].sort(), ['build_campaign_targets', 'create_campaign_draft', 'get_campaign', 'request_campaign_auto_enqueue', 'request_campaign_launch', 'set_campaign_throughput'])
   const d = c.get('create_campaign_draft')
   assert.deepEqual([d.tier, d.capability, d.executor.kind, d.executor.fn, d.reversible ?? null, d.standing_reply ?? null], [1, 'campaigns.create_draft', 'domain_write', 'action_gateway_dw_campaign_draft', null, null])
   assert.equal(d, c.get(CREATE_DRAFT_SPEC.name))
@@ -223,8 +224,11 @@ test('campaign drafts: T1 internal write of the ONE draft writer; closed schema;
   for (const k of Object.keys(d.input.properties)) assert.ok(!/(status|launch|start|schedule|send|activate|auto_)/.test(k), `no launch-ish argument: ${k}`)
   const g = c.get('get_campaign')
   assert.deepEqual([g.tier, g.capability, g.scope, c.isRead('get_campaign')], [1, 'campaigns.read', null, true])
-  // nothing in the gateway catalog launches, schedules, activates or resumes a campaign by itself
-  for (const s of [...ACTIONS, ...READS]) assert.ok(!/(launch|activate|schedule_campaign|start_campaign|send_campaign)/.test(s.name), s.name)
+  // nothing in the gateway catalog launches, schedules, activates or resumes a campaign by itself: the autopilot's
+  // request_campaign_launch only FILES one pending decision (the owner's policy or a named operator decides it)
+  for (const s of [...ACTIONS, ...READS]) {
+    if (/(launch|activate|schedule_campaign|start_campaign|send_campaign)/.test(s.name)) assert.deepEqual([s.name, s.request_only, s.touches], ['request_campaign_launch', true, ['approval_request']], s.name)
+  }
   // the only other campaign writes: pause (a safety stop) and a resume REQUEST a human decides
   assert.equal(c.get('request_campaign_resume').request_only, true)
   // the strategies and stage codes are the Composer's own

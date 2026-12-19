@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { RELATIONS, RPCS, T2_RPCS, T34_RPCS, OHG_RPCS, WF_RPCS, AGENT_MESSAGE_RPCS, RECORD_RPCS, SERVICE_RPCS } from '../src/data/inventory.mjs'
+import { RELATIONS, RPCS, T2_RPCS, T34_RPCS, OHG_RPCS, WF_RPCS, AGENT_MESSAGE_RPCS, RECORD_RPCS, SERVICE_RPCS, AUTOPILOT_RPCS } from '../src/data/inventory.mjs'
 import { ACTIONS, READS, REQUESTED_TOOLS, NEVER_EXPOSED, WORKFORCE_TOOLS, OHG_TOOLS, AGENT_MESSAGE_TOOLS, RECORD_TOOLS, CAMPAIGN_TOOLS } from '@/lib/domain/action-gateway/catalog.js'
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
@@ -17,6 +17,7 @@ const OHG_SQL = fs.readFileSync(path.join(REPO, 'supabase/migrations/PROPOSED_20
 const AM_SQL = fs.readFileSync(path.join(REPO, 'supabase/migrations/PROPOSED_20261029100000_action_gateway_agent_message.sql'), 'utf8')
 const RS_SQL = fs.readFileSync(path.join(REPO, 'supabase/migrations/PROPOSED_20261101120000_record_sync.sql'), 'utf8')
 const SP_SQL = fs.readFileSync(path.join(REPO, 'supabase/migrations/PROPOSED_20261105120000_action_gateway_service_principals.sql'), 'utf8')
+const AP_SQL = fs.readFileSync(path.join(REPO, 'supabase/migrations/PROPOSED_20261219120000_campaign_autopilot.sql'), 'utf8')
 
 test('read relations = action_gateway.read_inventory()', () => {
   const m = /-- lc-action-inventory:relations\n\s*select array\[([^\]]+)\]/.exec(SQL)
@@ -56,7 +57,13 @@ test('RPC allowlist = the public functions granted to lc_action_gateway (+ the h
   const sp = [...SP_SQL.matchAll(/create function public\.(action_gateway_[a-z_]+)\(/g)].map((x) => x[1])
   assert.deepEqual([...SERVICE_RPCS].sort(), [...new Set(sp)].sort(), 'service principals RPCs')
   assert.ok(SP_SQL.includes('grant execute on function public.action_gateway_service_principal(text, text), public.action_gateway_dw_campaign_draft(uuid, uuid) to lc_action_gateway;'))
-  assert.deepEqual([...RPCS].filter((r) => r !== 'automation_hold_for').sort(), [...new Set([...created, ...t2, ...t34, ...ohg, ...wf, ...am, ...rs, ...sp])].sort())
+  // campaign autopilot: exactly the ONE gateway function that migration creates and grants to lc_action_gateway (the grant
+  // sync it also creates is service_role only and never in the gateway's allowlist)
+  const ap = [...AP_SQL.matchAll(/create function public\.(action_gateway_[a-z_]+)\(/g)].map((x) => x[1])
+  assert.deepEqual([...AUTOPILOT_RPCS].sort(), [...new Set(ap)].sort(), 'campaign autopilot RPCs')
+  assert.ok(AP_SQL.includes('grant execute on function public.action_gateway_dw_autopilot_request(uuid, uuid, jsonb) to lc_action_gateway;'))
+  assert.ok(AP_SQL.includes('grant execute on function public.campaign_autopilot_sync_grants() to service_role;') && !RPCS.includes('campaign_autopilot_sync_grants'))
+  assert.deepEqual([...RPCS].filter((r) => r !== 'automation_hold_for').sort(), [...new Set([...created, ...t2, ...t34, ...ohg, ...wf, ...am, ...rs, ...sp, ...ap])].sort())
   assert.ok(RPCS.includes('automation_hold_for'))
 })
 

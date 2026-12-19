@@ -123,6 +123,10 @@
     // under every operator brake, is still the only sender.
     "CRON_CAMPAIGN_ACTIVATE_DUE_ENABLED": "false",
     "CRON_CAMPAIGN_FEED_ENABLED": "true",
+    // CAMPAIGN AUTOPILOT (founder 2026-12-19: fully hands-off campaigns). Decides agents' campaign requests under
+    // the OWNER's standing policy only; inert until the owner enables a policy on the Campaign Autopilot screen;
+    // decides nothing while any emergency stop is set; never transmits.
+    "CRON_CAMPAIGN_AUTOPILOT_ENABLED": "true",
     "CRON_CLOSING_AUTOMATION_ENABLED": "true",
     "CRON_EMAIL_DISPATCH_ENABLED": "true",
     // WORKFLOW ORCHESTRATOR COMMISSIONED (operator authorization 2026-09-29).

@@ -51,6 +51,9 @@ const SEND_CAPABLE_JOB_PATHS = ["/api/internal/queue/run"];
 const CAMPAIGN_EXECUTION_JOB_PATHS = [
   "/api/internal/campaigns/activate-due",
   "/api/internal/campaigns/feed",
+  // the campaign autopilot (founder 2026-12-19): the owner's standing policy decides agents' campaign requests; it
+  // never transmits (queue/run stays the only sender)
+  "/api/internal/campaigns/autopilot",
 ];
 
 /**
@@ -292,6 +295,9 @@ test("production declares the reconciliation and send schedules, and only approv
       "CRON_AGENT_RUNTIME_ENABLED",
       // Campaign execution, operator-commissioned 2026-09-28; scheduled activation off for the
       // acquisitions launch 2026-11-24 (not governed by halting supervision).
+      // Campaign autopilot (founder 2026-12-19): decides agents' campaign requests under the owner's standing
+      // policy only; never transmits.
+      "CRON_CAMPAIGN_AUTOPILOT_ENABLED",
       "CRON_CAMPAIGN_FEED_ENABLED",
       "CRON_CLOSING_AUTOMATION_ENABLED",
       "CRON_DELIVERY_RECONCILE_ENABLED",
@@ -430,7 +436,7 @@ test("the transport and queue-engine secrets remain withheld from the container"
 
 test("campaign execution jobs are registered on the */5 lane, carry no body, and are not the sender", async () => {
   const code = await workerCode();
-  for (const [name, path] of [["CAMPAIGN_ACTIVATE_DUE", "/api/internal/campaigns/activate-due"], ["CAMPAIGN_FEED", "/api/internal/campaigns/feed"]]) {
+  for (const [name, path] of [["CAMPAIGN_ACTIVATE_DUE", "/api/internal/campaigns/activate-due"], ["CAMPAIGN_FEED", "/api/internal/campaigns/feed"], ["CAMPAIGN_AUTOPILOT", "/api/internal/campaigns/autopilot"]]) {
     const block = code.match(new RegExp(`const ${name}: CronJob = \\{([\\s\\S]*?)\\};`));
     assert.ok(block, `${name} must be declared`);
     assert.ok(block[1].includes(path), `${name} must point at ${path}`);
@@ -439,7 +445,7 @@ test("campaign execution jobs are registered on the */5 lane, carry no body, and
   }
   const table = code.match(/const PRODUCTION_CRON_JOBS[^=]*=\s*\{([\s\S]*?)\n\};/);
   const fiveMin = table[1].match(/"\*\/5 \* \* \* \*":\s*\[([^\]]*)\]/);
-  assert.ok(fiveMin[1].includes("CAMPAIGN_ACTIVATE_DUE") && fiveMin[1].includes("CAMPAIGN_FEED"));
+  assert.ok(fiveMin[1].includes("CAMPAIGN_ACTIVATE_DUE") && fiveMin[1].includes("CAMPAIGN_FEED") && fiveMin[1].includes("CAMPAIGN_AUTOPILOT"));
 });
 
 test("the workflow orchestrator rides the reconciliation cadence, never the send lane, and its env gate is default-deny", async () => {

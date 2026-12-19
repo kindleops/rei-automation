@@ -48,5 +48,7 @@ export function createT2Services({ db }) {
     },
     async followups(threadId) { return (await rpc(db, 'action_gateway_followup_intents', { p_thread_id: threadId })) || [] },
     humanRequest: (intentId, token, request) => rpc(db, 'action_gateway_dw_human_request', { p_intent_id: intentId, p_lease_token: token, p_request: request }),
+    // the campaign autopilot's request writer (PROPOSED_20261219120000_campaign_autopilot.sql)
+    autopilotRequest: (intentId, token, request) => rpc(db, 'action_gateway_dw_autopilot_request', { p_intent_id: intentId, p_lease_token: token, p_request: request }),
   })
 }

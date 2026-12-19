@@ -84,6 +84,9 @@ const SearchIntelligenceApp = lazyWithRecovery(() => import('../modules/search-i
 const MarketIntelligenceApp = lazyWithRecovery(() => import('../modules/market-intelligence/MarketIntelligenceApp'))
 const IntelligenceCommandApp = lazyWithRecovery(() => import('../modules/intelligence-command/IntelligenceCommandApp'))
 const WorkforceApp = lazyWithRecovery(() => import('../modules/workforce/ui/WorkforceApp'))
+const CampaignAutopilotView = lazyWithRecovery(() =>
+  import('../views/campaign-autopilot/CampaignAutopilotView').then((m) => ({ default: m.CampaignAutopilotView })),
+)
 const SettingsView = lazyWithRecovery(() =>
   import('../views/settings/SettingsView').then((m) => ({ default: m.SettingsView })),
 )
@@ -319,6 +322,14 @@ const workforceRoute = defineRoute<null>({
   render: () => <WorkforceApp />,
 })
 
+/** Campaign autopilot: the owner's standing campaign policy (one phone-friendly screen; owner-only on the server). */
+const campaignAutopilotRoute = defineRoute<null>({
+  path: '/campaign-autopilot',
+  title: 'LeadCommand | Campaign Autopilot',
+  loader: async () => null,
+  render: () => wrapFullscreen(<CampaignAutopilotView />, 'campaign-autopilot'),
+})
+
 /** The desktop's Settings page (the phone keeps its settings sheet). */
 const settingsRoute = defineRoute<null>({
   path: '/settings',
@@ -443,6 +454,7 @@ const routes = [
   analyticsRoute,
   closingDeskRoute,
   campaignCommandRoute,
+  campaignAutopilotRoute,
   emailCommandRoute,
   workflowStudioRoute,
   browserRoute,

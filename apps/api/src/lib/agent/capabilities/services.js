@@ -67,6 +67,8 @@ export function createDomainServices({ runtimeStore = null } = {}) {
       async row(id) { const [{ loadCampaignRow }, { supabase }] = await Promise.all([REQ(), SUPABASE()]); return loadCampaignRow(supabase, id) },
       lifecycle: lazy(CAMPAIGNS, 'applyCampaignLifecycleAction'),
       update: lazy(CAMPAIGNS, 'updateCampaign'),
+      // the campaign autopilot's build-targets request (the cockpit build-targets route's service)
+      buildTargets: lazy(CAMPAIGNS, 'buildCampaignTargets'),
     }),
     inbox: Object.freeze({
       threads: lazy(INBOX, 'getLiveInbox'),
