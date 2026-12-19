@@ -48,6 +48,7 @@ const OPP = () => import('@/lib/domain/opportunity/opportunity-service.js')
 // inbox capability binding that needs the database would have thrown on first use
 const SUPABASE = () => import('@/lib/supabase/client.js')
 const REQ = () => import('@/lib/domain/action-gateway/actions/t2/requests.js')
+const ALERTS = () => import('@/lib/alerts/discord.js')
 
 export const HEARTBEAT_KEYS = Object.freeze(['queue_processor_heartbeat_at', 'campaign_feeder_heartbeat_at', 'followup_no_response_heartbeat_at', 'seller_state_reconcile_heartbeat_at', 'webhook_delivery_recovery_last_at', 'queue_processor_mode', 'queue_execution_mode'])
 export const FEEDER_KEYS = Object.freeze(['campaign_feeder_last_batch_at', 'campaign_feeder_last_inserted_count', 'campaign_feeder_last_blocked_count', 'campaign_feeder_last_campaign_count', 'campaign_feeder_last_stalled_count', 'campaign_feeder_last_reason'])
@@ -70,6 +71,8 @@ export function createDomainServices({ runtimeStore = null } = {}) {
       // the campaign autopilot's build-targets request (the cockpit build-targets route's service)
       buildTargets: lazy(CAMPAIGNS, 'buildCampaignTargets'),
     }),
+    // the campaign autopilot's containment alert (alerts never fail the primary path)
+    alerts: Object.freeze({ critical: lazy(ALERTS, 'sendCriticalAlert') }),
     inbox: Object.freeze({
       threads: lazy(INBOX, 'getLiveInbox'),
       messages: lazy(INBOX, 'getThreadMessages'),

@@ -56,14 +56,18 @@ export function autoEnqueueSpec({ setSystemValues, readControls }) {
   })
 }
 
-/** The freshly built audience of a campaign against the policy (used inside the launch and after a running build). */
-export const audienceGuardFor = ({ policy, store, db }) => async (campaignId) => targetsInsidePolicy(policy, await store.targetFacts(db, campaignId))
+/** The freshly built audience of a campaign against the policy (used inside the launch and after a running build). The
+ * run lease is renewed first: the rebuild before it is the long step; a lost lease refuses (nothing activates). */
+export const audienceGuardFor = ({ policy, store, db, renew = null }) => async (campaignId) => {
+  if (renew && !(await renew())) return { ok: false, code: 'LEASE_LOST' }
+  return targetsInsidePolicy(policy, await store.targetFacts(db, campaignId))
+}
 
 /**
  * The policy verdict for one pending approval (fresh reads). { ok, code, checks, ctx_extra?, stop? }
  * origin: the filing intent { agent_id, action, state } from the gateway's own records (null = not found).
  */
-export async function judgeApproval({ approval, origin, policy, controls, store, db, capStore, orgId, now }) {
+export async function judgeApproval({ approval, origin, policy, controls, store, db, capStore, orgId, now, renew = null }) {
   const cap = approval.capability_id
   const checks = []
   const stated = requesterOf(approval)
@@ -78,7 +82,7 @@ export async function judgeApproval({ approval, origin, policy, controls, store,
   checks.push({ check: 'no_emergency_stop', ok: true })
   const counted = await store.liveCampaigns(db)
   const authority = Object.freeze({ source: 'campaign_autopilot_policy', authority: 'auto_approved', policy_id: policy.id, grantor: policy.granted_by })
-  const guard = audienceGuardFor({ policy, store, db })
+  const guard = audienceGuardFor({ policy, store, db, renew })
 
   if (cap === AUTOPILOT_CAPABILITIES.auto_enqueue) {
     if (policy.allow_auto_enqueue !== true) return { ok: false, code: 'AUTO_ENQUEUE_NOT_ALLOWED', checks: [...checks, { check: 'allow_auto_enqueue', ok: false }] }
@@ -153,19 +157,28 @@ export async function judgeApproval({ approval, origin, policy, controls, store,
  *   approvals  createCapabilityApprovals(...) (decideByPolicy)   capStore  the capability store (listApprovals)
  */
 export async function runCampaignAutopilot({ db, approvals, capStore, orgId, now = () => Date.now(), store = defaultStore, setSystemValues, log = null, holder = `autopilot:${process.pid}:${Math.random().toString(36).slice(2, 10)}` }) {
-  if (!(await store.tryLease(db, holder, 240))) return { ok: true, decided: 0, skipped: 'RUN_IN_PROGRESS' }
+  if (!(await store.tryLease(db, holder, LEASE_SECONDS))) return { ok: true, decided: 0, skipped: 'RUN_IN_PROGRESS' }
   try {
-    return await runLeased({ db, approvals, capStore, orgId, now, store, setSystemValues, log })
+    return await runLeased({ db, approvals, capStore, orgId, now, store, setSystemValues, log, holder })
   } finally {
     await store.releaseLease(db, holder)
   }
 }
 
-async function runLeased({ db, approvals, capStore, orgId, now, store, setSystemValues, log }) {
+export const LEASE_SECONDS = 240
+
+async function runLeased({ db, approvals, capStore, orgId, now, store, setSystemValues, log, holder }) {
   const t = now()
   const policy = await store.loadLatestPolicy(db, orgId)
   const ps = policyState(policy, t)
-  if (!ps.active) return { ok: true, decided: 0, skipped: ps.code }
+  if (!ps.active) {
+    // a policy that EXPIRED naturally loses its grants here (a disabled one already lost them when the owner turned it off)
+    if (ps.code === 'POLICY_EXPIRED' && policy && typeof store.syncGrants === 'function') {
+      const g = await store.syncGrants(db, orgId).catch(() => null)
+      if (g?.ok && (g.revoked || []).length) await store.appendAudit(db, { actor: `policy:${policy.id}`, policy_id: policy.id, action: 'grants_synced', outcome: 'synced', code: 'POLICY_EXPIRED', after: { revoked: g.revoked } })
+    }
+    return { ok: true, decided: 0, skipped: ps.code }
+  }
   const pending = (await capStore.listApprovals(orgId, { states: ['pending'], capability_ids: [...AUTOPILOT_CAPABILITY_IDS], limit: 200 }))
     .filter((a) => AUTOPILOT_CAPABILITY_IDS.includes(a.capability_id) && Date.parse(a.expires_at) > t)
     .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
@@ -180,6 +193,8 @@ async function runLeased({ db, approvals, capStore, orgId, now, store, setSystem
 
   for (const a of pending) {
     const action = ACTION_OF[a.capability_id]
+    // the lease is renewed before EVERY decision; a lost lease ends the run (another run may hold it now)
+    if (!(await store.tryLease(db, holder, LEASE_SECONDS))) { results.push({ approval_id: a.approval_id, action, outcome: 'not_decided', code: 'LEASE_LOST' }); return finish({ lease_lost: true }) }
     // fail closed: once an audit write failed in this run, nothing more is decided (an unrecorded decision is not made)
     if (auditFailures) { results.push({ approval_id: a.approval_id, action, outcome: 'not_decided', code: 'AUDIT_WRITE_FAILED' }); continue }
     const campaignId = a.target?.campaign_id || null
@@ -192,7 +207,7 @@ async function runLeased({ db, approvals, capStore, orgId, now, store, setSystem
     const out = await approvals.decideByPolicy({
       org_id: orgId, approval_id: a.approval_id, authority,
       spec: a.capability_id === AUTOPILOT_CAPABILITIES.auto_enqueue ? ownSpec : null,
-      judge: async (approval) => { verdict = await judgeApproval({ approval, origin, policy, controls, store, db, capStore, orgId, now: t }); return verdict },
+      judge: async (approval) => { verdict = await judgeApproval({ approval, origin, policy, controls, store, db, capStore, orgId, now: t, renew: () => store.tryLease(db, holder, LEASE_SECONDS) }); return verdict },
     })
     const checks = out.checks || verdict?.checks || null
     if (out.human_required) {
@@ -212,8 +227,12 @@ async function runLeased({ db, approvals, capStore, orgId, now, store, setSystem
     // not decided (expired, already claimed, unreadable state, actor not registered …): reported, never retried blindly
     results.push({ approval_id: a.approval_id, action, outcome: 'not_decided', code: out.code || null })
   }
-  try { log?.info?.('campaign_autopilot.run', { policy_id: policy.id, pending: pending.length, results: results.length, audit_failures: auditFailures }) } catch { /* logging never fails a run */ }
-  return { ok: auditFailures === 0, policy_id: policy.id, pending: pending.length, decided: results.filter((r) => ['executed', 'failed', 'refused_drift'].includes(r.outcome)).length, results, audit_failures: auditFailures }
+  return finish()
+
+  function finish(extra = {}) {
+    try { log?.info?.('campaign_autopilot.run', { policy_id: policy.id, pending: pending.length, results: results.length, audit_failures: auditFailures, ...extra }) } catch { /* logging never fails a run */ }
+    return { ok: auditFailures === 0 && !extra.lease_lost, policy_id: policy.id, pending: pending.length, decided: results.filter((r) => ['executed', 'failed', 'refused_drift'].includes(r.outcome)).length, results, audit_failures: auditFailures, ...extra }
+  }
 }
 
 /** Production wiring (lazy: the capability plane's pg store + the domain services; service-role Supabase). */

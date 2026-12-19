@@ -216,6 +216,17 @@ begin
   if exists (select 1 from action_gateway.capability_grants where agent_id = 'agt_cyrus' and revoked_at is null and capability <> 'campaigns.read') then fails := fails || 'C: a request grant survived'::text; end if;
   if not exists (select 1 from action_gateway.capability_grants where agent_id = 'agt_cyrus' and revoked_at is null and capability = 'campaigns.read') then fails := fails || 'C: campaigns.read was revoked'::text; end if;
 
+  -- E. the system actor must never be a login: an auth user with its id refuses the sync (probe rolled back by the savepoint)
+  begin
+    if to_regclass('auth.users') is null then execute 'create table auth.users (id uuid primary key)'; end if;
+    execute 'insert into auth.users (id) values ($1)' using 'c4a00000-0000-4000-8000-000000000a70'::uuid;
+    j := public.campaign_autopilot_sync_grants(org_a);
+    if j ->> 'code' is distinct from 'SYSTEM_ACTOR_IS_A_LOGIN' then fails := fails || ('E: a login with the actor id did not refuse the sync ' || j::text); end if;
+    raise exception 'posttest_probe_rollback';
+  exception when others then
+    if sqlerrm <> 'posttest_probe_rollback' then fails := fails || ('E: actor-login probe ' || sqlerrm); end if;
+  end;
+
   -- E. the run lease: one holder at a time; the holder renews; released, another takes it
   execute 'set local role service_role';
   if not public.campaign_autopilot_try_lease('run-a', 60) then fails := fails || 'E: lease a'::text; end if;

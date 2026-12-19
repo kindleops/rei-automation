@@ -187,8 +187,17 @@ export const actionGatewayRequestCapabilities = [
         let g
         try { g = await ctx.autopilot.audienceGuard(change.campaign_id) } catch { g = { ok: false, code: 'AUDIENCE_GUARD_FAILED' } }
         if (!g?.ok) {
-          const p = await ctx.services.campaigns.lifecycle(change.campaign_id, { action: 'pause', reason: `campaign_autopilot_policy:audience_outside_policy:${String(g?.code || '').slice(0, 40)}` }).catch(() => null)
-          return { ok: false, code: 'AUDIENCE_OUTSIDE_POLICY', reason: String(g?.code || '').slice(0, 60), state: p?.ok ? 'paused' : 'pause_failed', inserted: out.inserted }
+          // contain FIRST, never leave out-of-policy targets feeding: pause; if the pause fails, the campaign's own emergency
+          // stop (the feeder and dispatch skip a campaign with emergency_stop_at); always alert
+          const why = `campaign_autopilot_policy:audience_outside_policy:${String(g?.code || '').slice(0, 40)}`
+          const p = await ctx.services.campaigns.lifecycle(change.campaign_id, { action: 'pause', reason: why }).catch(() => null)
+          let state = p?.ok ? 'paused' : null
+          if (!state) {
+            const s = await ctx.services.campaigns.update(change.campaign_id, { emergency_stop_at: new Date(ctx.now ? ctx.now() : Date.now()).toISOString() }).catch(() => null)
+            state = s?.ok ? 'emergency_stopped' : 'uncontained'
+          }
+          await Promise.resolve(ctx.services.alerts?.critical?.({ title: 'Campaign autopilot: built audience outside the policy', description: `Campaign ${change.campaign_id}: ${String(g?.code || 'outside')}; contained: ${state}. Approval ${ctx.approval_id}.` })).catch(() => {})
+          return { ok: false, code: state === 'uncontained' ? 'AUDIENCE_OUTSIDE_POLICY_UNCONTAINED' : 'AUDIENCE_OUTSIDE_POLICY', reason: String(g?.code || '').slice(0, 60), state, inserted: out.inserted }
         }
       }
       return out

@@ -138,7 +138,13 @@ export async function POST(request) {
     }
     if (action === 'save') result = await saveComposerDraft(body)
     else if (action === 'prepare') result = await prepareComposerLaunch(body)
-    else if (action === 'launch') result = await launchComposedCampaign({ ...body, operator })
+    else if (action === 'launch') {
+      // a human launch can never be relabelled as a standing-policy (campaign autopilot) launch: the policy authority and
+      // its audience guard are server-side inputs only, never request fields
+      const { authority: _authority, audience_guard: _guard, ...humanBody } = body || {}
+      void _authority; void _guard
+      result = await launchComposedCampaign({ ...humanBody, operator })
+    }
     else return withCors(request, { ok: false, error: 'unknown_action' }, 400)
     return withCors(request, result, result.ok === false ? Number(result.status || 409) : 200)
   } catch (error) {

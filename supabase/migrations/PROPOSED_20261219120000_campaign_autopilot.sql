@@ -279,6 +279,11 @@ begin
   if not exists (select 1 from agent.operator_membership m where m.org_id = pol.org_id and m.user_id = pol.granted_by and m.role = 'owner') then
     return jsonb_build_object('ok', false, 'code', 'POLICY_GRANTOR_NOT_OWNER');
   end if;
+  -- the system actor must never be a login: a real auth user with its id refuses the sync (nothing is granted or kept)
+  if to_regclass('auth.users') is not null then
+    execute 'select exists (select 1 from auth.users where id = $1)' into v_live using v_actor;
+    if v_live then return jsonb_build_object('ok', false, 'code', 'SYSTEM_ACTOR_IS_A_LOGIN'); end if;
+  end if;
   -- the decider of record of an auto-approval: a member (the approval trigger requires one), never a login
   insert into agent.operator_membership (org_id, user_id, role, added_by) values (pol.org_id, v_actor, 'operator', 'campaign_autopilot_policy') on conflict do nothing;
   v_live := pol.enabled and pol.expires_at > now();

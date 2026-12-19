@@ -76,7 +76,8 @@ function world({ policy = policyRow(), controls = { ...STOPS_CLEAR }, launch = n
     targetFacts: async (_db, id) => targets[id] || { total: 0, markets: [], null_market: 0, min_score: null, null_score: 0 },
     recentAudit: async (_db, { approvalIds = [], campaignId = null, action = null, sinceIso = null } = {}) => audit.filter((r) => (!approvalIds.length || approvalIds.includes(r.approval_id)) && (!campaignId || r.campaign_id === campaignId) && (!action || r.action === action) && (!sinceIso || r.at >= sinceIso)),
     appendAudit: async (_db, row) => { if (state.auditFails) return { ok: false, error: 'down' }; audit.push({ at: new Date(t).toISOString(), ...structuredClone(row) }); return { ok: true } },
-    tryLease: async (_db, holder) => { if (state.lease && state.lease !== holder) return false; state.lease = holder; return true },
+    tryLease: async (_db, holder) => { state.leaseCalls = (state.leaseCalls || 0) + 1; if (state.leaseFailAt && state.leaseCalls >= state.leaseFailAt) return false; if (state.lease && state.lease !== holder) return false; state.lease = holder; return true },
+    syncGrants: async (_db, org) => { state.syncs = [...(state.syncs || []), org]; return { ok: true, revoked: ['agt_cyrus:campaigns.request_launch'] } },
     releaseLease: async (_db, holder) => { if (state.lease === holder) state.lease = null },
     requestOrigin: async (_db, id) => origins.get(id) || null,
   }
@@ -92,10 +93,12 @@ function world({ policy = policyRow(), controls = { ...STOPS_CLEAR }, launch = n
         if (r.ok) rows.get(args.campaign_id).status = 'active'
         return r
       },
-      lifecycle: async (id, input) => { calls.lifecycle = [...(calls.lifecycle || []), { id, ...input }]; if (input.action === 'pause') rows.get(id).status = 'paused'; return { ok: true, to: rows.get(id).status } },
-      update: async (id, patch) => { calls.update.push({ id, patch }); Object.assign(rows.get(id), patch); return { ok: true } },
+      lifecycle: async (id, input) => { calls.lifecycle = [...(calls.lifecycle || []), { id, ...input }]; if (state.pauseFails) return { ok: false, error: 'lifecycle_down' }; if (input.action === 'pause') rows.get(id).status = 'paused'; return { ok: true, to: rows.get(id).status } },
+
+      update: async (id, patch) => { calls.update.push({ id, patch }); if (state.updateFails) return { ok: false, error: 'down' }; Object.assign(rows.get(id), patch); return { ok: true } },
       buildTargets: async (id, input) => { calls.build.push({ id, input }); return { ok: true, built_count: 350, preview: { ready_to_queue: 350 } } },
     },
+    alerts: { critical: async (payload) => { calls.alerts = [...(calls.alerts || []), payload] } },
   }
   const approvals = createCapabilityApprovals({ store: capStore, registry: createDecisionRegistry(FIRST_CAPABILITIES), services, now })
   const setSystemValues = async (pairs, opts) => { calls.system.push({ pairs, opts }); Object.assign(state.controls, pairs); return { ok: true, blocked_keys: [] } }
@@ -647,4 +650,72 @@ test('review: the grant sync is per org, keeps the system actor a member, revoke
   assert.ok(SQL.includes("(not v_live or not (x.agent_id = any (pol.allowed_agents)))"), 'off means every request grant goes')
   assert.ok(SQL.includes("jsonb_build_object('markets', to_jsonb(pol.allowed_markets))"))
   assert.ok(SQL.includes(`'${AUTOPILOT_ACTOR_ID}'`) && SQL.includes("'campaign_autopilot_policy') on conflict do nothing"))
+})
+
+// ── re-review of 26a3f726 ──────────────────────────────────────────────────────
+test('re-review: the run lease is renewed before EVERY decision; a lost lease stops the run (nothing more is decided)', async () => {
+  const w = world({ policy: policyRow({ allowed_markets: ['*'], min_acquisition_score: null }) })
+  const a1 = await w.agentFiles('set_campaign_throughput', { client_request_id: 'req-ls-00001', campaign_id: LIVE, changes: { daily_cap: 900 }, reason: 'scale' })
+  const a2 = await w.agentFiles('build_campaign_targets', { client_request_id: 'req-ls-00002', campaign_id: DRAFT, reason: 'build' })
+  // calls: 1 = the run's lease, 2 = renew before a1, 3 = renew before a2 → lost
+  w.state.leaseFailAt = 3
+  const r = await w.run('run-x')
+  assert.equal(r.lease_lost, true)
+  assert.equal(r.ok, false)
+  assert.equal((await w.capStore.getApproval(ORG, a1.approval_id)).state, 'executed')
+  assert.equal((await w.capStore.getApproval(ORG, a2.approval_id)).state, 'pending', 'not decided without the lease')
+  assert.equal(r.results.at(-1).code, 'LEASE_LOST')
+})
+
+test('re-review: the lease is renewed inside a launch after the rebuild; lost there, the launch refuses before activation', async () => {
+  const w = world({ targets: DALLAS_TARGETS })
+  const a = await w.agentFiles('request_campaign_launch', launchInput)
+  w.state.leaseFailAt = 3 // 1 run, 2 before the approval, 3 inside the launch's audience guard
+  await w.run('run-y')
+  const after = await w.capStore.getApproval(ORG, a.approval_id)
+  assert.deepEqual([after.state, after.execution_result.code], ['failed', 'audience_outside_policy'])
+  assert.equal(w.rows.get(DRAFT).status, 'draft', 'nothing activated')
+})
+
+test('re-review: a human Composer launch can never carry the policy authority or an audience guard (the route strips them)', () => {
+  const route = fs.readFileSync(path.join(REPO, 'apps/api/src/app/api/cockpit/campaigns/composer/route.js'), 'utf8')
+  assert.match(route, /const \{ authority: _authority, audience_guard: _guard, \.\.\.humanBody \} = body \|\| \{\}/)
+  assert.match(route, /launchComposedCampaign\(\{ \.\.\.humanBody, operator \}\)/)
+  assert.ok(!/launchComposedCampaign\(\{ \.\.\.body/.test(route))
+})
+
+test('re-review: a running build outside the policy whose pause fails gets the campaign emergency stop; if that fails too it is reported uncontained; always alerted', async () => {
+  const mk = () => {
+    const w = world({ policy: policyRow({ allowed_markets: ['*'], min_acquisition_score: 60 }) })
+    w.rows.get(LIVE).metadata.target_filters.properties.push({ field_key: 'properties.final_acquisition_score', operator: 'gte', value: '60' })
+    w.targets[LIVE] = { total: 350, markets: ['Dallas, TX'], null_market: 0, min_score: 42, null_score: 0 }
+    w.state.pauseFails = true
+    return w
+  }
+  const w = mk()
+  const b = await w.agentFiles('build_campaign_targets', { client_request_id: 'req-bc-00001', campaign_id: LIVE, reason: 'rebuild' })
+  await w.run()
+  const after = await w.capStore.getApproval(ORG, b.approval_id)
+  assert.deepEqual([after.state, after.execution_result.code, after.execution_result.state], ['failed', 'AUDIENCE_OUTSIDE_POLICY', 'emergency_stopped'])
+  assert.ok(w.rows.get(LIVE).emergency_stop_at, 'the feeder and dispatch skip it now')
+  assert.equal(w.calls.alerts.length, 1)
+  const u = mk()
+  u.state.updateFails = true
+  const b2 = await u.agentFiles('build_campaign_targets', { client_request_id: 'req-bc-00002', campaign_id: LIVE, reason: 'rebuild' })
+  await u.run()
+  const a2 = await u.capStore.getApproval(ORG, b2.approval_id)
+  assert.deepEqual([a2.execution_result.code, a2.execution_result.state], ['AUDIENCE_OUTSIDE_POLICY_UNCONTAINED', 'uncontained'])
+  assert.match(u.calls.alerts[0].description, /contained: uncontained/)
+})
+
+test('re-review: a naturally expired policy loses its grants on the next run (synced + audited); the sync refuses an actor id that is a login', async () => {
+  const w = world({ policy: policyRow({ expires_at: new Date(T0 - 60_000).toISOString() }) })
+  const r = await w.run()
+  assert.equal(r.skipped, 'POLICY_EXPIRED')
+  assert.deepEqual(w.state.syncs, [ORG])
+  assert.equal(w.audit.find((x) => x.action === 'grants_synced').code, 'POLICY_EXPIRED')
+  const d = world({ policy: policyRow({ enabled: false }) })
+  await d.run()
+  assert.equal(d.state.syncs, undefined, 'a disabled policy was synced when the owner turned it off')
+  assert.ok(SQL.includes("'SYSTEM_ACTOR_IS_A_LOGIN'") && SQL.includes("select exists (select 1 from auth.users where id = $1)"))
 })
