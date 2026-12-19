@@ -1,23 +1,28 @@
 // CAMPAIGN AUTOPILOT RUNNER: the owner's standing policy decides the agents' pending campaign requests.
 //
 // Every 5 minutes (Cloudflare CAMPAIGN_AUTOPILOT → POST /api/internal/campaigns/autopilot, internal secret):
-//   1  the policy in force (latest owner row): absent / disabled / expired ⇒ nothing is decided (requests stay pending
-//      for a named operator: the normal human approval)
-//   2  LeadCommand's emergency stops (global send shutdown, queue emergency stop, execution / processor posture, runner
-//      and outbound switches) ⇒ nothing is decided while any is set; the policy never clears or overrides one
-//   3  every PENDING approval of an autopilot capability, oldest first:
-//        requester = the intent's own agent (stamped by the gateway's definer), must be an allowed agent
-//        judge (fresh reads): the campaign inside the policy (not excluded, no excluded flag, allowed strategy, market,
-//        acquisition score, no campaign stop), the daily ceiling, the throughput clamp, the auto-enqueue preconditions
-//        inside ⇒ approvals.decideByPolicy: drift re-check, single claim, the SAME executeApproved a human approval runs
-//        (Composer launch / buildCampaignTargets / updateCampaign: every existing check), the real outcome recorded
+//   0  ONE run at a time: a database run lease (public.campaign_autopilot_try_lease); a run that cannot take it does nothing
+//   1  the policy in force (latest owner row of the org): absent / disabled / expired ⇒ nothing is decided (requests stay
+//      pending for a named operator: the normal human approval)
+//   2  every PENDING approval of the four autopilot capabilities (queried by capability: never starved by other
+//      approvals), oldest first; for EACH one, fresh reads:
+//        the filing intent from the gateway's own records (action_gateway intents / outcomes): the requester is that
+//          intent's agent and action, never what the approval text says; it must be an allowed agent
+//        LeadCommand's emergency stops (re-read per approval): global send shutdown, queue emergency stop, execution /
+//          processor posture, runner / outbound switches, campaign_mode paused / off, the campaign's own stop ⇒ skip
+//        the policy verdict: campaign inside (never Vacant Home: code floor; strategy present + allowed; market / score
+//          guaranteed by the filters, or by the built targets' PROPERTY market / score), the daily ceiling over every
+//          counted campaign (scheduled / activating / live), the throughput clamp (24 h step-up baseline from the executed
+//          approvals and the audit, the most conservative), the auto-enqueue preconditions
+//        inside ⇒ approvals.decideByPolicy (system actor; grantor + policy recorded): drift re-check, single claim, the SAME
+//          executeApproved a human approval runs (Composer launch / buildCampaignTargets / updateCampaign: every check);
+//          a launch and a running campaign's build re-check the FRESHLY built audience against the policy
 //        outside ⇒ left pending for a human, audited once (human_required + the failing check)
-//   4  every decision / execution / refusal is audited (public.campaign_autopilot_audit: who, policy id, before / after,
-//      the checks that ran)
+//   3  every decision / execution / refusal is audited; if an audit write fails the run stops deciding (fail closed)
 import {
-  AUTOPILOT_CAPABILITIES, AUTOPILOT_CAPABILITY_IDS, LAUNCHABLE_STATUSES, BUILDABLE_STATUSES, LIVE_STATUSES,
-  policyState, emergencyStopCode, evaluateCampaign, launchCeilingVerdict, clampThroughput, baselineFromAudit,
-  liveCapSum, effectiveCeiling, requesterOf, agentAllowed,
+  AUTOPILOT_CAPABILITIES, AUTOPILOT_CAPABILITY_IDS, AUTOPILOT_ACTOR_ID, LAUNCHABLE_STATUSES, BUILDABLE_STATUSES, LIVE_STATUSES, ACTION_OF_CAPABILITY,
+  policyState, emergencyStopCode, evaluateCampaign, launchCeilingVerdict, clampThroughput, baselineFromAudit, baselineFromApprovals, conservativeBaseline,
+  liveCapSum, effectiveCeiling, requesterOf, agentAllowed, targetsInsidePolicy,
 } from './campaign-autopilot-policy.js'
 import * as defaultStore from './campaign-autopilot-store.js'
 
@@ -44,39 +49,49 @@ export function autoEnqueueSpec({ setSystemValues, readControls }) {
       const stop = emergencyStopCode(controls)
       if (stop) return { ok: false, code: stop }
       if (low(controls.queue_auto_enqueue_enabled) === 'true') return { ok: true, code: 'ALREADY_ON', state: 'true' }
-      const r = await setSystemValues({ queue_auto_enqueue_enabled: 'true' }, { operatorPolicy: true, context: `campaign_autopilot:${ctx.policy_id}` })
+      const r = await setSystemValues({ queue_auto_enqueue_enabled: 'true' }, { context: `campaign_autopilot:${ctx.policy_id}` })
       if (!r?.ok || (r.blocked_keys || []).length) return { ok: false, code: 'AUTO_ENQUEUE_WRITE_FAILED' }
       return { ok: true, code: 'AUTO_ENQUEUE_ON', state: 'true' }
     },
   })
 }
 
+/** The freshly built audience of a campaign against the policy (used inside the launch and after a running build). */
+export const audienceGuardFor = ({ policy, store, db }) => async (campaignId) => targetsInsidePolicy(policy, await store.targetFacts(db, campaignId))
+
 /**
- * The policy verdict for one pending approval (fresh reads). { ok, code, checks, ctx_extra?, campaign? }
+ * The policy verdict for one pending approval (fresh reads). { ok, code, checks, ctx_extra?, stop? }
+ * origin: the filing intent { agent_id, action, state } from the gateway's own records (null = not found).
  */
-export async function judgeApproval({ approval, policy, controls, store, db, now }) {
+export async function judgeApproval({ approval, origin, policy, controls, store, db, capStore, orgId, now }) {
   const cap = approval.capability_id
   const checks = []
-  const agent = requesterOf(approval)
-  checks.push({ check: 'requester_allowed', ok: agentAllowed(policy, agent), detail: agent || 'not_an_agent_request' })
-  if (!agentAllowed(policy, agent)) return { ok: false, code: agent ? 'AGENT_NOT_ALLOWED' : 'NOT_AN_AGENT_REQUEST', checks }
+  const stated = requesterOf(approval)
+  const verified = Boolean(origin) && low(origin.state) === 'succeeded' && origin.action === ACTION_OF_CAPABILITY[cap] && low(origin.agent_id) === stated
+  checks.push({ check: 'request_origin_verified', ok: verified, detail: origin ? { agent_id: origin.agent_id, action: origin.action } : 'no_filing_intent' })
+  if (!verified) return { ok: false, code: stated ? 'REQUEST_ORIGIN_UNVERIFIED' : 'NOT_AN_AGENT_REQUEST', checks }
+  const agent = low(origin.agent_id)
+  checks.push({ check: 'requester_allowed', ok: agentAllowed(policy, agent), detail: agent })
+  if (!agentAllowed(policy, agent)) return { ok: false, code: 'AGENT_NOT_ALLOWED', checks }
   const stop = emergencyStopCode(controls)
   if (stop) return { ok: false, code: stop, checks: [...checks, { check: 'no_emergency_stop', ok: false, detail: stop }], stop: true }
   checks.push({ check: 'no_emergency_stop', ok: true })
-  const live = await store.liveCampaigns(db)
+  const counted = await store.liveCampaigns(db)
+  const authority = Object.freeze({ source: 'campaign_autopilot_policy', authority: 'auto_approved', policy_id: policy.id, grantor: policy.granted_by })
+  const guard = audienceGuardFor({ policy, store, db })
 
   if (cap === AUTOPILOT_CAPABILITIES.auto_enqueue) {
     if (policy.allow_auto_enqueue !== true) return { ok: false, code: 'AUTO_ENQUEUE_NOT_ALLOWED', checks: [...checks, { check: 'allow_auto_enqueue', ok: false }] }
     checks.push({ check: 'allow_auto_enqueue', ok: true })
-    if (!live.length) return { ok: false, code: 'NOTHING_TO_FEED', checks: [...checks, { check: 'feedable_campaigns', ok: false, detail: 0 }] }
-    for (const c of live) {
+    if (!counted.length) return { ok: false, code: 'NOTHING_TO_FEED', checks: [...checks, { check: 'feedable_campaigns', ok: false, detail: 0 }] }
+    for (const c of counted) {
       const v = evaluateCampaign(policy, c, { targets: await store.targetFacts(db, c.id), useTargets: true })
       checks.push({ check: `feedable_inside_policy:${c.id}`, ok: v.ok, detail: v.code || 'ok' })
       if (!v.ok) return { ok: false, code: `FEEDABLE_OUTSIDE_POLICY:${v.code}`, checks }
     }
-    const sum = liveCapSum(live)
+    const sum = liveCapSum(counted)
     const ok = sum <= effectiveCeiling(policy)
-    checks.push({ check: 'live_caps_under_ceiling', ok, detail: { sum: Number.isFinite(sum) ? sum : 'unbounded', ceiling: effectiveCeiling(policy) } })
+    checks.push({ check: 'counted_caps_under_ceiling', ok, detail: { sum: Number.isFinite(sum) ? sum : 'unbounded', ceiling: effectiveCeiling(policy) } })
     return ok ? { ok: true, code: null, checks } : { ok: false, code: 'ABOVE_DAILY_CEILING', checks }
   }
 
@@ -86,76 +101,98 @@ export async function judgeApproval({ approval, policy, controls, store, db, now
   const status = low(campaign.status)
   const isLive = LIVE_STATUSES.includes(status)
   const stopC = emergencyStopCode(controls, campaign)
-  if (stopC) return { ok: false, code: stopC, checks: [...checks, { check: 'no_campaign_emergency_stop', ok: false }], stop: true, campaign }
+  if (stopC) return { ok: false, code: stopC, checks: [...checks, { check: 'no_campaign_emergency_stop', ok: false }], stop: true }
 
   if (cap === AUTOPILOT_CAPABILITIES.launch) {
-    if (!LAUNCHABLE_STATUSES.includes(status)) return { ok: false, code: 'CAMPAIGN_NOT_LAUNCHABLE', checks, campaign }
+    if (!LAUNCHABLE_STATUSES.includes(status)) return { ok: false, code: 'CAMPAIGN_NOT_LAUNCHABLE', checks }
     const v = evaluateCampaign(policy, campaign, { targets: await store.targetFacts(db, campaign.id), useTargets: true })
     checks.push(...v.checks)
-    if (!v.ok) return { ok: false, code: v.code, checks, campaign }
-    const c = launchCeilingVerdict(policy, campaign, live)
+    if (!v.ok) return { ok: false, code: v.code, checks }
+    const c = launchCeilingVerdict(policy, campaign, counted)
     checks.push({ check: 'daily_ceiling', ok: c.ok, detail: { total: Number.isFinite(c.total) ? c.total : 'unbounded', ceiling: c.ceiling ?? effectiveCeiling(policy) } })
-    return c.ok ? { ok: true, code: null, checks, campaign } : { ok: false, code: c.code, checks, campaign }
+    if (!c.ok) return { ok: false, code: c.code, checks }
+    // the Composer launch REBUILDS the targets: the rebuilt audience is re-checked inside the launch, before activation
+    checks.push({ check: 'rebuilt_audience_rechecked_in_launch', ok: true })
+    return { ok: true, code: null, checks, ctx_extra: { autopilot: Object.freeze({ authority, audienceGuard: guard }) } }
   }
 
   if (cap === AUTOPILOT_CAPABILITIES.build_targets) {
-    if (!BUILDABLE_STATUSES.includes(status)) return { ok: false, code: 'CAMPAIGN_NOT_BUILDABLE', checks, campaign }
-    // a draft / built campaign never sends from a build: the audience guardrails (market, score) are enforced at launch on
-    // the built targets. A RUNNING campaign feeds what is built: its composition must guarantee them now.
+    if (!BUILDABLE_STATUSES.includes(status)) return { ok: false, code: 'CAMPAIGN_NOT_BUILDABLE', checks }
+    // a draft / built campaign never sends from a build (the launch re-checks its rebuilt audience). A RUNNING campaign
+    // feeds what is built: its filters must guarantee the audience now, and the built rows are re-checked at once.
     const v = isLive ? evaluateCampaign(policy, campaign, { useTargets: false }) : evaluateCampaign({ ...policy, allowed_markets: ['*'], min_acquisition_score: null }, campaign)
-    checks.push(...v.checks, { check: 'audience_basis', ok: true, detail: isLive ? 'composition (running campaign)' : 'deferred to launch (not running)' })
-    return v.ok ? { ok: true, code: null, checks, campaign } : { ok: false, code: v.code, checks, campaign }
+    checks.push(...v.checks, { check: 'audience_basis', ok: true, detail: isLive ? 'filters now + built rows re-checked (pause if outside)' : 'deferred to the launch re-check' })
+    if (!v.ok) return { ok: false, code: v.code, checks }
+    return { ok: true, code: null, checks, ctx_extra: isLive ? { autopilot: Object.freeze({ authority, audienceGuard: guard }) } : { autopilot: Object.freeze({ authority }) } }
   }
 
   if (cap === AUTOPILOT_CAPABILITIES.throughput) {
-    if (['archived', 'completed', 'cancelled', 'paused'].includes(status)) return { ok: false, code: 'CAMPAIGN_NOT_ADJUSTABLE_BY_POLICY', checks, campaign }
+    if (['archived', 'completed', 'cancelled', 'paused'].includes(status)) return { ok: false, code: 'CAMPAIGN_NOT_ADJUSTABLE_BY_POLICY', checks }
     const v = evaluateCampaign(policy, campaign, { targets: await store.targetFacts(db, campaign.id), useTargets: true })
     checks.push(...v.checks)
-    if (!v.ok) return { ok: false, code: v.code, checks, campaign }
-    const audit = await store.recentAudit(db, { campaignId: campaign.id, action: 'throughput', sinceIso: new Date(now - 86_400_000).toISOString() })
-    const clamp = clampThroughput(policy, { campaign, requested: approval.intended_change?.changes || {}, liveCampaigns: live, baselineDailyCap: baselineFromAudit(audit, now) })
-    checks.push({ check: 'throughput_clamp', ok: clamp.ok, detail: clamp.ok ? { daily_cap: clamp.daily_cap ?? null, send_interval_seconds: clamp.send_interval_seconds ?? null, clamped: clamp.clamped, reasons: clamp.reasons } : clamp.code })
-    if (!clamp.ok) return { ok: false, code: clamp.code, checks, campaign }
+    if (!v.ok) return { ok: false, code: v.code, checks }
+    const since = new Date(now - 86_400_000).toISOString()
+    const [audit, executed] = await Promise.all([
+      store.recentAudit(db, { campaignId: campaign.id, action: 'throughput', sinceIso: since }),
+      capStore.listApprovals(orgId, { states: ['executed'], capability_ids: [AUTOPILOT_CAPABILITIES.throughput], limit: 200 }),
+    ])
+    const baseline = conservativeBaseline(baselineFromApprovals(executed, campaign.id, now), baselineFromAudit(audit, now))
+    const clamp = clampThroughput(policy, { campaign, requested: approval.intended_change?.changes || {}, liveCampaigns: counted, baselineDailyCap: baseline })
+    checks.push({ check: 'throughput_clamp', ok: clamp.ok, detail: clamp.ok ? { daily_cap: clamp.daily_cap ?? null, send_interval_seconds: clamp.send_interval_seconds ?? null, baseline, clamped: clamp.clamped, reasons: clamp.reasons } : clamp.code })
+    if (!clamp.ok) return { ok: false, code: clamp.code, checks }
     const throughput = {}
     if (clamp.daily_cap !== undefined) throughput.daily_cap = clamp.daily_cap
     if (clamp.send_interval_seconds !== undefined) throughput.send_interval_seconds = clamp.send_interval_seconds
-    return { ok: true, code: null, checks, campaign, ctx_extra: { autopilot: Object.freeze({ throughput: Object.freeze(throughput), clamped: clamp.clamped, reasons: clamp.reasons }) } }
+    return { ok: true, code: null, checks, ctx_extra: { autopilot: Object.freeze({ authority, throughput: Object.freeze(throughput), clamped: clamp.clamped, reasons: clamp.reasons }) } }
   }
   return { ok: false, code: 'CAPABILITY_NOT_AUTOPILOT', checks }
 }
 
 /**
- * @param {{ db, approvals, capStore, orgId: string, now?: () => number, store?, setSystemValues, log? }} deps
+ * @param {{ db, approvals, capStore, orgId: string, now?: () => number, store?, setSystemValues, log?, holder? }} deps
  *   approvals  createCapabilityApprovals(...) (decideByPolicy)   capStore  the capability store (listApprovals)
  */
-export async function runCampaignAutopilot({ db, approvals, capStore, orgId, now = () => Date.now(), store = defaultStore, setSystemValues, log = null }) {
+export async function runCampaignAutopilot({ db, approvals, capStore, orgId, now = () => Date.now(), store = defaultStore, setSystemValues, log = null, holder = `autopilot:${process.pid}:${Math.random().toString(36).slice(2, 10)}` }) {
+  if (!(await store.tryLease(db, holder, 240))) return { ok: true, decided: 0, skipped: 'RUN_IN_PROGRESS' }
+  try {
+    return await runLeased({ db, approvals, capStore, orgId, now, store, setSystemValues, log })
+  } finally {
+    await store.releaseLease(db, holder)
+  }
+}
+
+async function runLeased({ db, approvals, capStore, orgId, now, store, setSystemValues, log }) {
   const t = now()
   const policy = await store.loadLatestPolicy(db, orgId)
   const ps = policyState(policy, t)
   if (!ps.active) return { ok: true, decided: 0, skipped: ps.code }
-  const pending = (await capStore.listApprovals(orgId, { states: ['pending'], limit: 200 }))
+  const pending = (await capStore.listApprovals(orgId, { states: ['pending'], capability_ids: [...AUTOPILOT_CAPABILITY_IDS], limit: 200 }))
     .filter((a) => AUTOPILOT_CAPABILITY_IDS.includes(a.capability_id) && Date.parse(a.expires_at) > t)
     .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
   if (!pending.length) return { ok: true, decided: 0, pending: 0, policy_id: policy.id }
-  const controls = await store.readControls(db)
   const seen = new Set((await store.recentAudit(db, { approvalIds: pending.map((a) => a.approval_id), limit: 500 }))
     .filter((r) => ['human_required', 'skipped_stop'].includes(r.outcome)).map((r) => `${r.approval_id}|${r.outcome}|${r.code}`))
-  const authority = { policy_id: policy.id, granted_by: policy.granted_by }
+  const authority = { policy_id: policy.id, granted_by: policy.granted_by, actor_id: AUTOPILOT_ACTOR_ID }
   const ownSpec = autoEnqueueSpec({ setSystemValues, readControls: () => store.readControls(db) })
   const results = []
   let auditFailures = 0
-  const audit = async (row) => { const r = await store.appendAudit(db, { actor: row.actor || `policy:${policy.id}`, policy_id: policy.id, ...row }); if (!r.ok) auditFailures += 1 }
+  const audit = async (row) => { const r = await store.appendAudit(db, { actor: row.actor || `policy:${policy.id}`, policy_id: policy.id, ...row }); if (!r.ok) auditFailures += 1; return r.ok }
 
   for (const a of pending) {
     const action = ACTION_OF[a.capability_id]
-    const requester = requesterOf(a)
+    // fail closed: once an audit write failed in this run, nothing more is decided (an unrecorded decision is not made)
+    if (auditFailures) { results.push({ approval_id: a.approval_id, action, outcome: 'not_decided', code: 'AUDIT_WRITE_FAILED' }); continue }
     const campaignId = a.target?.campaign_id || null
+    // fresh per approval: the stops and the filing intent
+    const controls = await store.readControls(db)
+    const origin = await store.requestOrigin(db, a.approval_id)
+    const requester = origin?.agent_id || requesterOf(a)
     let verdict = null
     const before = campaignId ? pickCampaign(await store.campaignRow(db, campaignId).catch(() => null)) : { queue_auto_enqueue_enabled: controls.queue_auto_enqueue_enabled ?? null }
     const out = await approvals.decideByPolicy({
       org_id: orgId, approval_id: a.approval_id, authority,
       spec: a.capability_id === AUTOPILOT_CAPABILITIES.auto_enqueue ? ownSpec : null,
-      judge: async (approval) => { verdict = await judgeApproval({ approval, policy, controls, store, db, now: t }); return verdict },
+      judge: async (approval) => { verdict = await judgeApproval({ approval, origin, policy, controls, store, db, capStore, orgId, now: t }); return verdict },
     })
     const checks = out.checks || verdict?.checks || null
     if (out.human_required) {
@@ -168,15 +205,15 @@ export async function runCampaignAutopilot({ db, approvals, capStore, orgId, now
     if (out.state === 'executed' || out.state === 'failed' || out.state === 'refused_drift') {
       const after = campaignId ? pickCampaign(await store.campaignRow(db, campaignId).catch(() => null)) : { queue_auto_enqueue_enabled: (await store.readControls(db).catch(() => ({}))).queue_auto_enqueue_enabled ?? null }
       await audit({ action, outcome: out.state, code: out.execution_result?.code || out.code || null, campaign_id: campaignId, approval_id: a.approval_id, before, after,
-        checks: { requester, checks, execution: out.execution_result || null } })
+        checks: { requester, decided_by: AUTOPILOT_ACTOR_ID, grantor: policy.granted_by, checks, execution: out.execution_result || null } })
       results.push({ approval_id: a.approval_id, action, outcome: out.state, code: out.execution_result?.code || out.code || null })
       continue
     }
-    // not decided (expired, already claimed, unreadable state …): reported, never retried blindly within the run
+    // not decided (expired, already claimed, unreadable state, actor not registered …): reported, never retried blindly
     results.push({ approval_id: a.approval_id, action, outcome: 'not_decided', code: out.code || null })
   }
   try { log?.info?.('campaign_autopilot.run', { policy_id: policy.id, pending: pending.length, results: results.length, audit_failures: auditFailures }) } catch { /* logging never fails a run */ }
-  return { ok: true, policy_id: policy.id, pending: pending.length, decided: results.filter((r) => ['executed', 'failed', 'refused_drift'].includes(r.outcome)).length, results, audit_failures: auditFailures }
+  return { ok: auditFailures === 0, policy_id: policy.id, pending: pending.length, decided: results.filter((r) => ['executed', 'failed', 'refused_drift'].includes(r.outcome)).length, results, audit_failures: auditFailures }
 }
 
 /** Production wiring (lazy: the capability plane's pg store + the domain services; service-role Supabase). */

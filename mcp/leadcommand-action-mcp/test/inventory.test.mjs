@@ -62,7 +62,9 @@ test('RPC allowlist = the public functions granted to lc_action_gateway (+ the h
   const ap = [...AP_SQL.matchAll(/create function public\.(action_gateway_[a-z_]+)\(/g)].map((x) => x[1])
   assert.deepEqual([...AUTOPILOT_RPCS].sort(), [...new Set(ap)].sort(), 'campaign autopilot RPCs')
   assert.ok(AP_SQL.includes('grant execute on function public.action_gateway_dw_autopilot_request(uuid, uuid, jsonb) to lc_action_gateway;'))
-  assert.ok(AP_SQL.includes('grant execute on function public.campaign_autopilot_sync_grants() to service_role;') && !RPCS.includes('campaign_autopilot_sync_grants'))
+  // the grant sync, the run lease and the request-origin read are service_role only: never in the gateway's allowlist
+  assert.match(AP_SQL, /grant execute on function public\.campaign_autopilot_sync_grants\(uuid\), public\.campaign_autopilot_try_lease\(text, integer\), public\.campaign_autopilot_release_lease\(text\),\n  public\.campaign_autopilot_request_origin\(text\) to service_role;/)
+  for (const f of ['campaign_autopilot_sync_grants', 'campaign_autopilot_try_lease', 'campaign_autopilot_release_lease', 'campaign_autopilot_request_origin']) assert.ok(!RPCS.includes(f), f)
   assert.deepEqual([...RPCS].filter((r) => r !== 'automation_hold_for').sort(), [...new Set([...created, ...t2, ...t34, ...ohg, ...wf, ...am, ...rs, ...sp, ...ap])].sort())
   assert.ok(RPCS.includes('automation_hold_for'))
 })

@@ -180,7 +180,18 @@ export const actionGatewayRequestCapabilities = [
       if (row.emergency_stop_at) return refused('CAMPAIGN_EMERGENCY_STOP')
       const r = await ctx.services.campaigns.buildTargets(change.campaign_id, { internal_authorized: false })
       const ready = Number(r?.preview?.ready_to_queue)
-      return { ok: r?.ok === true, code: r?.ok ? 'CAMPAIGN_TARGETS_BUILT' : String(r?.error || 'BUILD_REFUSED').slice(0, 80), inserted: Number(r?.built_count) || 0, ready: Number.isFinite(ready) ? ready : null }
+      const out = { ok: r?.ok === true, code: r?.ok ? 'CAMPAIGN_TARGETS_BUILT' : String(r?.error || 'BUILD_REFUSED').slice(0, 80), inserted: Number(r?.built_count) || 0, ready: Number.isFinite(ready) ? ready : null }
+      // under the owner's policy a RUNNING campaign's freshly built rows are re-checked at once; outside ⇒ the campaign is
+      // paused (the feeder would feed them) and the build is recorded as failed
+      if (out.ok && typeof ctx.autopilot?.audienceGuard === 'function') {
+        let g
+        try { g = await ctx.autopilot.audienceGuard(change.campaign_id) } catch { g = { ok: false, code: 'AUDIENCE_GUARD_FAILED' } }
+        if (!g?.ok) {
+          const p = await ctx.services.campaigns.lifecycle(change.campaign_id, { action: 'pause', reason: `campaign_autopilot_policy:audience_outside_policy:${String(g?.code || '').slice(0, 40)}` }).catch(() => null)
+          return { ok: false, code: 'AUDIENCE_OUTSIDE_POLICY', reason: String(g?.code || '').slice(0, 60), state: p?.ok ? 'paused' : 'pause_failed', inserted: out.inserted }
+        }
+      }
+      return out
     },
     audit: (input) => ({ campaign_id: input?.campaign_id || null }),
   }),
@@ -209,12 +220,13 @@ export const actionGatewayRequestCapabilities = [
         patch.daily_cap = values.daily_cap
       }
       if (values.send_interval_seconds !== undefined) {
-        if (!Number.isInteger(values.send_interval_seconds) || values.send_interval_seconds < 2 || values.send_interval_seconds > 3600) return refused('THROUGHPUT_OUT_OF_BOUNDS')
+        if (!Number.isInteger(values.send_interval_seconds) || values.send_interval_seconds < 15 || values.send_interval_seconds > 3600) return refused('THROUGHPUT_OUT_OF_BOUNDS')
         patch.send_interval_seconds = values.send_interval_seconds
       }
       if (!Object.keys(patch).length) return refused('NOTHING_TO_ADJUST')
+      const beforeCap = row.daily_cap === null || row.daily_cap === undefined ? null : Number(row.daily_cap)
       const r = await ctx.services.campaigns.update(change.campaign_id, patch)
-      return { ok: r?.ok === true, code: r?.ok ? 'CAMPAIGN_THROUGHPUT_SET' : String(r?.error || 'UPDATE_REFUSED').slice(0, 80), daily_cap: patch.daily_cap ?? null, send_interval_seconds: patch.send_interval_seconds ?? null, clamped: Boolean(ctx.autopilot?.clamped) }
+      return { ok: r?.ok === true, code: r?.ok ? 'CAMPAIGN_THROUGHPUT_SET' : String(r?.error || 'UPDATE_REFUSED').slice(0, 80), daily_cap: patch.daily_cap ?? null, send_interval_seconds: patch.send_interval_seconds ?? null, before_daily_cap: beforeCap, clamped: Boolean(ctx.autopilot?.clamped) }
     },
     audit: (input) => ({ campaign_id: input?.campaign_id || null }),
   }),

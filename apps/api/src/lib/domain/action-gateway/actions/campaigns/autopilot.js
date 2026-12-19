@@ -90,9 +90,9 @@ export const BUILD_SPEC = spec({
 export const THROUGHPUT_SPEC = spec({
   name: 'set_campaign_throughput',
   title: 'Request a campaign throughput change (autopilot policy or a human decides)',
-  description: 'Ask to set ONE campaign\'s daily_cap (0 to 10,000) and / or send_interval_seconds (2 to 3600). Under the owner\'s autopilot policy the cap is clamped to the policy\'s daily outreach ceiling (with every other running campaign) and its maximum daily step-up; a decrease is never clamped. Never the audience, market, filters, templates or live flags.',
+  description: 'Ask to set ONE campaign\'s daily_cap (0 to 10,000) and / or send_interval_seconds (15 to 3600, the human plan adjustment\'s floor). Under the owner\'s autopilot policy the cap is clamped to the policy\'s daily outreach ceiling (with every other running campaign) and its maximum daily step-up; a decrease is never clamped. Never the audience, market, filters, templates or live flags.',
   capability: 'campaigns.set_throughput', resource: 'campaign',
-  input: obj({ ...client, campaign_id: UUID, changes: obj({ daily_cap: int(0, 10_000), send_interval_seconds: int(2, 3600) }), reason: REASON }, ['client_request_id', 'campaign_id', 'changes', 'reason']),
+  input: obj({ ...client, campaign_id: UUID, changes: obj({ daily_cap: int(0, 10_000), send_interval_seconds: int(15, 3600) }), reason: REASON }, ['client_request_id', 'campaign_id', 'changes', 'reason']),
   wraps: { service: 'capabilities campaigns.prepare_throughput_approval → campaign-automation-service#updateCampaign (daily_cap, send_interval_seconds)', module: 'apps/api/src/lib/agent/capabilities/defs/action-gateway-requests.js' },
 })
 export const AUTO_ENQUEUE_SPEC = spec({

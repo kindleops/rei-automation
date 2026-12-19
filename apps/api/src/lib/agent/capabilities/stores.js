@@ -68,9 +68,9 @@ export function createMemoryCapabilityStore({ members = [], now = () => Date.now
       const a = approvals.get(approval_id)
       return a && a.org_id === org_id ? clone(a) : null
     },
-    async listApprovals(org_id, { states = null, limit = 50 } = {}) {
+    async listApprovals(org_id, { states = null, limit = 50, capability_ids = null } = {}) {
       return [...approvals.values()]
-        .filter((a) => a.org_id === org_id && (!states || states.includes(a.state)))
+        .filter((a) => a.org_id === org_id && (!states || states.includes(a.state)) && (!capability_ids || capability_ids.includes(a.capability_id)))
         .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
         .slice(0, Math.min(limit, 200))
         .map(clone)
@@ -151,8 +151,9 @@ export function createPgCapabilityStore({ pool, statementTimeoutMs = 5000 } = {}
       const rows = await q('select * from agent.approval_request where org_id = $1::uuid and approval_id = $2', [org_id, approval_id])
       return approvalFromRow(rows[0])
     },
-    async listApprovals(org_id, { states = null, limit = 50 } = {}) {
-      const rows = await q('select * from agent.approval_request where org_id = $1::uuid and ($2::text[] is null or state = any($2::text[])) order by created_at desc limit $3', [org_id, states, Math.min(Number(limit) || 50, 200)])
+    async listApprovals(org_id, { states = null, limit = 50, capability_ids = null } = {}) {
+      // capability_ids (optional): one family only (the campaign autopilot reads its own approvals, never starved by others)
+      const rows = await q('select * from agent.approval_request where org_id = $1::uuid and ($2::text[] is null or state = any($2::text[])) and ($4::text[] is null or capability_id = any($4::text[])) order by created_at desc limit $3', [org_id, states, Math.min(Number(limit) || 50, 200), capability_ids])
       return rows.map(approvalFromRow)
     },
     async transitionApproval(org_id, approval_id, from, to, patch = {}) {

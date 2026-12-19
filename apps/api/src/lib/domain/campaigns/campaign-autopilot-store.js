@@ -1,7 +1,7 @@
 // CAMPAIGN AUTOPILOT: the database reads and writes (service-role Supabase client). Every read fails CLOSED: an error
 // becomes a thrown READ_FAILED (the runner then decides nothing) or an explicit "unknown" the pure rules treat as
 // outside the policy. Nothing here decides anything; campaign-autopilot-policy.js holds the rules.
-import { LIVE_STATUSES, STOP_KEYS } from './campaign-autopilot-policy.js'
+import { STOP_KEYS, countsTowardCeiling } from './campaign-autopilot-policy.js'
 
 export const POLICY_TABLE = 'campaign_autopilot_policy'
 export const AUDIT_TABLE = 'campaign_autopilot_audit'
@@ -12,7 +12,7 @@ const fail = (what, error) => Object.assign(new Error(`${what} read failed`), { 
 
 /** The policy in force = the latest row of the org (null when none). */
 export async function loadLatestPolicy(db, orgId) {
-  const r = await db.from(POLICY_TABLE).select('*').eq('org_id', orgId).order('created_at', { ascending: false }).limit(1)
+  const r = await db.from(POLICY_TABLE).select('*').eq('org_id', orgId).order('seq', { ascending: false }).limit(1)
   if (r?.error) throw fail('policy', r.error)
   return (r?.data || [])[0] || null
 }
@@ -62,26 +62,37 @@ export async function campaignRow(db, id) {
   return (r?.data || [])[0] || null
 }
 
-/** The campaigns the feeder feeds: live status + auto-queue on. */
+/** The campaigns that count toward the ceiling and that the feeder feeds once live: auto-queue on and not draft / built /
+ * paused / ended (scheduled and activating included; an unknown state counts). */
 export async function liveCampaigns(db) {
-  const r = await db.from('campaigns').select('id,name,status,market,daily_cap,send_interval_seconds,auto_queue_enabled,emergency_stop_at,metadata').in('status', [...LIVE_STATUSES]).eq('auto_queue_enabled', true)
+  const r = await db.from('campaigns').select('id,name,status,market,daily_cap,send_interval_seconds,auto_queue_enabled,emergency_stop_at,metadata').eq('auto_queue_enabled', true)
   if (r?.error) throw fail('live_campaigns', r.error)
-  return r?.data || []
+  return (r?.data || []).filter(countsTowardCeiling)
 }
 
 /**
  * The target facts that may stand as audience evidence: { total, markets, null_market, min_score, null_score }.
- * More rows than TARGET_EVIDENCE_LIMIT ⇒ { total, incomplete: true } (not evidence; fail closed).
+ * The market is the PROPERTY's (public.properties.market), never campaign_targets.market: that column falls back to the
+ * campaign's own market and is not evidence of where the seller is. The score is the build's priority_score (the
+ * property's final_acquisition_score at build). More rows than TARGET_EVIDENCE_LIMIT, or a property that cannot be
+ * read ⇒ { incomplete: true } (not evidence; fail closed).
  */
 export async function targetFacts(db, campaignId) {
-  const r = await db.from('campaign_targets').select('market,priority_score', { count: 'exact' }).eq('campaign_id', campaignId).range(0, TARGET_EVIDENCE_LIMIT - 1)
+  const r = await db.from('campaign_targets').select('property_id,priority_score', { count: 'exact' }).eq('campaign_id', campaignId).range(0, TARGET_EVIDENCE_LIMIT - 1)
   if (r?.error) throw fail('campaign_targets', r.error)
   const rows = r?.data || []
   const total = Number.isFinite(r?.count) ? r.count : rows.length
   if (total > rows.length) return { total, incomplete: true, markets: [], null_market: 1, min_score: null, null_score: 1 }
+  const ids = [...new Set(rows.map((t) => String(t.property_id ?? '').trim()).filter(Boolean))]
+  const marketOf = new Map()
+  for (let i = 0; i < ids.length; i += 500) {
+    const p = await db.from('properties').select('property_id,market').in('property_id', ids.slice(i, i + 500))
+    if (p?.error) throw fail('properties', p.error)
+    for (const x of p?.data || []) marketOf.set(String(x.property_id), String(x.market ?? '').trim())
+  }
   const markets = new Set(); let nullMarket = 0; let nullScore = 0; let min = null
   for (const t of rows) {
-    const m = String(t.market ?? '').trim()
+    const m = marketOf.get(String(t.property_id ?? '').trim()) || ''
     if (m) markets.add(m); else nullMarket += 1
     const s = t.priority_score === null || t.priority_score === undefined || t.priority_score === '' ? null : Number(t.priority_score)
     if (s === null || !Number.isFinite(s)) nullScore += 1
@@ -90,9 +101,9 @@ export async function targetFacts(db, campaignId) {
   return { total, markets: [...markets], null_market: nullMarket, min_score: min, null_score: nullScore }
 }
 
-/** The owner-policy grant sync (the definer function; service_role only). */
-export async function syncGrants(db) {
-  const r = await db.rpc('campaign_autopilot_sync_grants', {})
+/** The owner-policy grant sync for ONE org (the definer function; service_role only). */
+export async function syncGrants(db, orgId) {
+  const r = await db.rpc('campaign_autopilot_sync_grants', { p_org: orgId })
   if (r?.error) return { ok: false, code: 'GRANT_SYNC_FAILED', error: String(r.error.message || r.error.code || '').slice(0, 200) }
   return r?.data || { ok: false, code: 'GRANT_SYNC_EMPTY' }
 }
@@ -101,4 +112,21 @@ export async function syncGrants(db) {
 export async function ownerOverview(db, orgId) {
   const [policy, audit, live, controls] = await Promise.all([loadLatestPolicy(db, orgId), recentAudit(db, { limit: 25 }), liveCampaigns(db), readControls(db).catch(() => null)])
   return { policy, audit, live, controls }
+}
+
+/** The run lease (one autopilot run at a time across processes): true when this holder holds it now. */
+export async function tryLease(db, holder, seconds = 240) {
+  const r = await db.rpc('campaign_autopilot_try_lease', { p_holder: holder, p_seconds: seconds })
+  if (r?.error) throw fail('run_lease', r.error)
+  return r?.data === true
+}
+export async function releaseLease(db, holder) {
+  try { await db.rpc('campaign_autopilot_release_lease', { p_holder: holder }) } catch { /* the lease expires by itself */ }
+}
+
+/** The gateway intent that FILED an approval (agent, action, state), read from the gateway's own records; null when none. */
+export async function requestOrigin(db, approvalId) {
+  const r = await db.rpc('campaign_autopilot_request_origin', { p_approval_id: approvalId })
+  if (r?.error) throw fail('request_origin', r.error)
+  return r?.data && typeof r.data === 'object' ? r.data : null
 }

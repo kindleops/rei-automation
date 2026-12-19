@@ -812,6 +812,22 @@ const BASE_TESTS = [
     rollback: [M('PROPOSED_20261022110000_workforce_agntei_rollback.sql')],
     rollbackPosttest: [M('PROPOSED_20261022110000_workforce_agntei_rollback_posttest.sql')],
   },
+  // ── Campaign autopilot (founder 2026-12-19: fully hands-off campaigns): STANDALONE after the Action Gateway chain
+  // (#26 + #27's extension registry) and the agent capabilities. The owner's policy + audit tables, the autopilot request
+  // writer (registered in #27's registry) and the owner-policy grant sync. The rollback drops the policy / audit history
+  // only with campaign_autopilot.rollback_drop_history = 'yes' (set here so the schema fingerprint matches pre-apply).
+  {
+    id: 'campaign_autopilot',
+    setup: [ACTION_ROLE_RESET, SHIM, DURABILITY, S3, RESEARCH, SEND_QUEUE_BASELINE, RUNTIME_PUBLIC_FIXTURE, OPS_PUBLIC_BASELINE, HOLDS_PUBLIC_BASELINE,
+      RUNTIME, KIND_LIMITS_FIX, CONV_DECIDE_BUDGET, CAPS, CONV_AI_SHADOW, MISSIONS, OPS_ACTION_CENTER, TURN_OPERATOR_ITEMS, HOLDS_REGISTRY, FOLLOWUP_LIFECYCLE,
+      ACTION_GATEWAY_BASELINE, ACTION_GATEWAY_T2_BASELINE, ACTION_GATEWAY, ACTION_GATEWAY_T2],
+    pretest: M('PROPOSED_20261219120000_campaign_autopilot_pretest.sql'),
+    apply: [M('PROPOSED_20261219120000_campaign_autopilot.sql')],
+    posttest: [M('PROPOSED_20261219120000_campaign_autopilot_posttest.sql')],
+    rollback: [M('PROPOSED_20261219120000_campaign_autopilot_rollback.sql')],
+    rollbackEnv: { PGOPTIONS: '-c campaign_autopilot.rollback_drop_history=yes' },
+    rollbackPosttest: [M('PROPOSED_20261219120000_campaign_autopilot_rollback_posttest.sql')],
+  },
   // ── Launch condition 7, LeadCommand lane: the AGNTEI independent supervisor's role lc_agntei_supervisor and its four
   // contract functions (recent outbound, beat, halt, lock thread) + the two service_role gate reads. STANDALONE: needs
   // only system_control, the live send_queue / message_events shape and sms_suppression_list.

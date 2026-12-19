@@ -256,7 +256,11 @@ export const campaignCapabilities = [
       return res ? launchSnapshot(res) : { campaign_id: target.campaign_id, missing: true }
     },
     async executeApproved(change, ctx) {
-      const r = await ctx.services.campaigns.launch({ campaign_id: change.campaign_id, launch_key: `agent-approval:${ctx.approval_id}`, start: change.start, expected_eligible: change.expected_eligible ?? undefined, operator: ctx.approver, audit: { source: 'agent_approval', approval_id: ctx.approval_id } })
+      // under the owner's standing policy (campaign autopilot) the launch says so, and re-checks the freshly built audience
+      const ap = ctx.autopilot || null
+      const r = await ctx.services.campaigns.launch({ campaign_id: change.campaign_id, launch_key: `agent-approval:${ctx.approval_id}`, start: change.start, expected_eligible: change.expected_eligible ?? undefined, operator: ctx.approver,
+        audit: ap ? { source: 'campaign_autopilot_policy', authority: 'auto_approved', approval_id: ctx.approval_id, policy_id: ap.authority?.policy_id || null } : { source: 'agent_approval', approval_id: ctx.approval_id },
+        ...(ap ? { authority: ap.authority, audience_guard: ap.audienceGuard } : {}) })
       const back = await loadCampaign(ctx.services, change.campaign_id)
       return { ok: r?.ok !== false, code: r?.ok === false ? clean(r?.error) || 'launch_refused' : null, state: clean(r?.state) || null, mode: r?.mode || change.start.mode, scheduled_for: r?.scheduled_for || null, eligible: n(r?.eligible), inserted: n(r?.inserted), idempotent: Boolean(r?.idempotent), readback: { status: lower(back?.campaign?.status) || null } }
     },

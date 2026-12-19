@@ -105,6 +105,7 @@ export function CampaignAutopilotView() {
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
   const [errors, setErrors] = useState<Array<{ field: string; code: string }>>([])
+  const [feederOff, setFeederOff] = useState(false)
 
   const load = useCallback(async () => {
     const res = await callBackend<Overview>(BASE, { timeoutMs: 15_000 })
@@ -153,9 +154,11 @@ export function CampaignAutopilotView() {
 
   async function turnOff() {
     setBusy(true); setMessage(null)
-    const res = await callBackend<{ ok: boolean }>(`${BASE}/disable`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}', timeoutMs: 15_000 })
+    const res = await callBackend<{ ok: boolean; feeder?: string | null }>(`${BASE}/disable`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ feeder_off: feederOff }), timeoutMs: 15_000 })
     setBusy(false)
-    setMessage(res.ok ? 'Autopilot is off. Agent requests now wait for your approval.' : 'Could not turn it off. Use Queue Control emergency stop if needed.')
+    setMessage(res.ok
+      ? `Autopilot is off and the agents' autopilot access is revoked.${feederOff ? (res.data.feeder === 'off' ? ' The campaign feeder is off.' : ' The feeder could not be turned off: use Queue Control.') : ''}`
+      : 'Could not turn it off. Use Queue Control emergency stop if needed.')
     await load()
   }
 
@@ -171,7 +174,14 @@ export function CampaignAutopilotView() {
         {data?.feeder_on != null ? <span style={{ marginLeft: 8, fontSize: 13 }}>Feeder {data.feeder_on ? 'on' : 'off'}</span> : null}
       </div>
 
-      {active ? <button type="button" style={S.danger} disabled={busy} onClick={turnOff}>Turn autopilot off</button> : null}
+      {active ? (
+        <div>
+          <button type="button" style={S.danger} disabled={busy} onClick={turnOff}>Turn autopilot off</button>
+          <label style={{ display: 'block', fontSize: 15, margin: '-6px 0 14px' }}>
+            <input type="checkbox" checked={feederOff} onChange={(e) => setFeederOff(e.target.checked)} /> Also turn the campaign feeder off
+          </label>
+        </div>
+      ) : null}
       {message ? <div style={{ ...S.card, borderColor: '#2f6fed' }}>{message}</div> : null}
 
       {data ? (
@@ -212,7 +222,7 @@ export function CampaignAutopilotView() {
           <Field label="Max daily step-up" hint={errFor('max_daily_step_up') || 'How much one campaign\'s daily cap may rise in 24 hours.'}>
             <input style={S.input} inputMode="numeric" value={form.max_daily_step_up} onChange={(e) => set('max_daily_step_up', e.target.value)} />
           </Field>
-          <Field label="Never these campaigns" hint={errFor('excluded_campaign_ids') || 'Campaign ids, comma separated (Vacant Home is listed).'}>
+          <Field label="Never these campaigns" hint={errFor('excluded_campaign_ids') || 'Campaign ids, comma separated. Vacant Home is always excluded, even if removed here.'}>
             <input style={S.input} value={form.excluded_campaign_ids} onChange={(e) => set('excluded_campaign_ids', e.target.value)} autoCapitalize="none" />
           </Field>
           <Field label="Never these flags" hint={errFor('excluded_flags') || 'Words in a campaign\'s name or filters, e.g. vacant.'}>

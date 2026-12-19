@@ -27,12 +27,22 @@
 --                                      authority field against the intent; it also stamps the intent's OWN agent_id
 --                                      into the intended change (the autopilot reads the requester from there, never
 --                                      from anything the caller sent). Nothing executes here.
---   public.campaign_autopilot_sync_grants()
---                                      takes NO argument: reads the latest policy row and keeps the four autopilot
---                                      request grants (+ campaigns.read) of exactly the policy's allowed agents that are
---                                      registered principals; revokes the four request grants of an agent no longer
---                                      allowed. granted_by / revoked_by = the policy's owner. Executable by service_role
---                                      only (never by lc_action_gateway, anon or authenticated).
+--   public.campaign_autopilot_sync_grants(org)
+--                                      reads the org's latest policy row. In force: keeps the four autopilot request
+--                                      grants of exactly the policy's registered allowed agents (and mints a
+--                                      campaigns.read scoped to the policy's markets for an agent that has none);
+--                                      revokes the four of any other agent. Disabled / expired: revokes the four for
+--                                      every agent of the org (off means off). granted_by / revoked_by = the policy's
+--                                      owner. Keeps the autopilot's SYSTEM actor a member of the org (the decider of
+--                                      record of an auto-approval; no login carries it). service_role only.
+--   public.campaign_autopilot_run_lease + try_lease / release_lease
+--                                      one autopilot run at a time across processes (service_role only).
+--   public.campaign_autopilot_request_origin(approval_id)
+--                                      the gateway intent that FILED an autopilot approval (agent, action, state), read
+--                                      from action_gateway's own records: the runner never trusts the approval's text
+--                                      for who asked. service_role only.
+--   CODE FLOOR: the Vacant Home campaign a99fe089 is never autopiloted: every policy row must exclude it (CHECK) and
+--   the request writer refuses it.
 --
 -- STANDING T2 (request_only): the four autopilot actions. Their own effect is ONE pending decision; the change runs
 -- only on the owner's policy (decided by the LeadCommand autopilot runner, every existing check re-run by the same
@@ -54,7 +64,8 @@ begin
   end if;
   if to_regclass('public.campaign_autopilot_policy') is not null or to_regclass('public.campaign_autopilot_audit') is not null
      or to_regprocedure('public.action_gateway_dw_autopilot_request(uuid,uuid,jsonb)') is not null
-     or to_regprocedure('public.campaign_autopilot_sync_grants()') is not null then
+     or to_regprocedure('public.campaign_autopilot_sync_grants(uuid)') is not null or to_regclass('public.campaign_autopilot_run_lease') is not null
+     or to_regprocedure('public.campaign_autopilot_request_origin(text)') is not null then
     raise exception 'campaign_autopilot: already applied';
   end if;
   if exists (select 1 from action_gateway.extensions where link = 'PROPOSED_20261219120000_campaign_autopilot') then
@@ -65,13 +76,17 @@ end $$;
 -- ───────────────────────────────────────────── 2. the owner's policy ────────
 create table public.campaign_autopilot_policy (
   id                    uuid primary key default gen_random_uuid(),
+  -- the version order (the latest row is in force); created_at alone ties inside one transaction
+  seq                   bigint generated always as identity unique,
   org_id                uuid not null,
   enabled               boolean not null,
   allowed_agents        text[] not null default '{}' check (cardinality(allowed_agents) <= 20 and array_to_string(allowed_agents, ',') ~ '^(agt_[a-z0-9][a-z0-9_]{2,40}(,agt_[a-z0-9][a-z0-9_]{2,40})*)?$'),
   allowed_markets       text[] not null default '{}' check (cardinality(allowed_markets) <= 60),
   allowed_strategies    text[] not null default '{}' check (allowed_strategies <@ array['ownership_check', 'consider_selling', 'seller_asking_price']::text[]),
   min_acquisition_score numeric check (min_acquisition_score is null or (min_acquisition_score >= 0 and min_acquisition_score <= 100)),
-  excluded_campaign_ids uuid[] not null default '{}' check (cardinality(excluded_campaign_ids) <= 200),
+  -- the code floor: Vacant Home (a99fe089) is excluded by every policy row, whatever the owner's list says
+  excluded_campaign_ids uuid[] not null default array['a99fe089-6fe5-4123-a78b-5f7319fee690']::uuid[]
+                        check (cardinality(excluded_campaign_ids) <= 200 and excluded_campaign_ids @> array['a99fe089-6fe5-4123-a78b-5f7319fee690']::uuid[]),
   excluded_flags        text[] not null default '{}' check (cardinality(excluded_flags) <= 40),
   daily_ceiling         integer not null check (daily_ceiling between 0 and 10000),
   max_daily_step_up     integer not null check (max_daily_step_up between 0 and 10000),
@@ -79,11 +94,11 @@ create table public.campaign_autopilot_policy (
   expires_at            timestamptz not null,
   granted_by            uuid not null,
   note                  text check (note is null or length(note) <= 300),
-  created_at            timestamptz not null default now(),
+  created_at            timestamptz not null default clock_timestamp(),
   check (expires_at > created_at and expires_at <= created_at + interval '366 days'),
   check (not enabled or (cardinality(allowed_agents) > 0 and cardinality(allowed_markets) > 0 and cardinality(allowed_strategies) > 0))
 );
-create index campaign_autopilot_policy_latest on public.campaign_autopilot_policy (org_id, created_at desc);
+create index campaign_autopilot_policy_latest on public.campaign_autopilot_policy (org_id, seq desc);
 comment on table public.campaign_autopilot_policy is 'Campaign autopilot: the OWNER''s standing campaign policy (append-only versions; the latest row is in force; a disable is a new row). Written only by the LeadCommand API on a verified owner session.';
 
 create table public.campaign_autopilot_audit (
@@ -157,6 +172,10 @@ begin
     ic := coalesce(p_request -> 'intended_change', '{}'::jsonb);
     -- the requester is the INTENT's agent (authenticated by the gateway, re-verified at authorization), never a parameter
     v_src := 'action_gateway:' || i.agent_id;
+    -- the code floor: never Vacant Home
+    if p ->> 'campaign_id' = 'a99fe089-6fe5-4123-a78b-5f7319fee690' then
+      return action_gateway.finish_intent(i.intent_id, 'refused', 'CAMPAIGN_NEVER_AUTOPILOT', '{}'::jsonb);
+    end if;
     case i.action
       when 'request_campaign_launch' then
         v_cap := 'campaigns.prepare_launch_approval'; v_display := array['from_status'];
@@ -195,7 +214,7 @@ begin
               return action_gateway.finish_intent(i.intent_id, 'refused', 'THROUGHPUT_OUT_OF_BOUNDS', jsonb_build_object('field', k));
             end if;
           elsif k = 'send_interval_seconds' then
-            if jsonb_typeof(v) <> 'number' or (v #>> '{}')::numeric <> trunc((v #>> '{}')::numeric) or (v #>> '{}')::numeric < 2 or (v #>> '{}')::numeric > 3600 then
+            if jsonb_typeof(v) <> 'number' or (v #>> '{}')::numeric <> trunc((v #>> '{}')::numeric) or (v #>> '{}')::numeric < 15 or (v #>> '{}')::numeric > 3600 then
               return action_gateway.finish_intent(i.intent_id, 'refused', 'THROUGHPUT_OUT_OF_BOUNDS', jsonb_build_object('field', k));
             end if;
           else
@@ -241,8 +260,8 @@ end
 $fn$;
 comment on function public.action_gateway_dw_autopilot_request(uuid, uuid, jsonb) is 'Action Gateway: the lease-bound writer of the four campaign autopilot REQUEST actions (one pending approval of a fixed capability; the intent''s own agent is stamped as the requester). Decided by the owner''s campaign autopilot policy or a named operator.';
 
--- ───────────────────────────────────────────── 4. the owner-policy grant sync ──
-create function public.campaign_autopilot_sync_grants()
+-- ───────────────────────────────────────────── 4. the owner-policy grant sync, the run lease, the request origin ──
+create function public.campaign_autopilot_sync_grants(p_org uuid)
 returns jsonb
 language plpgsql
 volatile
@@ -250,52 +269,129 @@ security definer
 set search_path = pg_catalog
 as $fn$
 declare
-  pol public.campaign_autopilot_policy%rowtype; a text; cap text; g action_gateway.capability_grants%rowtype; v_exp timestamptz;
+  pol public.campaign_autopilot_policy%rowtype; a text; cap text; g action_gateway.capability_grants%rowtype; v_exp timestamptz; v_scope jsonb; v_live boolean;
   minted text[] := '{}'; revoked text[] := '{}'; unregistered text[] := '{}'; kept text[] := '{}';
   caps text[] := array['campaigns.request_launch', 'campaigns.build_targets', 'campaigns.set_throughput', 'campaigns.request_auto_enqueue'];
+  v_actor uuid := 'c4a00000-0000-4000-8000-000000000a70';
 begin
-  select * into pol from public.campaign_autopilot_policy order by created_at desc, id desc limit 1;
+  select * into pol from public.campaign_autopilot_policy where org_id = p_org order by seq desc limit 1;
   if pol.id is null then return jsonb_build_object('ok', false, 'code', 'POLICY_ABSENT'); end if;
   if not exists (select 1 from agent.operator_membership m where m.org_id = pol.org_id and m.user_id = pol.granted_by and m.role = 'owner') then
     return jsonb_build_object('ok', false, 'code', 'POLICY_GRANTOR_NOT_OWNER');
   end if;
+  -- the decider of record of an auto-approval: a member (the approval trigger requires one), never a login
+  insert into agent.operator_membership (org_id, user_id, role, added_by) values (pol.org_id, v_actor, 'operator', 'campaign_autopilot_policy') on conflict do nothing;
+  v_live := pol.enabled and pol.expires_at > now();
   v_exp := least(pol.expires_at, now() + interval '365 days');
-  -- revoke the four request grants of an agent the policy no longer names
+  -- revoke the four request grants of every agent the policy in force does not name (all of them when it is off)
   for g in select * from action_gateway.capability_grants x
-            where x.org_id = pol.org_id and x.revoked_at is null and x.capability = any (caps) and not (x.agent_id = any (pol.allowed_agents)) loop
+            where x.org_id = pol.org_id and x.revoked_at is null and x.capability = any (caps) and (not v_live or not (x.agent_id = any (pol.allowed_agents))) loop
     update action_gateway.capability_grants set revoked_at = now(), revoked_by = pol.granted_by where grant_id = g.grant_id;
     revoked := revoked || (g.agent_id || ':' || g.capability);
   end loop;
-  foreach a in array pol.allowed_agents loop
-    if not exists (select 1 from action_gateway.agent_principals p where p.agent_id = a and p.org_id = pol.org_id) then
-      unregistered := unregistered || a; continue;
-    end if;
-    foreach cap in array caps || array['campaigns.read'] loop
-      select * into g from action_gateway.capability_grants x
-       where x.org_id = pol.org_id and x.agent_id = a and x.capability = cap and x.revoked_at is null and x.scope = '{}'::jsonb
-       order by x.grant_version desc limit 1;
-      if g.grant_id is not null and (cap = 'campaigns.read' or g.expires_at >= v_exp - interval '1 day') then kept := kept || (a || ':' || cap); continue; end if;
-      if g.grant_id is not null then
-        update action_gateway.capability_grants set revoked_at = now(), revoked_by = pol.granted_by where grant_id = g.grant_id;
+  if v_live then
+    v_scope := case when '*' = any (pol.allowed_markets) then '{}'::jsonb else jsonb_build_object('markets', to_jsonb(pol.allowed_markets)) end;
+    foreach a in array pol.allowed_agents loop
+      if not exists (select 1 from action_gateway.agent_principals p where p.agent_id = a and p.org_id = pol.org_id) then
+        unregistered := unregistered || a; continue;
       end if;
-      insert into action_gateway.capability_grants (org_id, agent_id, capability, grant_version, supersedes_grant_id, max_tier, scope, envelope,
-                                                    max_uses_per_hour, max_uses_per_day, max_spend_usd_per_day, max_failures_per_hour, max_cap_hits_per_hour,
-                                                    granted_by, valid_from, expires_at)
-      values (pol.org_id, a, cap, coalesce(g.grant_version, 0) + 1, g.grant_id, case when cap = 'campaigns.read' then 1 else 2 end, '{}'::jsonb, '{}'::jsonb,
-              10000, 100000, 0, 1000, 1000, pol.granted_by, now(), v_exp);
-      minted := minted || (a || ':' || cap);
+      foreach cap in array caps loop
+        select * into g from action_gateway.capability_grants x
+         where x.org_id = pol.org_id and x.agent_id = a and x.capability = cap and x.revoked_at is null and x.scope = '{}'::jsonb
+         order by x.grant_version desc limit 1;
+        if g.grant_id is not null and g.expires_at >= v_exp - interval '1 day' then kept := kept || (a || ':' || cap); continue; end if;
+        if g.grant_id is not null then
+          update action_gateway.capability_grants set revoked_at = now(), revoked_by = pol.granted_by where grant_id = g.grant_id;
+        end if;
+        insert into action_gateway.capability_grants (org_id, agent_id, capability, grant_version, supersedes_grant_id, max_tier, scope, envelope,
+                                                      max_uses_per_hour, max_uses_per_day, max_spend_usd_per_day, max_failures_per_hour, max_cap_hits_per_hour,
+                                                      granted_by, valid_from, expires_at)
+        values (pol.org_id, a, cap, coalesce(g.grant_version, 0) + 1, g.grant_id, 2, '{}'::jsonb, '{}'::jsonb,
+                10000, 100000, 0, 1000, 1000, pol.granted_by, now(), v_exp);
+        minted := minted || (a || ':' || cap);
+      end loop;
+      -- campaigns.read (the read-back): minted only when the agent has none, scoped to the org (the grant's org) and the
+      -- policy's markets; an existing owner-minted read is never touched
+      if not exists (select 1 from action_gateway.capability_grants x where x.org_id = pol.org_id and x.agent_id = a and x.capability = 'campaigns.read' and x.revoked_at is null) then
+        insert into action_gateway.capability_grants (org_id, agent_id, capability, grant_version, max_tier, scope, envelope,
+                                                      max_uses_per_hour, max_uses_per_day, max_spend_usd_per_day, max_failures_per_hour, max_cap_hits_per_hour,
+                                                      granted_by, valid_from, expires_at)
+        values (pol.org_id, a, 'campaigns.read', 1, 1, v_scope, '{}'::jsonb, 10000, 100000, 0, 1000, 1000, pol.granted_by, now(), v_exp);
+        minted := minted || (a || ':campaigns.read');
+      else
+        kept := kept || (a || ':campaigns.read');
+      end if;
     end loop;
-  end loop;
-  return jsonb_build_object('ok', true, 'policy_id', pol.id, 'minted', to_jsonb(minted), 'revoked', to_jsonb(revoked), 'kept', to_jsonb(kept), 'unregistered', to_jsonb(unregistered));
+  end if;
+  return jsonb_build_object('ok', true, 'policy_id', pol.id, 'in_force', v_live, 'minted', to_jsonb(minted), 'revoked', to_jsonb(revoked), 'kept', to_jsonb(kept), 'unregistered', to_jsonb(unregistered));
 end
 $fn$;
-comment on function public.campaign_autopilot_sync_grants() is 'Campaign autopilot: keep the four autopilot request grants (+ campaigns.read) of exactly the latest owner policy''s registered allowed agents; granted / revoked by that owner. No arguments; service_role only.';
+comment on function public.campaign_autopilot_sync_grants(uuid) is 'Campaign autopilot: keep the four autopilot request grants of exactly the org''s latest owner policy''s registered allowed agents (all revoked when it is off), a markets-scoped campaigns.read for an agent without one, and the system actor''s membership; granted / revoked by the policy''s owner. service_role only.';
+
+create table public.campaign_autopilot_run_lease (
+  id          smallint primary key check (id = 1),
+  holder      text check (holder is null or length(holder) between 3 and 120),
+  lease_until timestamptz
+);
+insert into public.campaign_autopilot_run_lease (id) values (1);
+alter table public.campaign_autopilot_run_lease enable row level security;
+revoke all on public.campaign_autopilot_run_lease from public, anon, authenticated, service_role;
+do $$ begin
+  if exists (select 1 from pg_roles where rolname = 'lc_action_gateway') then execute 'revoke all on public.campaign_autopilot_run_lease from lc_action_gateway'; end if;
+  if exists (select 1 from pg_roles where rolname = 'lc_mcp_reader') then execute 'revoke all on public.campaign_autopilot_run_lease from lc_mcp_reader'; end if;
+end $$;
+
+create function public.campaign_autopilot_try_lease(p_holder text, p_seconds integer)
+returns boolean
+language plpgsql
+volatile
+security definer
+set search_path = pg_catalog
+as $fn$
+declare n integer;
+begin
+  update public.campaign_autopilot_run_lease
+     set holder = p_holder, lease_until = clock_timestamp() + make_interval(secs => least(greatest(coalesce(p_seconds, 240), 30), 900))
+   where id = 1 and (lease_until is null or lease_until < clock_timestamp() or holder = p_holder);
+  get diagnostics n = row_count;
+  return n = 1;
+end
+$fn$;
+create function public.campaign_autopilot_release_lease(p_holder text)
+returns void
+language sql
+volatile
+security definer
+set search_path = pg_catalog
+as $fn$ update public.campaign_autopilot_run_lease set holder = null, lease_until = null where id = 1 and holder = p_holder $fn$;
+
+create function public.campaign_autopilot_request_origin(p_approval_id text)
+returns jsonb
+language sql
+stable
+security definer
+set search_path = pg_catalog
+as $fn$
+  select coalesce((
+    select jsonb_build_object('intent_id', i.intent_id, 'org_id', i.org_id, 'agent_id', i.agent_id, 'action', i.action, 'state', i.state)
+      from action_gateway.action_outcomes o join action_gateway.action_intents i on i.intent_id = o.intent_id
+     where o.status = 'succeeded' and o.code = 'AUTOPILOT_REQUEST_FILED' and o.result ->> 'approval_id' = p_approval_id and i.state = 'succeeded'
+       and i.action in ('request_campaign_launch', 'build_campaign_targets', 'set_campaign_throughput', 'request_campaign_auto_enqueue')
+       -- the approval id the writer derives from THIS intent (a deduped re-filing points at the first intent's approval)
+       and p_approval_id = 'apr_' || substr(md5('action_gateway_request:' || i.intent_id::text), 1, 8) || '-' || substr(md5('action_gateway_request:' || i.intent_id::text), 9, 4) || '-'
+                           || substr(md5('action_gateway_request:' || i.intent_id::text), 13, 4) || '-' || substr(md5('action_gateway_request:' || i.intent_id::text), 17, 4) || '-'
+                           || substr(md5('action_gateway_request:' || i.intent_id::text), 21, 12)
+     order by o.recorded_at
+     limit 1), 'null'::jsonb)
+$fn$;
 
 -- ───────────────────────────────────────────── 5. privileges + registration ──
 revoke all on function public.action_gateway_dw_autopilot_request(uuid, uuid, jsonb) from public, anon, authenticated, service_role;
-revoke all on function public.campaign_autopilot_sync_grants() from public, anon, authenticated;
+revoke all on function public.campaign_autopilot_sync_grants(uuid), public.campaign_autopilot_try_lease(text, integer), public.campaign_autopilot_release_lease(text),
+  public.campaign_autopilot_request_origin(text) from public, anon, authenticated;
 grant execute on function public.action_gateway_dw_autopilot_request(uuid, uuid, jsonb) to lc_action_gateway;
-grant execute on function public.campaign_autopilot_sync_grants() to service_role;
+grant execute on function public.campaign_autopilot_sync_grants(uuid), public.campaign_autopilot_try_lease(text, integer), public.campaign_autopilot_release_lease(text),
+  public.campaign_autopilot_request_origin(text) to service_role;
 
 insert into action_gateway.extensions (kind, name, link, basis) values
   ('definer_function', 'public.action_gateway_dw_autopilot_request(uuid,uuid,jsonb)', 'PROPOSED_20261219120000_campaign_autopilot', null),
@@ -319,8 +415,10 @@ begin
   if not ('set_campaign_throughput' = any (action_gateway.standing_t2_actions())) then
     raise exception 'postcondition: standing_t2_actions() does not list the autopilot actions';
   end if;
-  if has_function_privilege('lc_action_gateway', 'public.campaign_autopilot_sync_grants()', 'EXECUTE') then
-    raise exception 'postcondition: the gateway role can reach the grant sync';
+  if has_function_privilege('lc_action_gateway', 'public.campaign_autopilot_sync_grants(uuid)', 'EXECUTE')
+     or has_function_privilege('lc_action_gateway', 'public.campaign_autopilot_request_origin(text)', 'EXECUTE')
+     or has_function_privilege('lc_action_gateway', 'public.campaign_autopilot_try_lease(text,integer)', 'EXECUTE') then
+    raise exception 'postcondition: the gateway role can reach a service_role autopilot function';
   end if;
 end $$;
 

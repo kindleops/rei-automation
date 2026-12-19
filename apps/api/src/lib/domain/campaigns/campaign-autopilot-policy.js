@@ -17,6 +17,11 @@
 // Fail closed everywhere: an unreadable fact, a missing value or an unknown shape is "outside the policy".
 
 export const AUTOPILOT_HARD_DAILY_LIMIT = 10_000
+/** CODE FLOOR (founder): never autopiloted, whatever a policy says (Vacant Home). Also enforced by the table CHECK and the SQL writer. */
+export const NEVER_AUTOPILOT_CAMPAIGN_IDS = Object.freeze(['a99fe089-6fe5-4123-a78b-5f7319fee690'])
+/** The system actor an auto-approval is recorded under (agent.operator_membership role operator, added_by campaign_autopilot_policy);
+ * the granting owner is kept in the row as grantor. Never a login: no Supabase user carries this id. */
+export const AUTOPILOT_ACTOR_ID = 'c4a00000-0000-4000-8000-000000000a70'
 export const AUTOPILOT_MAX_POLICY_DAYS = 366
 export const AUTOPILOT_STRATEGIES = Object.freeze(['ownership_check', 'consider_selling', 'seller_asking_price'])
 /** The capabilities the autopilot may decide (the approval rows the gateway files for the four autopilot requests). */
@@ -31,12 +36,19 @@ export const AUTOPILOT_CAPABILITY_IDS = Object.freeze(Object.values(AUTOPILOT_CA
 export const AUTOPILOT_GRANT_CAPABILITIES = Object.freeze(['campaigns.request_launch', 'campaigns.build_targets', 'campaigns.set_throughput', 'campaigns.request_auto_enqueue'])
 /** Campaign states the feeder feeds (run-campaign-outbound-feeder.js#findFeedableCampaigns). */
 export const LIVE_STATUSES = Object.freeze(['active', 'activating', 'live_limited'])
+/** States whose auto-queue campaigns do NOT count toward the daily ceiling (not yet launched, paused or ended); every
+ * other state (scheduled, queued, activating, active, live_limited, anything unknown) counts: fail closed. */
+export const NOT_COUNTED_STATUSES = Object.freeze(['draft', 'built', 'paused', 'completed', 'archived', 'cancelled', 'failed'])
+export const countsTowardCeiling = (c) => c?.auto_queue_enabled === true && !NOT_COUNTED_STATUSES.includes(String(c?.status ?? '').trim().toLowerCase())
 export const LAUNCHABLE_STATUSES = Object.freeze(['draft', 'built'])
 /** build-targets under the policy: a draft / built campaign, or a running one (never a paused, closed or failed one). */
 export const BUILDABLE_STATUSES = Object.freeze([...LAUNCHABLE_STATUSES, ...LIVE_STATUSES])
 /** The system_control keys whose state is an emergency stop / an execution posture that stops outbound. */
-export const STOP_KEYS = Object.freeze(['global_send_shutdown_at', 'queue_emergency_stop_at', 'queue_execution_mode', 'queue_processor_mode', 'queue_runner_enabled', 'outbound_sms_enabled'])
-export const INTERVAL_BOUNDS = Object.freeze({ min: 2, max: 3600 })
+export const STOP_KEYS = Object.freeze(['global_send_shutdown_at', 'queue_emergency_stop_at', 'queue_execution_mode', 'queue_processor_mode', 'queue_runner_enabled', 'outbound_sms_enabled', 'campaign_mode'])
+/** campaign_mode values that stop live queue creation (queue/queue-control-safety.js). */
+export const STOPPED_CAMPAIGN_MODES = Object.freeze(['paused', 'off', 'disabled', 'stopped'])
+/** Pace bounds: the human plan adjustment's floor (adjust_campaign_plan: 15 s) applies to the autopilot too. */
+export const INTERVAL_BOUNDS = Object.freeze({ min: 15, max: 3600 })
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const AGENT_ID_RE = /^agt_[a-z0-9][a-z0-9_]{2,40}$/
@@ -77,7 +89,7 @@ export function normalizePolicyInput(input = {}, { now = Date.now() } = {}) {
     if (min_acquisition_score === null || min_acquisition_score < 0 || min_acquisition_score > 100) err('min_acquisition_score', 'OUT_OF_RANGE')
   }
 
-  const excluded_campaign_ids = uniq(list(input.excluded_campaign_ids).map(low))
+  const excluded_campaign_ids = uniq([...list(input.excluded_campaign_ids).map(low), ...NEVER_AUTOPILOT_CAMPAIGN_IDS])
   for (const id of excluded_campaign_ids) if (!UUID_RE.test(id)) err('excluded_campaign_ids', 'UUID_INVALID')
   const excluded_flags = uniq(list(input.excluded_flags).map(low))
   if (excluded_flags.some((f) => f.length < 3 || f.length > 60)) err('excluded_flags', 'LENGTH')
@@ -127,6 +139,7 @@ export function emergencyStopCode(controls, campaign = null) {
   if (low(v('queue_processor_mode')) !== 'live') return 'QUEUE_PROCESSOR_NOT_LIVE'
   if (low(v('queue_runner_enabled')) !== 'true') return 'QUEUE_RUNNER_DISABLED'
   if (low(v('outbound_sms_enabled')) !== 'true') return 'OUTBOUND_SMS_DISABLED'
+  if (STOPPED_CAMPAIGN_MODES.includes(low(v('campaign_mode')))) return 'CAMPAIGN_MODE_STOPPED'
   if (campaign && clean(campaign.emergency_stop_at)) return 'CAMPAIGN_EMERGENCY_STOP'
   return null
 }
@@ -144,12 +157,18 @@ function filterItems(campaign) {
 }
 const asList = (v) => (Array.isArray(v) ? v : v === null || v === undefined ? [] : [v])
 
-/** Markets the composition guarantees (campaign.market, or a properties.market is_any_of filter); null = not guaranteed. */
+const hasValue = (v) => (Array.isArray(v) ? v.length > 0 : v !== null && v !== undefined && v !== '')
+/** Does the composition carry any applicable catalog filter? (Then the builder ignores campaign.market:
+ * campaign-automation-service.js#previewOptionsFromInput nulls the top-level market for catalog campaigns.) */
+export const hasCatalogFilters = (campaign) => filterItems(campaign).some((f) => f.field_key && (hasValue(f.value) || ['is_true', 'is_false', 'is_empty', 'is_not_empty'].includes(f.operator)))
+/** Markets the composition guarantees: a properties.market is_any_of filter; campaign.market ONLY for a campaign with no
+ * catalog filter at all (the only case in which the builder narrows by it). null = not guaranteed. */
 export function guaranteedMarkets(campaign) {
-  if (clean(campaign?.market)) return [clean(campaign.market)]
   const f = filterItems(campaign).find((x) => x.field_key === 'properties.market' && x.operator === 'is_any_of')
   const vals = f ? asList(f.value).map(clean).filter(Boolean) : []
-  return vals.length ? vals : null
+  if (vals.length) return vals
+  if (clean(campaign?.market) && !hasCatalogFilters(campaign)) return [clean(campaign.market)]
+  return null
 }
 /** The minimum acquisition score the composition guarantees (a final_acquisition_score gte / between filter); null = none. */
 export function guaranteedMinScore(campaign) {
@@ -184,11 +203,13 @@ export function evaluateCampaign(policy, campaign, { targets = null, useTargets 
   const add = (check, ok, detail) => { checks.push(detail === undefined ? { check, ok } : { check, ok, detail }); return ok }
   if (!campaign?.id) return { ok: false, code: 'CAMPAIGN_NOT_FOUND', checks }
   const id = low(campaign.id)
+  if (!add('not_never_autopilot', !NEVER_AUTOPILOT_CAMPAIGN_IDS.includes(id))) return { ok: false, code: 'CAMPAIGN_NEVER_AUTOPILOT', checks }
   if (!add('not_excluded_campaign', !(policy.excluded_campaign_ids || []).map(low).includes(id))) return { ok: false, code: 'CAMPAIGN_EXCLUDED', checks }
   const flag = excludedFlagOf(policy, campaign)
   if (!add('no_excluded_flag', !flag, flag || undefined)) return { ok: false, code: 'EXCLUDED_FLAG', checks }
   if (!add('no_campaign_emergency_stop', !clean(campaign.emergency_stop_at))) return { ok: false, code: 'CAMPAIGN_EMERGENCY_STOP', checks }
-  const strategy = low(campaign?.metadata?.template_use_case) || 'ownership_check'
+  const strategy = low(campaign?.metadata?.template_use_case)
+  if (!add('strategy_present', Boolean(strategy))) return { ok: false, code: 'STRATEGY_MISSING', checks }
   if (!add('strategy_allowed', (policy.allowed_strategies || []).map(low).includes(strategy), strategy)) return { ok: false, code: 'STRATEGY_NOT_ALLOWED', checks }
 
   // market
@@ -196,7 +217,7 @@ export function evaluateCampaign(policy, campaign, { targets = null, useTargets 
     const gm = guaranteedMarkets(campaign)
     let ok = Boolean(gm) && gm.every((m) => marketAllowed(policy, m))
     let basis = gm ? 'composition' : null
-    if (!ok && !gm && useTargets && targets && targets.total > 0) {
+    if (!ok && !gm && useTargets && targets && targets.total > 0 && !targets.incomplete) {
       ok = !targets.null_market && (targets.markets || []).length > 0 && targets.markets.every((m) => marketAllowed(policy, m))
       basis = 'targets'
     }
@@ -209,7 +230,7 @@ export function evaluateCampaign(policy, campaign, { targets = null, useTargets 
     const gs = guaranteedMinScore(campaign)
     let ok = gs !== null && gs >= min
     let basis = gs !== null ? 'composition' : null
-    if (!ok && useTargets && targets && targets.total > 0) {
+    if (!ok && useTargets && targets && targets.total > 0 && !targets.incomplete) {
       ok = !targets.null_score && num(targets.min_score) !== null && targets.min_score >= min
       basis = 'targets'
     }
@@ -218,17 +239,40 @@ export function evaluateCampaign(policy, campaign, { targets = null, useTargets 
   return { ok: true, code: null, checks }
 }
 
+/**
+ * The FRESHLY BUILT audience against the policy (run inside the launch after the Composer's rebuild, and after a build
+ * on a running campaign): every target's PROPERTY market (never the campaign-market fallback) in the allowed markets,
+ * every target's score at or above the minimum. Empty / incomplete / unknown ⇒ outside. { ok, code, detail }.
+ */
+export function targetsInsidePolicy(policy, facts) {
+  if (!facts || facts.incomplete) return { ok: false, code: 'TARGETS_UNREADABLE' }
+  if (!(facts.total > 0)) return { ok: false, code: 'NO_TARGETS' }
+  if (!anyMarket(policy)) {
+    if (facts.null_market) return { ok: false, code: 'TARGET_MARKET_UNKNOWN', detail: { null_market: facts.null_market } }
+    const outside = (facts.markets || []).filter((m) => !marketAllowed(policy, m))
+    if (outside.length) return { ok: false, code: 'TARGET_MARKET_NOT_ALLOWED', detail: { markets: outside.slice(0, 10) } }
+  }
+  const min = num(policy?.min_acquisition_score)
+  if (min !== null && min > 0) {
+    if (facts.null_score) return { ok: false, code: 'TARGET_SCORE_UNKNOWN', detail: { null_score: facts.null_score } }
+    if (!(num(facts.min_score) >= min)) return { ok: false, code: 'TARGET_SCORE_BELOW_MINIMUM', detail: { min_score: facts.min_score } }
+  }
+  return { ok: true, code: null }
+}
+
 // ── volume ─────────────────────────────────────────────────────────────────────
 export const effectiveCeiling = (policy) => Math.min(Math.max(0, Math.trunc(num(policy?.daily_ceiling) ?? 0)), AUTOPILOT_HARD_DAILY_LIMIT)
 
 /**
- * The daily caps of the campaigns the feeder feeds (live + auto-queue), excluding one campaign. A live campaign with no
- * daily cap is unbounded: the sum is Infinity (fail closed).
+ * The daily caps of the campaigns that count toward the ceiling (auto-queue and not draft / built / paused / ended:
+ * scheduled, activating and live ones included), excluding one campaign. A counted campaign with no daily cap is
+ * unbounded: the sum is Infinity (fail closed).
  */
 export function liveCapSum(liveCampaigns = [], excludeId = null) {
   let sum = 0
   for (const c of liveCampaigns) {
     if (excludeId && low(c.id) === low(excludeId)) continue
+    if (c.auto_queue_enabled !== undefined && !countsTowardCeiling(c)) continue
     const cap = num(c.daily_cap)
     if (cap === null) return Infinity
     sum += Math.max(0, cap)
@@ -288,6 +332,26 @@ export function baselineFromAudit(rows = [], now = Date.now()) {
   hits.sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
   return num(hits[0].before.daily_cap)
 }
+
+/** The 24-hour baseline from executed throughput APPROVALS of this campaign (execution_result.before_daily_cap). */
+export function baselineFromApprovals(rows = [], campaignId, now = Date.now()) {
+  const since = now - 86_400_000
+  const hits = rows.filter((a) => a && a.capability_id === AUTOPILOT_CAPABILITIES.throughput && a.state === 'executed' && low(a.target?.campaign_id) === low(campaignId)
+    && Date.parse(a.executed_at || a.decided_at) >= since && num(a.execution_result?.before_daily_cap) !== null)
+  if (!hits.length) return null
+  hits.sort((a, b) => Date.parse(a.executed_at || a.decided_at) - Date.parse(b.executed_at || b.decided_at))
+  return num(hits[0].execution_result.before_daily_cap)
+}
+/** The most conservative baseline of the sources that know one (null when none does). */
+export const conservativeBaseline = (...xs) => { const v = xs.map(num).filter((x) => x !== null); return v.length ? Math.min(...v) : null }
+
+/** The gateway action each autopilot capability is filed by (the runner cross-checks the filing intent). */
+export const ACTION_OF_CAPABILITY = Object.freeze({
+  [AUTOPILOT_CAPABILITIES.launch]: 'request_campaign_launch',
+  [AUTOPILOT_CAPABILITIES.build_targets]: 'build_campaign_targets',
+  [AUTOPILOT_CAPABILITIES.throughput]: 'set_campaign_throughput',
+  [AUTOPILOT_CAPABILITIES.auto_enqueue]: 'request_campaign_auto_enqueue',
+})
 
 /** The requesting agent an approval names (written by the gateway's definer from the intent's own agent_id). */
 export function requesterOf(approval) {

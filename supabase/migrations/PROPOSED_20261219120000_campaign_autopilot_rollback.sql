@@ -16,7 +16,11 @@ end $$;
 
 delete from action_gateway.extensions where link = 'PROPOSED_20261219120000_campaign_autopilot';
 drop function if exists public.action_gateway_dw_autopilot_request(uuid, uuid, jsonb);
-drop function if exists public.campaign_autopilot_sync_grants();
+drop function if exists public.campaign_autopilot_sync_grants(uuid);
+drop function if exists public.campaign_autopilot_request_origin(text);
+drop function if exists public.campaign_autopilot_try_lease(text, integer);
+drop function if exists public.campaign_autopilot_release_lease(text);
+drop table if exists public.campaign_autopilot_run_lease;
 
 do $$
 begin
@@ -24,6 +28,9 @@ begin
     drop table if exists public.campaign_autopilot_audit;
     drop table if exists public.campaign_autopilot_policy;
     drop function if exists public.campaign_autopilot_guard();
+    -- the system actor's membership rows the grant sync kept (only when no approval names it as decider)
+    delete from agent.operator_membership m where m.user_id = 'c4a00000-0000-4000-8000-000000000a70' and m.added_by = 'campaign_autopilot_policy'
+       and not exists (select 1 from agent.approval_request a where a.decided_by = m.user_id);
   end if;
 end $$;
 

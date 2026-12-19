@@ -1105,6 +1105,15 @@ export async function launchComposedCampaign(input = {}, deps = {}) {
       if (expected !== null && expected !== r.launch_ready) {
         return refuse({ ok: false, status: 409, error: 'eligible_changed', message: `Eligible changed from ${expected} to ${r.launch_ready}. Review again.`, readiness: r })
       }
+      // A STANDING-POLICY launch (campaign autopilot) re-checks the FRESHLY BUILT audience against the policy before any
+      // activation: a target outside it refuses the launch. Server code only passes this (never a request body).
+      if (typeof input.audience_guard === 'function') {
+        let g
+        try { g = await input.audience_guard(id) } catch (error) { g = { ok: false, code: 'audience_guard_failed', message: error?.message || null } }
+        if (!g?.ok) return refuse({ ok: false, status: 409, error: 'audience_outside_policy', code: clean(g?.code) || null, readiness: r })
+      }
+      const policyLaunch = obj(input.authority).source === 'campaign_autopilot_policy' && clean(obj(input.authority).policy_id)
+      const launchReason = policyLaunch ? `campaign_autopilot_policy:${clean(obj(input.authority).policy_id)}` : 'operator:composer_launch'
 
       const lifecycle = deps.applyCampaignLifecycleAction || applyCampaignLifecycleAction
       const result = start.mode === 'now'
@@ -1114,9 +1123,9 @@ export async function launchComposedCampaign(input = {}, deps = {}) {
           confirm_live: true,
           explicit_operator_action: true,
           batch_max: Math.min(r.launch_ready, 100),
-          reason: 'operator:composer_launch',
+          reason: launchReason,
         }, deps)
-        : await lifecycle(id, { action: 'schedule', scheduled_for: start.at, reason: 'operator:composer_launch' }, deps)
+        : await lifecycle(id, { action: 'schedule', scheduled_for: start.at, reason: launchReason }, deps)
       if (!result?.ok) {
         return refuse({ ok: false, status: 409, error: clean(result?.error) || 'lifecycle_refused', message: clean(result?.message) || null, blockers: result?.blockers || [], readiness: r })
       }
@@ -1134,13 +1143,14 @@ export async function launchComposedCampaign(input = {}, deps = {}) {
         campaign_id: id,
         event_type: 'campaign.composer_launched',
         severity: 'success',
-        title: start.mode === 'now' ? 'Launched from Composer' : 'Scheduled from Composer',
+        title: policyLaunch ? (start.mode === 'now' ? 'Launched by the campaign autopilot policy' : 'Scheduled by the campaign autopilot policy') : start.mode === 'now' ? 'Launched from Composer' : 'Scheduled from Composer',
         description: `${r.launch_ready.toLocaleString('en-US')} eligible ${start.mode === 'now' ? 'starting now' : `from ${start.at}`} through recipient-local contact windows`,
         metadata: {
           launch_key: launchKey,
           claim_mode: claim.mode,
           operator: clean(input.operator) || null,
           source: obj(input.audit).source || null,
+          authority: policyLaunch ? { source: 'campaign_autopilot_policy', authority: clean(obj(input.authority).authority) || 'auto_approved', policy_id: clean(obj(input.authority).policy_id), grantor: clean(obj(input.authority).grantor) || null } : null,
           audit: obj(input.audit),
           readiness: { state: r.state, launch_ready: r.launch_ready, warnings: r.warnings.slice(0, 6) },
           result: summary,
