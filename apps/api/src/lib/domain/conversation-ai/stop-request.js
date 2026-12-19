@@ -28,11 +28,16 @@ export const STOP_REQUEST_RE = /stop(?!\s+(?:by|over|in|off|past|on\s+by|and\s+(
 // "text me at the end of the week", "el precio está muy alto", "Cancel?" or "no cancel" is not one
 const CARRIER_KEYWORD_RE = /\b(?:stop|unsubscribe)\b|(?:^|[.,;!?\n¡¿])\s*(?:ya\s+)?(?:end|quit|cancel|basta|alto)(?:\s+(?:ya|por\s+favor|please|now|already))?\s*(?=$|[.,;!\n])/i
 
-export function isStopRequest(text) {
+/**
+ * @param {string} text
+ * @param {{ channelOnly?: boolean }} [o]  the caller's own isChannelPreferenceOnly(text), when it already has it (readStop)
+ */
+export function isStopRequest(text, o = {}) {
   const t = String(text ?? '')
   // a channel preference is not a stop request, unless the message also carries a carrier keyword: explicit STOP
   // anywhere is suppression (owner rule)
-  if (isChannelPreferenceOnly(t) && !CARRIER_KEYWORD_RE.test(t)) return false
+  const channelOnly = typeof o?.channelOnly === 'boolean' ? o.channelOnly : isChannelPreferenceOnly(t)
+  if (channelOnly && !CARRIER_KEYWORD_RE.test(t)) return false
   if (STOP_REQUEST_RE.test(t) && STOP_REQUEST_RE.test(stopSpansAimedAtUs(t))) return true
   return spanishOptOut(t) || englishOptOut(t)
 }

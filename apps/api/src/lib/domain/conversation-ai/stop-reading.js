@@ -47,7 +47,7 @@ export function readStop({ text = '', deterministic = null, judgment = null } = 
   if (revocation.possible_opt_out && !otherAction) { sources.push(`possible_opt_out:${revocation.possible_opt_out.rule_id}`); evidence = { rule_id: revocation.possible_opt_out.rule_id, language: revocation.possible_opt_out.language, token: revocation.possible_opt_out.token, version: revocation.possible_opt_out.version } }
   if (deterministic?.possible_opt_out) sources.push('classifier:possible_opt_out')
   // isStopRequest applies the channel-preference carve itself, except when a carrier keyword is present (STOP anywhere)
-  if (isStopRequest(body)) sources.push('stop_word')
+  if (isStopRequest(body, { channelOnly })) sources.push('stop_word')
   const j = judgment || null
   if (j && (SUPPRESS_INTENTS.has(String(j.intent || '')) || (j.facts_extracted || []).some((f) => /opt_?out|stop/i.test(String(f?.fact || '')) && !/^(?:false|no|none)$/i.test(String(f?.value ?? ''))) || /opt_?out|stop_request/i.test(String(j.escalation_reason || '')))) sources.push(`understanding:${j.intent || 'opt_out'}`)
   if (sources.length && !evidence) evidence = { rule_id: sources[0], language: revocation.possible_opt_out?.language || null, token: null, version: STOP_READING_VERSION }

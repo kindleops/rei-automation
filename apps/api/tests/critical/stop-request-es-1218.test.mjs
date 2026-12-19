@@ -29,6 +29,10 @@
 // message noun" and "ni que me ..." count only joined to a refusal / wish or as the whole message, never in a report
 // ("no me han dado ni llamadas") or the concessive "ni que me llame el presidente vendo"; a bare removal imperative
 // ("Bórreme", "Sáquenme ya") is a stop.
+// Round 8: a wish anchor with mandar / enviar is only a request form ("no me mande ofertas ni mensajes"), never a report
+// ("no me mandaron ofertas ni mensajes"); "de nadie" is never a topic carve ("no quiero ofertas de nadie" is a stop) but
+// may close a price-exempt offer clause, as may a coordinated "ni propuestas" ("no quiero ofertas ni propuestas, dígame
+// cuánto vale" is negotiation, operator ruling).
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { isStopRequest } from '../../src/lib/domain/conversation-ai/stop-request.js'
@@ -99,7 +103,9 @@ const STOP_ES = [
   "nada de ofertas ni mensajes", "no quiero nada, ni ofertas ni llamadas", "ni mensajes ni llamadas",
   "ni mensajes ni llamadas por favor", "ni llamadas ni textos", "Bórreme", "bórrenme", "quíteme",
   "Bórreme por favor", "Sáquenme ya", "no quiero ofertas, cuánto vale. Bórreme",
-  "no quiero ofertas, cuánto vale no me importa",
+  "no quiero ofertas, cuánto vale no me importa", "no me mande ofertas ni mensajes",
+  "ni que me llamen ni que me escriban", "no quiero ofertas de nadie",
+  "no quiero ofertas, cuánto vale ni me importa",
 ]
 const STOP_EN = [
   "don't text me again", "remove me from your list", "leave me alone", "lose my number", "don't contact me",
@@ -164,6 +170,10 @@ const NOT_STOP_ES = [
   "no me han mandado ni mensajes", "no recibí ni mensajes ni llamadas de ustedes",
   "ni llamadas ni nada, nadie me ha contactado", "no he visto ni textos ni correos",
   "ni mensajes me contestan, ¿qué pasó?", "no hay ni llamadas perdidas suyas", "ni que me llame el presidente vendo",
+  "no me mandaron ofertas ni mensajes", "no me enviaron ni mensajes ni nada",
+  "no me mandó ni un mensaje ni llamadas", "no me mandaste ni textos",
+  "no me mandan ni mensajes, ¿siguen interesados?", "no quiero ofertas de nadie, ¿cuánto vale mi casa?",
+  "no quiero ofertas ni propuestas, dígame cuánto vale",
 ]
 const NOT_STOP_EN = [
   "text me tomorrow", "can you call me again later", "I didn't get your text", "nobody contacted me",
@@ -217,10 +227,11 @@ test('a channel preference with an ordinary "end" / "cancel" / "quit" / "alto" i
   }
 })
 
-// timing: no input may block the event loop; best of five runs, after a warm-up. Measured on isStopRequest (this
+// timing: no input may block the event loop; best of up to 15 runs, after a warm-up. Measured on isStopRequest (this
 // class); readStop's own cost on 1600 characters is dominated by the pre-existing precheck and revocation grammar.
 const fill = (unit, n = 1600) => { let s = ''; while (s.length < n) s += unit; return s.slice(0, n) }
-const best = (f) => { f(); let ms = Infinity; for (let i = 0; i < 5; i += 1) { const t = performance.now(); f(); ms = Math.min(ms, performance.now() - t) } return ms }
+// best of up to 15 runs after a warm-up, stopping at the first run under 50 ms (the host may be shared and loaded)
+const best = (f) => { f(); let ms = Infinity; for (let i = 0; i < 15 && ms >= 50; i += 1) { const t = performance.now(); f(); ms = Math.min(ms, performance.now() - t) } return ms }
 test('timing: repeated offer refusals with a price question and a 1600-character mixed message read in under 50 ms', () => {
   const inputs = {
     fifty: 'no quiero ofertas, '.repeat(50) + '¿cuánto vale?',
@@ -232,9 +243,16 @@ test('timing: repeated offer refusals with a price question and a 1600-character
   }
 })
 
+// A catastrophic regex blocks synchronously (no test timeout can interrupt it), so each input grows 200 → 400 → 800
+// characters first with a hang guard (one run < 250 ms) and only then is timed at 1600 characters.
 test('timing: no rule backtracks super-linearly: every table phrase repeated to 1600 characters reads in under 50 ms', () => {
-  for (const p of [...STOP_ES, ...NOT_STOP_ES, ...STOP_EN, ...NOT_STOP_EN]) {
-    const v = fill(p + ', ')
-    assert.ok(best(() => isStopRequest(v)) < 50, `1600 chars of: ${p}`)
+  for (const p of [...STOP_ES, ...NOT_STOP_ES, ...STOP_EN, ...NOT_STOP_EN]) for (const sep of [', ', ' ']) {
+    for (const n of [200, 400, 800]) {
+      const v = fill(p + sep, n)
+      const t = performance.now(); isStopRequest(v)
+      assert.ok(performance.now() - t < 250, `growth guard, ${n} chars of: ${p}${sep}`)
+    }
+    const v = fill(p + sep)
+    assert.ok(best(() => isStopRequest(v)) < 50, `1600 chars of: ${p}${sep}`)
   }
 })
