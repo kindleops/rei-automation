@@ -28,16 +28,21 @@ export const STOP_REQUEST_RE = /stop(?!\s+(?:by|over|in|off|past|on\s+by|and\s+(
 // "text me at the end of the week", "el precio está muy alto", "Cancel?" or "no cancel" is not one
 const CARRIER_KEYWORD_RE = /\b(?:stop|unsubscribe)\b|(?:^|[.,;!?\n¡¿])\s*(?:ya\s+)?(?:end|quit|cancel|basta|alto)(?:\s+(?:ya|por\s+favor|please|now|already))?\s*(?=$|[.,;!\n])/i
 
+const CHANNEL_CARVE_MAX_CHARS = 1600
+
 /**
  * @param {string} text
  * @param {{ channelOnly?: boolean }} [o]  the caller's own isChannelPreferenceOnly(text), when it already has it (readStop)
  */
 export function isStopRequest(text, o = {}) {
   const t = String(text ?? '')
-  // a channel preference is not a stop request, unless the message also carries a carrier keyword: explicit STOP
+  // a stop reading, unless it is only a channel preference ("don't call, text me") with no carrier keyword: explicit STOP
   // anywhere is suppression (owner rule)
-  const channelOnly = typeof o?.channelOnly === 'boolean' ? o.channelOnly : isChannelPreferenceOnly(t)
-  if (channelOnly && !CARRIER_KEYWORD_RE.test(t)) return false
-  if (STOP_REQUEST_RE.test(t) && STOP_REQUEST_RE.test(stopSpansAimedAtUs(t))) return true
-  return spanishOptOut(t) || englishOptOut(t)
+  const stop = (STOP_REQUEST_RE.test(t) && STOP_REQUEST_RE.test(stopSpansAimedAtUs(t))) || spanishOptOut(t) || englishOptOut(t)
+  if (!stop) return false
+  if (CARRIER_KEYWORD_RE.test(t)) return true
+  // the channel-preference grammar is only consulted for a stop reading, and only on a message of SMS length: it is
+  // quadratic on long letter runs (an e-mail body, CJK / Thai text); a longer message keeps its stop (the safe side)
+  if (typeof o?.channelOnly === 'boolean') return !o.channelOnly
+  return t.length > CHANNEL_CARVE_MAX_CHARS || !isChannelPreferenceOnly(t)
 }

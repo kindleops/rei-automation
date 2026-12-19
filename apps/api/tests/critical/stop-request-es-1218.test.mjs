@@ -105,7 +105,7 @@ const STOP_ES = [
   "Bórreme por favor", "Sáquenme ya", "no quiero ofertas, cuánto vale. Bórreme",
   "no quiero ofertas, cuánto vale no me importa", "no me mande ofertas ni mensajes",
   "ni que me llamen ni que me escriban", "no quiero ofertas de nadie",
-  "no quiero ofertas, cuánto vale ni me importa",
+  "no quiero ofertas, cuánto vale ni me importa", "Ni mensajes, ni llamadas, ni nada.",
 ]
 const STOP_EN = [
   "don't text me again", "remove me from your list", "leave me alone", "lose my number", "don't contact me",
@@ -254,5 +254,17 @@ test('timing: no rule backtracks super-linearly: every table phrase repeated to 
     }
     const v = fill(p + sep)
     assert.ok(best(() => isStopRequest(v)) < 50, `1600 chars of: ${p}${sep}`)
+  }
+})
+
+test('timing: a 50,000-character letter run and 50,000 Chinese characters read in under 50 ms (step-up 6,400 → 25,600 first)', () => {
+  for (const unit of ['a', '我们不想卖房子谢谢你的关心再见']) {
+    for (const n of [6400, 25600]) {
+      const v = fill(unit, n)
+      const t = performance.now(); isStopRequest(v)
+      assert.ok(performance.now() - t < 250, `growth guard, ${n} characters of ${unit}`)
+    }
+    const v = fill(unit, 50000)
+    assert.ok(best(() => isStopRequest(v)) < 50, `50,000 characters of ${unit}`)
   }
 })

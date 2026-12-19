@@ -32,7 +32,7 @@
 /** lower-case; a word-final é / ó (a preterite: "dejé", "llamó") is marked before accents are folded; ñ → n */
 export function spanishView(text) {
   return String(text ?? '').toLowerCase().replace(/[‘’ʼ`´]/g, "'")
-    .replace(/(\p{L}{2,}[éó])(?![\p{L}\p{N}])/gu, '$1xpret')
+    .replace(/(?<=\p{L}{2})[éó](?![\p{L}\p{N}])/gu, '$&xpret') // linear on long letter runs (CJK / Thai have no spaces)
     .normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/\s+/g, ' ').trim();
 }
 
@@ -112,7 +112,7 @@ const ES_RULES = [
   es(String.raw`${ES_WISH}[^.!?;]{0,80}?\bni\s+que\s+${CL}\s+(?:${S_SUBJ}|${AGAIN}\s+${S_INF}|sig(?:a|an)\s+${S_GER})\b`, 'request'),
   es(String.raw`^\s*(?:y\s+)?ni\s+que\s+${CL}\s+(?:${S_SUBJ}|${AGAIN}\s+${S_INF})(?:(?:\s*,\s*|\s+)(?:y\s+)?ni\s+que\s+${CL}\s+(?:${S_SUBJ}|${AGAIN}\s+${S_INF}))*(?:\s+(?:mas|nunca|por\s+favor|porfa))*[\s.!]*$`, 'none'),
   es(String.raw`${ES_WISH}[^.!?;]{0,80}?\bni\s+(?:mas\s+)?${NI_NOUN}\b(?!\s+(?:me|nos|le|les|se|te|lo|la)\s)`, 'noun'),
-  es(String.raw`^\s*(?:y\s+)?ni\s+${NI_NOUN}(?:\s+ni\s+(?:${NI_NOUN}|nada))*(?:\s+(?:por\s+favor|porfa|gracias))?[\s.!]*$`, 'noun'),
+  es(String.raw`^\s*(?:y\s+)?ni\s+${NI_NOUN}(?:(?:\s*,\s*|\s+)ni\s+(?:${NI_NOUN}|nada))*(?:\s+(?:por\s+favor|porfa|gracias))?[\s.!]*$`, 'noun'),
   // a bare removal imperative as its own sentence: "Bórreme", "bórrenme", "quíteme", "Bórreme por favor", "Sáquenme ya"
   es(String.raw`(?:^|[.;!?\n])\s*(?:ya\s+|por\s+favor\s+)?(?:borr|elimin|quit|saqu|retir|remuev|excluy|suprim)\w*${CL}(?:\s+(?:por\s+favor|porfa|ya|ahora|ahorita|de\s+una\s+vez))*\s*(?=$|[.;!?\n])`, 'none'),
   // a threat if contacted again
