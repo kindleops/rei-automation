@@ -5774,15 +5774,21 @@ function resolveIntents(
   // the money path reads the message; a bare link is left with no intent
   // (unclear -> review).
   const price_text = stripUrls(rawMessage);
-  price_parse = toCanonicalPriceParse(
-    parseSellerAskingPrice(price_text),
-    resolveCanonicalAskingPrice(price_text, {
-      lastQuestion:
-        ctxValidation.context_status === "valid"
-          ? ctxValidation.context?.last_outbound_question || null
-          : null,
-    })
-  );
+  const canonical_price_signal = resolveCanonicalAskingPrice(price_text, {
+    lastQuestion:
+      ctxValidation.context_status === "valid"
+        ? ctxValidation.context?.last_outbound_question || null
+        : null,
+  });
+  price_parse = toCanonicalPriceParse(parseSellerAskingPrice(price_text), canonical_price_signal);
+  // 2026-12-20 (Ronald): a bare amount answering OUR rent / income question
+  // ("What does it bring in altogether each month?" -> "3700") is that monthly
+  // rent: a property fact (the same class a stated rent such as "$4100.00 per
+  // Month" already gets), never asking_price_provided.
+  const rent_answer = canonical_price_signal?.rent_answer || null;
+  if (rent_answer?.monthly_amount > 0) {
+    price_parse = { ...price_parse, semantic_role: "rent", rent_answer, qualifies_as_seller_asking_price: false, scale_ambiguous_statement: false };
+  }
   // 7.2 NON-LITERAL: laughter beside a number ("Sure, I'll take a million
   // dollars 😂", "lol 5 bucks") is ridicule or disbelief, never an asking
   // price. The parse is kept for audit, flagged non-literal, and does not
@@ -5801,6 +5807,9 @@ function resolveIntents(
   } else if (price_parse.scale_ambiguous_statement) {
     intents.push("asking_price_provided");
     matched_rule_ids.push("asking_price_scale_ambiguous");
+  } else if (rent_answer?.monthly_amount > 0) {
+    if (!intents.includes("condition_disclosed")) intents.push("condition_disclosed");
+    matched_rule_ids.push("ctx_bare_amount_answers_rent_question");
   } else if (price_parse.price_rule_id) {
     suppressed_rule_ids.push(price_parse.price_rule_id);
   }

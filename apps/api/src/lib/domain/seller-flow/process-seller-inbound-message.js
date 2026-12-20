@@ -89,6 +89,7 @@ import {
   resolveGuardedAutoReplyMode,
 } from "@/lib/domain/seller-flow/auto-reply-mode.js";
 import { patchUniversalLeadState } from "@/lib/domain/lead-state/patch-universal-lead-state.js";
+import { questionOfOutbound } from "@/lib/domain/classification/build-conversation-context.js";
 import { resolveValuationSpendability } from "@/lib/domain/seller-flow/valuation-offer-authority.js";
 import { buildInboundSuppressionEvidence } from "@/lib/domain/lead-state/suppression-evidence.js";
 import {
@@ -1258,6 +1259,11 @@ export async function processSellerInboundMessage({
     // Our own "$240k?" also sets the scale; "how many square feet?" un-prices a
     // bare number. Read by the canonical path, never re-derived downstream.
     lastOutboundBody: last_outbound_body,
+    // 2026-12-20: an agent text that DECLARED its rent question (metadata.agent_text.use_case) binds a bare number as
+    // rent whatever its words; otherwise the body decides exactly as before
+    ...(recentOutbound && clean(recentOutbound.message_type).toLowerCase() === "agent_text"
+      ? { lastQuestion: questionOfOutbound(recentOutbound) }
+      : {}),
     classification,
     sourceMessageId: providerMessageId || inboundEventId,
   };

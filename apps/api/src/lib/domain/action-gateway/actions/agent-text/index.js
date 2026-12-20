@@ -46,6 +46,12 @@ const ATTR = (max) => ({ type: ['string', 'null'], maxLength: max })
 /** {employee, model, provider, route, session_id, turn_id}: stored verbatim, never interpreted; employee + route required. */
 export const AGENT_TEXT_ATTRIBUTION = obj({ employee: str(80, { minLength: 1 }), model: ATTR(200), provider: ATTR(200), route: str(200, { minLength: 1 }), session_id: ATTR(200), turn_id: ATTR(200) }, ['employee', 'route'])
 const MESSAGE_ID = str(80, { minLength: 1, pattern: '^[A-Za-z0-9_.:-]{1,80}$' })
+/**
+ * What the text asks or does, in the agent's own vocabulary (founder 2026-12-20, Ronald): recorded on the queue row
+ * (metadata.agent_text.use_case) so LeadCommand's classifier reads the seller's answer against the question the agent
+ * asked (build-conversation-context.js#agentTextUseCaseOf); absent ⇒ the body decides.
+ */
+export const AGENT_TEXT_USE_CASE = enumOf(['rent_check', 'occupancy_check', 'condition_check', 'timeline_check', 'motivation_check', 'ownership_check', 'asking_price', 'proposal_interest', 'contact_permission', 'qualification', 'offer', 'counter'])
 
 async function definerRead(reads, fn, args) {
   const r = await reads.client.rpc(fn, args)
@@ -80,7 +86,7 @@ export const agentTextState = (reads, { campaign_target_id = null, thread_id = n
 export const QUEUE_AGENT_TEXT_SPEC = Object.freeze({
   name: 'queue_agent_text',
   title: 'Send the exact SMS you composed (agent text)',
-  description: 'Send ONE SMS you composed yourself, word for word, to a lead you hold (assign_lead first): body is the exact text (1–320 characters); LeadCommand never writes or changes it. It validates it deterministically and transports it. purpose: first_touch (campaign_target_id, no prior contact), followup / nurture / reengage (a quiet thread), or an ANSWER — reply / qualification / negotiation / appointment — which must name in_reply_to_message_id, the thread\'s latest unanswered seller message (one answer per inbound). attribution {employee, model, provider, route, session_id, turn_id} is stored verbatim with the text (employee and route required). Refusals are explicit: EMERGENCY_STOP_ACTIVE, AGENT_TEXT_KILL_SWITCH_OFF, AGENT_TEXT_SCOPE_NOT_SET (no contact scope configured: nothing is in scope), LEAD_NOT_IN_AI_SEND_SCOPE, NOT_LEAD_OWNER, AUTOMATION_HOLD, STOP_REQUESTED, CONTACT_NOT_PERMITTED, CONTACT_NOT_ELIGIBLE, PRESEND_INELIGIBLE, the purpose rules (IN_REPLY_TO_REQUIRED, IN_REPLY_TO_NOT_LATEST_INBOUND, UNANSWERED_SELLER_MESSAGE, ALREADY_CONTACTED, FOLLOWUP_QUIET_HOURS …), OUTSIDE_RECIPIENT_WINDOW (with next_permitted_at; nothing is scheduled), DAILY_LEAD_CAP_REACHED / DAILY_INITIATED_CAP_REACHED / DAILY_GLOBAL_CAP_REACHED, IDEMPOTENCY_CONFLICT, MONEY_NOT_AUTHORIZED (an amount needs a live negotiation send authorization of this lead: send_permit_id), CONTENT_REJECTED with reasons[]. Seller-facing (T3): a human approves each use unless an owner granted standing seller-facing authority for it.',
+  description: 'Send ONE SMS you composed yourself, word for word, to a lead you hold (assign_lead first): body is the exact text (1–320 characters); LeadCommand never writes or changes it. use_case (optional) names what the text asks or does (rent_check, qualification, offer, counter …) so the seller\'s answer is read against your question. A priced text names send_permit_id (mint_negotiation_send_authorization): its amount and every term it states must be exactly the minted ones. It validates it deterministically and transports it. purpose: first_touch (campaign_target_id, no prior contact), followup / nurture / reengage (a quiet thread), or an ANSWER — reply / qualification / negotiation / appointment — which must name in_reply_to_message_id, the thread\'s latest unanswered seller message (one answer per inbound). attribution {employee, model, provider, route, session_id, turn_id} is stored verbatim with the text (employee and route required). Refusals are explicit: EMERGENCY_STOP_ACTIVE, AGENT_TEXT_KILL_SWITCH_OFF, AGENT_TEXT_SCOPE_NOT_SET (no contact scope configured: nothing is in scope), LEAD_NOT_IN_AI_SEND_SCOPE, NOT_LEAD_OWNER, AUTOMATION_HOLD, STOP_REQUESTED, CONTACT_NOT_PERMITTED, CONTACT_NOT_ELIGIBLE, PRESEND_INELIGIBLE, the purpose rules (IN_REPLY_TO_REQUIRED, IN_REPLY_TO_NOT_LATEST_INBOUND, UNANSWERED_SELLER_MESSAGE, ALREADY_CONTACTED, FOLLOWUP_QUIET_HOURS …), OUTSIDE_RECIPIENT_WINDOW (with next_permitted_at; nothing is scheduled), DAILY_LEAD_CAP_REACHED / DAILY_INITIATED_CAP_REACHED / DAILY_GLOBAL_CAP_REACHED, IDEMPOTENCY_CONFLICT, MONEY_NOT_AUTHORIZED (an amount needs a live negotiation send authorization of this lead: send_permit_id), CONTENT_REJECTED with reasons[]. Seller-facing (T3): a human approves each use unless an owner granted standing seller-facing authority for it.',
   capability: 'conversation.queue_agent_text', tier: TIERS.T3, resource: 'thread_or_campaign',
   // an owner-minted standing seller-facing grant authorizes it without a per-use approval (as #31 / #32 for the others)
   standing_reply: true,
@@ -88,7 +94,7 @@ export const QUEUE_AGENT_TEXT_SPEC = Object.freeze({
   verbatim_keys: ['attribution'],
   idempotency_conflict_code: 'IDEMPOTENCY_CONFLICT',
   unavailable_reason_is_code: true,
-  input: obj({ client_request_id: CLIENT_KEY, ...LEAD_INPUT, purpose: enumOf(AGENT_TEXT_PURPOSES), body: AGENT_TEXT_BODY, in_reply_to_message_id: MESSAGE_ID, send_permit_id: UUID, attribution: AGENT_TEXT_ATTRIBUTION },
+  input: obj({ client_request_id: CLIENT_KEY, ...LEAD_INPUT, purpose: enumOf(AGENT_TEXT_PURPOSES), use_case: AGENT_TEXT_USE_CASE, body: AGENT_TEXT_BODY, in_reply_to_message_id: MESSAGE_ID, send_permit_id: UUID, attribution: AGENT_TEXT_ATTRIBUTION },
     ['client_request_id', 'purpose', 'body', 'attribution']),
   executor: { kind: 'domain_write', fn: DOMAIN_WRITES.handoff },
   recovery: 'reexecute',
@@ -125,7 +131,10 @@ export const QUEUE_AGENT_TEXT_LOGIC = Object.freeze({
     const amounts = [...new Set(moneyMentions(input.body).map((m) => Math.round(Number(m.amount) || 0)).filter((n) => n > 0))]
     return { ...leadParams(input), purpose: input.purpose, text_hash: sub.text_hash, attribution_hash: sub.attribution_hash, author_employee: String(input.attribution?.employee || '').trim().slice(0, 80),
       ...(input.in_reply_to_message_id ? { in_reply_to_message_id: input.in_reply_to_message_id } : {}),
-      ...(amounts.length === 1 && input.send_permit_id ? { money_amount: amounts[0], send_permit_id: input.send_permit_id } : {}), runtime_kind: 'action_gateway.execute' }
+      ...(input.use_case ? { use_case: input.use_case } : {}),
+      // the PRICE the text states (a minted permit may also let it name the authorized earnest money, always smaller):
+      // the largest amount; the validator requires it to be exactly the authorized one
+      ...(amounts.length >= 1 && input.send_permit_id ? { money_amount: Math.max(...amounts), send_permit_id: input.send_permit_id } : {}), runtime_kind: 'action_gateway.execute' }
   },
   // idempotency is over WHAT is sent and to whom: the same client_request_id with the same text is the same intent
   // whatever its attribution says (the first attribution recorded stays the intent's); another text is a conflict

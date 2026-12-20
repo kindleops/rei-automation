@@ -373,7 +373,7 @@ export function createGatewayExecution({ supabase, env = process.env, provider =
       language: v.seller_language === 'es' ? 'Spanish' : 'English', sms_eligible: true, routing_allowed: true,
       metadata: { agent_text_intent_id: id, agent_id: intent.agent_id, source: 'ai_conversation', action_type: 'agent_text', decision_id: `action_gateway:${id}`, message_origin: 'ai_generated',
         ai_message_id: rec.id, ai_message_body_sha256: rec.body_sha256, ai_message_record_version: rec.record_version, ai_scope_category: purpose, send_policy_version: AI_SEND_POLICY_VERSION,
-        agent_text: { purpose, generated_at: at, version: AGENT_TEXT_VERSION, author_employee: author, in_reply_to_message_id: inReplyTo, inbound_received_at: answered?.at || null },
+        agent_text: { purpose, use_case: clean(intent.params?.use_case) || null, generated_at: at, version: AGENT_TEXT_VERSION, author_employee: author, in_reply_to_message_id: inReplyTo, inbound_received_at: answered?.at || null },
         ...(answered
           ? { type: 'reply', send_kind: 'agent_text_answer', inbound_message_event_id: clean(answered.id), inbound_received_at: answered.at || null }
           : { is_first_touch: purpose === 'first_touch', type: purpose === 'first_touch' ? 'campaign' : 'followup', send_kind: `agent_text_${purpose}`, ...(target?.id ? { campaign_target_id: target.id } : {}) }),
