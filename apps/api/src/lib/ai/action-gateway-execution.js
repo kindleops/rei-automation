@@ -312,9 +312,11 @@ export function createGatewayExecution({ supabase, env = process.env, provider =
     let moneyAuthority = null
     if (intent.params?.money_amount != null && clean(intent.params?.send_permit_id)) {
       // the handoff consumed ONE use of this authorization for exactly this amount; it must still be live
-      const [a] = await rows(supabase.from('negotiation_send_authorizations').select('send_authorization_id,ceiling,expires_at,valid_from').eq('send_authorization_id', clean(intent.params.send_permit_id)).limit(1)).catch(() => [])
+      const [a] = await rows(supabase.from('negotiation_send_authorizations').select('send_authorization_id,ceiling,expires_at,valid_from,terms').eq('send_authorization_id', clean(intent.params.send_permit_id)).limit(1)).catch(() => [])
       const [rv] = a ? await rows(supabase.from('negotiation_send_authorization_revocations').select('send_authorization_id').eq('send_authorization_id', clean(intent.params.send_permit_id)).limit(1)).catch(() => [{ revoked: true }]) : []
-      if (a && !rv && Date.parse(a.expires_at) > now()) moneyAuthority = { ceiling: Number(a.ceiling), send_permit_id: clean(a.send_authorization_id) }
+      // a minted permit's EXACT decision (amount + terms) is re-applied to the text here, on the row as it is now
+      const minted = a?.terms && typeof a.terms === 'object' && Number(a.terms.offer_amount) > 0 ? a.terms : null
+      if (a && !rv && Date.parse(a.expires_at) > now()) moneyAuthority = { ceiling: Number(a.ceiling), send_permit_id: clean(a.send_authorization_id), ...(minted ? { terms: minted, amount: Number(minted.offer_amount) } : {}) }
     }
     // founder 2026-12-17: the conversation's established seller-facing alias, never the internal agent's name
     const { establishedSellerAlias } = await import('@/lib/domain/action-gateway/actions/agent-text/index.js')

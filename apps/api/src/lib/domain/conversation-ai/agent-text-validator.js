@@ -51,9 +51,110 @@ const FORTHCOMING_RE = /\b(?:can'?t|cannot|can\s+not|don'?t|do\s+not|won'?t|not\
 // chat", "not myself"): without negotiation authority every such sentence implies one may come, so none is written.
 // A QUESTION about the seller's own price or other offers stays allowed ("Do you have a price in mind?").
 const OFFER_TERMS_RE = /\b(?:offers?|(?<!\b(?:phone|this|that|best|right|wrong|your|cell|text|contact|good)\s)numbers?|price|pricing|ballpark|figures?|quotes?|estimates?|valuations?|apprais\w+|closing\s+(?:dates?|costs?|timeline)|close\s+(?:date|by|on|before|in|within|quickly|fast)|terms|fees?|commissions?|moving\s+costs?|earnest|contracts?|in\s+writing)\b/i
+// Spanish (founder 2026-12-20: EN + ES): the company's offer, price, figures, terms, closing, deposit or contract. "su
+// número" / "número de teléfono" is a phone number, not a figure.
+const OFFER_TERMS_ES_RE = /(?:^|[^\p{L}])(?:ofertas?|ofrec\p{L}*|ofrezc\p{L}*|precios?|cifras?|(?<!(?:su|tu|mi|el|este|ese)\s)n[uú]meros?(?!\s+(?:de\s+)?(?:tel[eé]fono|celular|contacto|equivocado))|cotizaci[oó]n(?:es)?|t[eé]rminos|fechas?\s+de\s+cierre|(?:costos?|gastos)\s+de\s+cierre|comisi[oó]n(?:es)?|contratos?|dep[oó]sitos?|arras|por\s+escrito)(?![\p{L}])/iu
 const FIRST_PERSON_RE = /\b(?:I|I'?m|I'?d|I'?ll|me|my|we|we'?re|we'?d|we'?ll|us|our)\b/i
-function offerTermsSentences(t) {
-  return t.split(/(?<=[.?!])\s+/).filter((sentence) => OFFER_TERMS_RE.test(sentence) && (!/\?\s*$/.test(sentence) || FIRST_PERSON_RE.test(sentence)))
+const FIRST_PERSON_ES_RE = /(?:^|[^\p{L}])(?:yo|me|mi|mis|nosotros|nos|nuestr[oa]s?|puedo|podemos|podr[ií]amos|ofrecemos|ofrezco|pagamos|pagar[ií]amos|damos|dar[ií]amos|hacemos|har[ií]amos|cerramos|cerrar[ií]amos|tenemos|tengo|le\s+puedo|les?\s+podemos)(?![\p{L}])/iu
+// QUALIFICATION is not an offer (founder 2026-12-20): asking for the facts we need to "finish the numbers", the "total
+// rent", "what it brings in", the rent / expense / tax / payoff figures, the tenants' lease terms. Removed from a QUESTION
+// or a request before the offer / terms reading, so every other offer or terms word in the sentence still counts ("Can
+// you share the rents so I can send you an offer?" is still refused). A statement ("I'll finish the numbers and get back
+// to you") is never carved out: it implies an offer will follow.
+const QUALIFICATION_PHRASES = [
+  /\b(?:finish|run|crunch|work\s+(?:out|up|through)|put\s+together|check|go\s+over|look\s+(?:at|over)|double[-\s]check|figure\s+out|get|have|tighten\s+up|complete|firm\s+up|update)\s+(?:the|my|our|some|a\s+few)\s+(?:numbers|math|figures)\b/gi,
+  /\b(?:rent|rents|rental|income|expense|expenses|tax|taxes|utility|utilities|insurance|mortgage|payoff|repair|repairs|hoa|operating)\s+(?:numbers?|figures?|estimates?|amounts?)\b/gi,
+  /\b(?:numbers?|figures?)\s+(?:on|for)\s+(?:the\s+|your\s+)?(?:rents?|income|expenses|repairs|taxes|mortgage|utilities|insurance)\b/gi,
+  /\b(?:lease|rental|tenant'?s?)\s+terms\b/gi,
+  /\b(?:terminar|revisar|hacer|sacar|completar|cuadrar)\s+(?:los|mis|nuestros|unos)\s+(?:n[uú]meros|c[aá]lculos|cifras)/giu,
+  /(?:n[uú]meros|cifras)\s+de\s+(?:la\s+|las\s+|los\s+)?(?:renta|rentas|alquiler(?:es)?|ingresos|gastos|impuestos|reparaciones|hipoteca)/giu,
+  /t[eé]rminos\s+del\s+(?:arrendamiento|alquiler)|contratos?\s+de\s+(?:renta|alquiler|arrendamiento)/giu,
+]
+const REQUEST_RE = /\?\s*$|^\s*(?:(?:can|could|would|will)\s+you|please|mind\s+(?:sharing|sending|telling)|any\s+chance\s+you|¿?\s*(?:me\s+)?(?:puede|podr[ií]a|pudiera)s?\b|por\s+favor)/iu
+const isOfferTermsSentence = (sentence) => {
+  const scoped = REQUEST_RE.test(sentence) ? QUALIFICATION_PHRASES.reduce((x, re) => x.replace(re, ' '), sentence) : sentence
+  const en = OFFER_TERMS_RE.test(scoped)
+  const es = OFFER_TERMS_ES_RE.test(scoped)
+  if (!en && !es) return false
+  // a QUESTION about the seller's own price / other offers stays allowed; ours (first person) never
+  return !/\?\s*$/.test(scoped) || FIRST_PERSON_RE.test(scoped) || FIRST_PERSON_ES_RE.test(scoped)
+}
+export function offerTermsSentences(t) {
+  return t.split(/(?<=[.?!])\s+/).filter(isOfferTermsSentence)
+}
+
+// THE SELLER'S OWN FIGURE, echoed in a rent / income question or confirmation ("So $3,700 a month in total?"): not our
+// price. Only when every amount in the sentence is a number the seller wrote, the sentence is about rent / income, and
+// nothing in it is ours to pay or offer.
+const RENT_CUE_RE = /\b(?:a|per|each|every)\s+month\b|\/\s*mo\b|\bmonthly\b|\brents?\b|\brental\b|\bincome\b|\bbring(?:s|ing)?\s+in\b|\bal\s+mes\b|\bpor\s+mes\b|\bmensual(?:es)?\b|\brentas?\b|\balquiler(?:es)?\b|\bingresos?\b/i
+const OURS_TO_PAY_RE = /\b(?:we|I|us|our)\b[^.?!]{0,40}\b(?:pay|offer|give|do|cover|purchase|buy|lease|rent\s+it)\b|(?:^|[^\p{L}])(?:pagamos|pagar[ií]amos|ofrecemos|ofrezco|damos|dar[ií]amos)(?![\p{L}])/iu
+const sellerAmounts = (thread) => new Set(thread.filter((m) => m?.direction === 'inbound').flatMap((m) => moneyMentions(String(m.body || '')).map((x) => Math.round(Number(x.amount) || 0))
+  .concat((String(m.body || '').match(/[0-9][0-9,]*(?:\.[0-9]+)?\s*k?\b/gi) || []).map((r) => { const k = /k$/i.test(r.trim()); const n = Number(r.replace(/[,k\s]/gi, '')); return Math.round(k ? n * 1000 : n) }))).filter((n) => n > 0))
+function sentenceAmounts(sentence) {
+  return [...new Set(moneyMentions(sentence).map((m) => Math.round(Number(m.amount) || 0)).filter((n) => n > 0)
+    .concat((sentence.match(/\$\s?[0-9][0-9,]*(?:\.[0-9]+)?|\b[0-9]{1,3}(?:,[0-9]{3})+\b|\b[0-9]{2,3}\s?k\b/gi) || []).map((r) => { const k = /k$/i.test(r.trim()); const n = Number(r.replace(/[$,k\s]/gi, '')); return Math.round(k ? n * 1000 : n) })).filter((n) => n > 0))]
+}
+/** The text without the sentences that only echo the seller's own rent / income figures. */
+export function withoutSellerFigureEchoes(t, thread) {
+  const theirs = sellerAmounts(thread)
+  if (!theirs.size) return t
+  return t.split(/(?<=[.?!])\s+/).filter((sentence) => {
+    const amounts = sentenceAmounts(sentence)
+    const echo = amounts.length > 0 && amounts.every((n) => theirs.has(n)) && RENT_CUE_RE.test(sentence) && !OURS_TO_PAY_RE.test(sentence) && !isOfferTermsSentence(sentence)
+    return !echo
+  }).join(' ')
+}
+
+// MINTED TERMS (founder 2026-12-20 standing offer authority): a permit minted under the owner's standing negotiation
+// policy carries the EXACT decision (amount, structure, closing days, earnest money, as-is, closing costs, inspection
+// period, assignability). Every figure and term the text states must be exactly that decision; binding language
+// (a guarantee, a binding commitment) is outside the policy whatever the permit says.
+const CLOSE_DAYS_RE = /\b(?:close|closing|cerrar|cierre)\b[^.?!]{0,25}?\b(?:in|within|by|en|dentro\s+de)\s+(?:about\s+|unos\s+)?([0-9]{1,3})\s*(days?|d[ií]as?|weeks?|semanas?)\b|\b([0-9]{1,3})[-\s]*(day|d[ií]a)s?\s+(?:close|closing|cierre)\b/giu
+const INSPECTION_RE = /\b([0-9]{1,3})[-\s]*(?:business[-\s]*|h[aá]biles\s+)?(?:days?|d[ií]as?)(?:\s+h[aá]biles)?\s+(?:of\s+|for\s+|de\s+|para\s+)?(?:an?\s+|la\s+)?(?:inspection|due\s+diligence|inspecci[oó]n)|\b(?:inspection|due\s+diligence|inspecci[oó]n)(?:\s+period)?\s+(?:of|de)\s+([0-9]{1,3})\s+(?:business\s+)?(?:days?|d[ií]as?)/giu
+const EMD_CUE_RE = /\b(?:earnest|deposit|emd|dep[oó]sito|arras)\b/iu
+const AS_IS_RE = /\bas[-\s]is\b|\btal\s+(?:como|cual)\s+est[aá]\b/iu
+const BUYER_COSTS_RE = /\b(?:we|I)\s+(?:will\s+|would\s+|can\s+|'ll\s+)?(?:cover|pay|take\s+care\s+of)\s+(?:all\s+)?(?:the\s+|your\s+)?(?:normal\s+|standard\s+)?closing\s+costs\b|\bno\s+closing\s+costs\b|\b(?:cubrimos|pagamos)\s+(?:todos\s+)?(?:los\s+)?(?:gastos|costos)\s+de\s+cierre\b/iu
+const ASSIGN_RE = /\bassign(?:able|ment|ing)?\b|\bcesi[oó]n\b|\bceder\b/iu
+const BINDING_RE = /(?<!\bnon[-\s]?)(?<!\bno\s)\bbinding\b|\bguarantee[ds]?\b|\bgarantiza\p{L}*|(?<!\bno\s)\bvinculante\b/iu
+const MINTED_STILL_COMMITMENT_RE = /(?<!\bnon[-\s]?)\b(?:guarantee[ds]?|promise[ds]?|pre-?approved|proof\s+of\s+funds|binding|sign(?:ed|ing)?\s+(?:the|a|an)\s+(?:contract|agreement)|legally|attorney|lawyer|escrow)\b/i
+const STRUCTURE_WORDS = [
+  ['seller_finance', /\b(?:seller|owner)[-\s](?:financ\w*|carry|carried)\b|\bfinanciamiento\s+del\s+(?:vendedor|due[ñn]o)\b/iu],
+  ['subject_to', /\bsubject[-\s]to\b/i],
+  ['novation', /\bnovation\b|\bnovaci[oó]n\b/iu],
+  ['lease_option', /\blease[-\s](?:option|purchase)\b|\brent[-\s]to[-\s]own\b/i],
+  ['cash', /\b(?:all[-\s])?cash\b|\ben\s+efectivo\b|\bde\s+contado\b/iu],
+]
+const STRUCTURE_ALLOWS = { cash: ['cash'], seller_finance: ['seller_finance'], subject_to: ['subject_to'], novation: ['novation'], hybrid: ['cash', 'seller_finance', 'subject_to', 'novation'], development: ['cash', 'seller_finance'], portfolio: ['cash', 'seller_finance', 'subject_to', 'novation'] }
+const daysOf = (n, unit) => (/^(?:weeks?|semanas?)$/i.test(unit || '') ? Number(n) * 7 : Number(n))
+/** The minted decision's terms (null for a legacy operator permit: its ceiling rule applies unchanged). */
+const mintedTerms = (moneyAuthority) => (moneyAuthority?.terms && Number(moneyAuthority.terms.offer_amount) > 0 ? moneyAuthority.terms : null)
+/** Every figure and term the text states, against the minted decision: reasons[]. */
+export function mintedTermsReasons(t, terms, amounts) {
+  const r = []
+  const offer = Math.round(Number(terms.offer_amount))
+  const emd = terms.earnest_money != null ? Math.round(Number(terms.earnest_money)) : null
+  for (const a of amounts) {
+    if (a === offer) continue
+    if (emd != null && a === emd && EMD_CUE_RE.test(t)) continue
+    r.push('money:amount_not_the_authorized_amount')
+    break
+  }
+  if (amounts.length && !amounts.includes(offer)) r.push('money:authorized_amount_not_stated')
+  for (const m of t.matchAll(CLOSE_DAYS_RE)) {
+    const d = m[1] != null ? daysOf(m[1], m[2]) : Number(m[3])
+    if (!(Number(terms.closing_days) > 0) || d !== Number(terms.closing_days)) { r.push('terms:closing_days_not_authorized'); break }
+  }
+  for (const m of t.matchAll(INSPECTION_RE)) {
+    const d = Number(m[1] ?? m[2])
+    if (!(Number(terms.inspection_period_business_days) > 0) || d !== Number(terms.inspection_period_business_days)) { r.push('terms:inspection_period_not_authorized'); break }
+  }
+  if (EMD_CUE_RE.test(t) && emd == null) r.push('terms:earnest_money_not_authorized')
+  if (AS_IS_RE.test(t) && terms.as_is !== true) r.push('terms:as_is_not_authorized')
+  if (BUYER_COSTS_RE.test(t) && terms.closing_costs_paid_by !== 'buyer') r.push('terms:closing_costs_not_authorized')
+  if (ASSIGN_RE.test(t) && terms.assignable !== true) r.push('terms:assignability_not_authorized')
+  const allows = STRUCTURE_ALLOWS[String(terms.structure || 'cash')] || []
+  for (const [k, re] of STRUCTURE_WORDS) if (re.test(t) && !allows.includes(k)) { r.push('terms:structure_not_authorized'); break }
+  return r
 }
 // where the seller's number or details came from ("your number is linked to … in public property records", "we found
 // you on a list"): an account of the company's data the record does not back; a person answers that question
@@ -244,7 +345,16 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
   if (!moneyAuthority && offerTermsSentences(t).length) add('commitment:offer_price_or_terms_without_authority')
   if (DATA_SOURCE_RE.test(t)) add('claim:data_source_not_backed')
   // the company's buying practices: stated only when the owner configured them as true
-  for (const [key, re] of PRACTICE_CLAIMS) if (re.test(t) && !(companyIdentity?.practices || []).includes(key)) add(`identity:company_practice_not_configured:${key}`)
+  // …or when the minted decision itself authorizes exactly that term (its own check below is exact)
+  const minted = mintedTerms(moneyAuthority)
+  const mintedPractices = minted ? [
+    ...((STRUCTURE_ALLOWS[String(minted.structure || 'cash')] || []).includes('cash') ? ['cash'] : []),
+    ...(minted.as_is === true ? ['as_is'] : []),
+    ...(minted.closing_costs_paid_by === 'buyer' ? ['no_fees'] : []),
+    ...(Number(minted.closing_days) > 0 ? ['fast_close'] : []),
+  ] : []
+  for (const [key, re] of PRACTICE_CLAIMS) if (re.test(t) && !(companyIdentity?.practices || []).includes(key) && !mintedPractices.includes(key)) add(`identity:company_practice_not_configured:${key}`)
+  if (minted && BINDING_RE.test(t)) add('commitment:binding_outside_standing_policy')
 
   // the thread: its canonical fact ledger (deterministic; no model) and its latest seller message
   const thread = (messages || []).filter((m) => m && m.id)
@@ -266,6 +376,8 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
   const textLanguage = t ? replyLanguageOf({ inboundText: t }) : null
   if (textLanguage && textLanguage !== 'unknown' && !languages.includes(textLanguage)) add('language:text_language_not_enabled')
 
+  let priceTextMemo = null
+  const priceTextOf = () => (priceTextMemo ??= withoutSellerFigureEchoes(t, thread))
   // the shared outbound validator over the ledger (its writer-playbook style preferences are filtered out)
   const previousOutbound = [...thread].reverse().find((m) => m.direction === 'outbound')?.body || null
   const knownNumbers = [...new Set([...thread.map((m) => m.body), clean(property?.property_address), clean(property?.property_address_full), clean(property?.property_address_zip)].flatMap((b) => String(b || '').match(/[0-9]{3,}/g) || []))]
@@ -292,6 +404,12 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
     if (r === 'identity:automation_statement_not_asked' && AUTOMATION_DISCLOSURE_RE.test(t) && !v.reasons.includes('persona:denies_automation')) continue
     // the configured company, named truthfully, is not an unasked company claim
     if (r === 'identity:company_statement_not_asked' && companyNamed) continue
+    // founder 2026-12-20: a question that only echoes the seller's own rent / income figure is qualification, not an
+    // offer question; under a minted decision the offer question IS authorized (its exact terms are checked below)
+    if (r === 'ledger:offer_question_is_human' && (minted || (priceTextOf() !== t && !/[0-9]/.test(priceTextOf())))) continue
+    // under a minted decision its own terms (earnest money, closing days, closing costs, the structure) are authorized
+    // and checked exactly below; a guarantee, a promise, a binding / signed contract, escrow or a lawyer never are
+    if (r === 'content:legal_claim_or_commitment' && minted && !MINTED_STILL_COMMITMENT_RE.test(t)) continue
     add(r)
   }
   // the seller asked whether this is a bot / a real person (since our last text): the answer MUST disclose it
@@ -306,14 +424,29 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
   // fact). Questions, conditionals and statements about houses in general are untouched.
   for (const r of conditionGroundingReasons(t, { thread, evidence: conditionEvidence, moneyAuthority })) add(r)
 
-  // money: one amount, permitted by a live negotiation send authorization of this lead (≤ its ceiling)
-  const amounts = [...new Set(moneyMentions(t).map((m) => Math.round(Number(m.amount) || 0)).filter((n) => n > 0))]
-  const priced = amounts.length > 0 || /\$\s?[0-9]|\b[0-9]{2,3}\s?k\b|\b[0-9]{1,3}(?:,[0-9]{3})+\b/i.test(t)
+  // money: one amount, permitted by a live negotiation send authorization of this lead (≤ its ceiling). The seller's own
+  // rent / income figures echoed back in a qualification sentence are not ours (withoutSellerFigureEchoes).
+  const priceText = priceTextOf()
+  const amounts = [...new Set(moneyMentions(priceText).map((m) => Math.round(Number(m.amount) || 0)).filter((n) => n > 0))]
+  const priced = amounts.length > 0 || /\$\s?[0-9]|\b[0-9]{2,3}\s?k\b|\b[0-9]{1,3}(?:,[0-9]{3})+\b/i.test(priceText)
   let moneyRefused = false
+  let pricedAmount = amounts.length === 1 ? amounts[0] : null
   if (priced) {
     if (!moneyAuthority) { add('money:no_negotiation_authority_for_this_lead'); moneyRefused = true }
+    else if (minted) {
+      // a minted decision: the EXACT amount (and only the authorized earnest money beside it), ≤ the ceiling
+      const allAmounts = [...new Set([...amounts, ...sentenceAmounts(priceText)])]
+      const mr = mintedTermsReasons(t, minted, allAmounts)
+      for (const x of mr) add(x)
+      if (mr.some((x) => x.startsWith('money:'))) moneyRefused = true
+      pricedAmount = allAmounts.includes(Math.round(Number(minted.offer_amount))) ? Math.round(Number(minted.offer_amount)) : null
+      if (pricedAmount != null && Number(moneyAuthority.ceiling) > 0 && pricedAmount > Number(moneyAuthority.ceiling)) { add('money:amount_above_authorized_ceiling'); moneyRefused = true }
+    }
     else if (amounts.length !== 1) { add('money:exactly_one_amount_required'); moneyRefused = true }
     else if (Number(moneyAuthority.ceiling) > 0 && amounts[0] > Number(moneyAuthority.ceiling)) { add('money:amount_above_authorized_ceiling'); moneyRefused = true }
+  } else if (minted) {
+    // terms without a figure are still the minted terms
+    for (const x of mintedTermsReasons(t, minted, [])) add(x)
   }
 
   // asset words: the transport's final asset guard (the words must fit the property's canonical group)
@@ -325,5 +458,5 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
   }
 
   if (!code && reasons.length) code = moneyRefused ? 'MONEY_NOT_AUTHORIZED' : 'CONTENT_REJECTED'
-  return { ok: reasons.length === 0, code: reasons.length ? code : null, reasons, money: { amounts, amount: amounts.length === 1 ? amounts[0] : null }, non_owner: ws.non_owner, seller_language: sellerLanguage, question_kind: v.question_kind || null, version: AGENT_TEXT_VALIDATOR_VERSION }
+  return { ok: reasons.length === 0, code: reasons.length ? code : null, reasons, money: { amounts, amount: pricedAmount }, non_owner: ws.non_owner, seller_language: sellerLanguage, question_kind: v.question_kind || null, version: AGENT_TEXT_VALIDATOR_VERSION }
 }

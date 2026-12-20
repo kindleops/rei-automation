@@ -111,7 +111,11 @@ export function moneyAuthorityOf(state, sendPermitId, nowMs) {
   if (!(Date.parse(a.valid_from) <= nowMs && Date.parse(a.expires_at) > nowMs) || Number(a.uses) >= Number(a.max_sends)) return null
   if (!e || e.revoked === true || Number(e.version) !== Number(e.latest_version ?? e.version) || !(Date.parse(e.valid_from) <= nowMs && Date.parse(e.expires_at) > nowMs)) return null
   const ceiling = Math.min(...[num(a.ceiling), num(e.max_price)].filter((x) => x != null && x > 0))
-  return Number.isFinite(ceiling) ? { ceiling, send_permit_id: String(a.send_authorization_id) } : null
+  if (!Number.isFinite(ceiling)) return null
+  // a permit minted under the owner's standing negotiation policy carries the EXACT decision (amount + terms): the
+  // validator holds the text to exactly that (agent-text-validator.js#mintedTermsReasons)
+  const terms = a.terms && typeof a.terms === 'object' && num(a.terms.offer_amount) > 0 ? a.terms : null
+  return { ceiling, send_permit_id: String(a.send_authorization_id), ...(terms ? { terms, amount: num(terms.offer_amount) } : {}) }
 }
 
 const deny = (code, evidence = {}) => ({ decision: 'deny', code, evidence })
