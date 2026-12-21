@@ -312,9 +312,11 @@ export function createGatewayExecution({ supabase, env = process.env, provider =
     let moneyAuthority = null
     if (intent.params?.money_amount != null && clean(intent.params?.send_permit_id)) {
       // the handoff consumed ONE use of this authorization for exactly this amount; it must still be live
-      const [a] = await rows(supabase.from('negotiation_send_authorizations').select('send_authorization_id,ceiling,expires_at,valid_from').eq('send_authorization_id', clean(intent.params.send_permit_id)).limit(1)).catch(() => [])
+      const [a] = await rows(supabase.from('negotiation_send_authorizations').select('send_authorization_id,ceiling,expires_at,valid_from,terms').eq('send_authorization_id', clean(intent.params.send_permit_id)).limit(1)).catch(() => [])
       const [rv] = a ? await rows(supabase.from('negotiation_send_authorization_revocations').select('send_authorization_id').eq('send_authorization_id', clean(intent.params.send_permit_id)).limit(1)).catch(() => [{ revoked: true }]) : []
-      if (a && !rv && Date.parse(a.expires_at) > now()) moneyAuthority = { ceiling: Number(a.ceiling), send_permit_id: clean(a.send_authorization_id) }
+      // a minted permit's EXACT decision (amount + terms) is re-applied to the text here, on the row as it is now
+      const minted = a?.terms && typeof a.terms === 'object' && Number(a.terms.offer_amount) > 0 ? a.terms : null
+      if (a && !rv && Date.parse(a.expires_at) > now()) moneyAuthority = { ceiling: Number(a.ceiling), send_permit_id: clean(a.send_authorization_id), ...(minted ? { terms: minted, amount: Number(minted.offer_amount) } : {}) }
     }
     // founder 2026-12-17: the conversation's established seller-facing alias, never the internal agent's name
     const { establishedSellerAlias } = await import('@/lib/domain/action-gateway/actions/agent-text/index.js')
@@ -373,7 +375,7 @@ export function createGatewayExecution({ supabase, env = process.env, provider =
       language: v.seller_language === 'es' ? 'Spanish' : 'English', sms_eligible: true, routing_allowed: true,
       metadata: { agent_text_intent_id: id, agent_id: intent.agent_id, source: 'ai_conversation', action_type: 'agent_text', decision_id: `action_gateway:${id}`, message_origin: 'ai_generated',
         ai_message_id: rec.id, ai_message_body_sha256: rec.body_sha256, ai_message_record_version: rec.record_version, ai_scope_category: purpose, send_policy_version: AI_SEND_POLICY_VERSION,
-        agent_text: { purpose, generated_at: at, version: AGENT_TEXT_VERSION, author_employee: author, in_reply_to_message_id: inReplyTo, inbound_received_at: answered?.at || null },
+        agent_text: { purpose, use_case: clean(intent.params?.use_case) || null, generated_at: at, version: AGENT_TEXT_VERSION, author_employee: author, in_reply_to_message_id: inReplyTo, inbound_received_at: answered?.at || null },
         ...(answered
           ? { type: 'reply', send_kind: 'agent_text_answer', inbound_message_event_id: clean(answered.id), inbound_received_at: answered.at || null }
           : { is_first_touch: purpose === 'first_touch', type: purpose === 'first_touch' ? 'campaign' : 'followup', send_kind: `agent_text_${purpose}`, ...(target?.id ? { campaign_target_id: target.id } : {}) }),

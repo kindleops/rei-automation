@@ -42,6 +42,25 @@ const clean = (v) => String(v ?? "").trim();
 // A bare number reply: digits only (optionally $ / commas / a trailing period).
 const BARE_NUMBER_REPLY_RE = /^\$?\s*\d{1,3}(?:[.,]\d+)?\s*[.!?]*$/;
 
+// A bare AMOUNT answering our rent / income question (2026-12-20, Ronald: "3700"
+// to "What does it bring in altogether each month?"): digits with optional $,
+// thousands separators, cents, a hedge before it and a cadence / total word
+// after it, EN + ES. Nothing else in the message: a sentence with its own words
+// ("3700 but I'd sell for 300k") is read by the parser as usual.
+const BARE_RENT_ANSWER_RE =
+  /^\s*(?:(?:about|around|approx(?:imately)?|roughly|like|maybe|close\s+to|almost|just\s+(?:over|under)|over|under|unos|como|aproximadamente|casi|m[aá]s\s+o\s+menos)\s+)?\$?\s*(\d{1,3}(?:,\d{3})+|\d{1,6})(?:\.(\d{1,2}))?\s*(k)?\s*(?:(?:dollars|usd|bucks|d[oó]lares)\s*)?(?:(?:a|per|each|every|al|por|cada)\s+(?:month|mo|mes)|\/\s*mo(?:nth)?|monthly|mensuales?|total|in\s+total|altogether|all\s+together|combined|en\s+total)?\s*(?:(?:total|in\s+total|altogether|combined|en\s+total)\s*)?[.!]*\s*$/i;
+
+/** The monthly amount of a bare reply to our rent / income question, or null. */
+export function bareRentAnswerAmount(message) {
+  const m = BARE_RENT_ANSWER_RE.exec(clean(message));
+  if (!m) return null;
+  let n = Number(String(m[1]).replace(/,/g, "") + (m[2] ? `.${m[2]}` : ""));
+  if (m[3]) n *= 1000;
+  // the monthly-rent band (independent review 2026-12-20: ≤ $25,000, k-shorthand included — "95k" / "about 60k" after a
+  // rent question are not a month's rent: the price reading stands)
+  return Number.isFinite(n) && n >= 100 && n <= 25000 ? Math.round(n) : null;
+}
+
 function demote(price_signal, { commitment, reason, candidate }) {
   return {
     ...price_signal,
@@ -94,6 +113,20 @@ export function applyFactualCommitmentToPriceSignal(price_signal, { message = ""
   const question = resolveLastQuestion({ lastOutboundBody, lastQuestion });
   if (question.kind === LAST_QUESTION_KIND.NON_PRICE_QUANTITY && BARE_NUMBER_REPLY_RE.test(text)) {
     return demote(price_signal, { commitment: FACTUAL_COMMITMENT.UNKNOWN, reason: "number_answers_a_quantity_question", candidate: ask });
+  }
+
+  // 2b. A bare amount answering our RENT / INCOME question is that rent, never a
+  // price: it never persists as an asking price and never moves the stage; the
+  // monthly figure rides on the signal for the rent fact (extract-seller-facts).
+  if (question.kind === LAST_QUESTION_KIND.RENT_OR_INCOME) {
+    const monthly = bareRentAnswerAmount(text);
+    if (monthly != null) {
+      return {
+        ...demote(price_signal, { commitment: FACTUAL_COMMITMENT.UNKNOWN, reason: "number_answers_a_rent_question", candidate: ask }),
+        needs_clarification: false,
+        rent_answer: { monthly_amount: monthly, source: "answer_to_rent_or_income_question" },
+      };
+    }
   }
 
   if (ask) {

@@ -89,6 +89,8 @@ import {
   resolveGuardedAutoReplyMode,
 } from "@/lib/domain/seller-flow/auto-reply-mode.js";
 import { patchUniversalLeadState } from "@/lib/domain/lead-state/patch-universal-lead-state.js";
+import { questionOfOutbound } from "@/lib/domain/classification/build-conversation-context.js";
+import { readAgentHolder, splitAgentOwnedStatePatch, engineInferenceEvents, mustKeepHumanReview } from "@/lib/domain/lead-state/agent-owned-thread.js";
 import { resolveValuationSpendability } from "@/lib/domain/seller-flow/valuation-offer-authority.js";
 import { buildInboundSuppressionEvidence } from "@/lib/domain/lead-state/suppression-evidence.js";
 import {
@@ -152,6 +154,8 @@ const defaultDeps = {
   cancelPendingFollowUpsForThread,
   cancelPendingSellerEmails,
   patchUniversalLeadState,
+  // founder 2026-12-20: an AGNTEI agent's thread — its stage is the agent's; the engine's inference is recorded apart
+  readAgentHolder,
   emitAutomationEvent,
   // Canonical ADE runner — injectable for tests/proofs; defaults to the lazy
   // import inside the pre-reply underwriting step.
@@ -1258,6 +1262,11 @@ export async function processSellerInboundMessage({
     // Our own "$240k?" also sets the scale; "how many square feet?" un-prices a
     // bare number. Read by the canonical path, never re-derived downstream.
     lastOutboundBody: last_outbound_body,
+    // 2026-12-20: an agent text that DECLARED its rent question (metadata.agent_text.use_case) binds a bare number as
+    // rent whatever its words; otherwise the body decides exactly as before
+    ...(recentOutbound && clean(recentOutbound.message_type).toLowerCase() === "agent_text"
+      ? { lastQuestion: questionOfOutbound(recentOutbound) }
+      : {}),
     classification,
     sourceMessageId: providerMessageId || inboundEventId,
   };
@@ -2459,6 +2468,7 @@ export async function processSellerInboundMessage({
   });
 
   let universal_state_patch = null;
+  let agent_owned = null;
   if (!skipUniversalStatePatch && supabase && (threadKey || inboundFrom)) {
     const patch = decisionToUniversalLeadStatePatch(decision);
     if (contract.ownership_probe_transition) {
@@ -2502,6 +2512,30 @@ export async function processSellerInboundMessage({
     ) {
       patch.operational_status = "needs_review";
       patch.next_action = NEXT_ACTIONS.HUMAN_REVIEW;
+    }
+
+    // AGENT-OWNED THREAD (founder 2026-12-20, offer pipeline): the agent's stage / status / disposition stand; only
+    // contact protections (and presentation flags) are written; the engine's inference is recorded separately.
+    if (supabase?.rpc) {
+      try {
+        const holder = await runtimeDeps.readAgentHolder(supabase, threadKey || inboundFrom);
+        // only a KNOWN holding agent; never for hostile / legal, stop-like or suppression-candidate inbounds (review 2026-12-20)
+        const keepReview = mustKeepHumanReview({ intent: classification?.primary_intent || contract?.normalized_intent || null, automation_decision: execution?.automation_decision || canonical_decision || null });
+        if (holder?.held && holder.agent_id && !keepReview) {
+          const { write, inference } = splitAgentOwnedStatePatch(patch);
+          agent_owned = { agent_id: holder.agent_id, withheld_fields: Object.keys(inference) };
+          for (const k of Object.keys(patch)) delete patch[k];
+          Object.assign(patch, write);
+          if (Object.keys(inference).length && !writes_suppressed) {
+            const rows = engineInferenceEvents({ threadKey: threadKey || inboundFrom, propertyId, inference, agentId: holder.agent_id || null,
+              messageEventId: inboundEventId || providerMessageId || null, reason: decision.reasoning_code || "agent_owned_thread" });
+            const r = await supabase.from("universal_lead_state_events").insert(rows);
+            if (r?.error) runtimeDeps.warn("[SELLER_INBOUND_ENGINE_INFERENCE_FAILED]", { thread_key: threadKey, error: r.error?.message || "insert_failed" });
+          }
+        }
+      } catch (holder_error) {
+        runtimeDeps.warn("[SELLER_INBOUND_AGENT_HOLDER_FAILED]", { thread_key: threadKey, error: holder_error?.message || "holder_failed" });
+      }
     }
 
     if (Object.keys(patch).length > 0) {
@@ -3110,6 +3144,7 @@ export async function processSellerInboundMessage({
     decision,
     seller_stage_reply,
     universal_state_patch,
+    agent_owned,
     side_effects,
     auto_reply_mode: effective_auto_reply_mode,
     execution_allowed,

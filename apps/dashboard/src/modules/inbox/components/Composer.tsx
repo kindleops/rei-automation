@@ -20,6 +20,7 @@ import type { ViewLayoutMode } from '../../../domain/inbox/view-layout'
 import { useBreakpoint } from '../../mobile/useBreakpoint'
 import { useMobileKeyboardInset, isKeyboardInsetOpen } from '../../mobile/useMobileKeyboardInset'
 import { ComposerPhaseLine } from '../desk/ComposerPhaseLine'
+import { AgentContextPanel } from './AgentContextPanel'
 import type { ComposerPhase } from '../desk/composer-phase'
 
 
@@ -872,6 +873,8 @@ export const Composer = ({
           </div>
         </div>
       )}
+      {/* founder F5 2026-12-21: read-only AGNTEI context on an agent-held thread (never a gate on the send) */}
+      <AgentContextPanel threadKey={(thread as any)?.threadKey || (thread as any)?.thread_key || null} propertyId={(thread as any)?.propertyId || (thread as any)?.property_id || null} />
       {phase !== undefined ? (
         phase && phase.kind !== 'resting' && !isListening && !voiceStage
           ? <ComposerPhaseLine phase={phase} onRetry={onRetryPhase} />

@@ -21,7 +21,7 @@ import {
   isCanonicalE164,
 } from "./conversation-context.js";
 import { extractAddresseeName, extractSenderName, detectMessageLanguage } from "./reply-disposition-signals.js";
-import { describeLastQuestion } from "./last-question.js";
+import { describeLastQuestion, asksRentOrIncome } from "./last-question.js";
 import { isContinuationQuestion } from "@/lib/domain/conversation-ai/property-facts.js";
 import { parsePlatformReaction } from "./emoji-interpretation.js";
 import { latestIdentifiableSellerLanguage } from "./seller-reply-language.js";
@@ -32,9 +32,63 @@ import { isSellerConversationV3Active, V3_CONTEXT_ALIASES } from "@/lib/domain/s
  * Maps a persisted send_queue.message_type onto an approved outbound use case.
  * Unknown types return null — an unmapped question must not be guessed at.
  */
-export function mapMessageTypeToUseCase(message_type) {
+/**
+ * AGNTEI agent texts (send_queue.message_type "agent_text") name their question
+ * through the use_case the agent sent with the text (metadata.agent_text.use_case,
+ * written by the gateway execution). Founder 2026-12-20 (Ronald): an agent's
+ * "What does it bring in altogether each month?" had message_type agent_text,
+ * which mapped to nothing, so the seller's "3700" had no question and became an
+ * asking price. Vocabulary -> approved use case:
+ *   rent_check / occupancy_check / condition_check / timeline_check /
+ *   motivation_check / ownership_check / asking_price / proposal_interest /
+ *   contact_permission              -> itself
+ *   qualification                   -> the body decides (deriveUseCaseFromBody)
+ *   offer / counter                 -> NO question binding: a "No" or a number
+ *                                      after OUR price is a negotiation move the
+ *                                      owning agent reads, never the S2 decline
+ *                                      (30-day nurture) or a fresh asking price
+ */
+export const AGENT_TEXT_USE_CASES = Object.freeze([
+  "rent_check", "occupancy_check", "condition_check", "timeline_check", "motivation_check", "ownership_check",
+  "asking_price", "proposal_interest", "contact_permission", "qualification", "offer", "counter",
+]);
+const AGENT_TEXT_UNBOUND = new Set(["offer", "counter"]);
+export const AGENT_TEXT_NO_BINDING = "__agent_text_no_question_binding__";
+
+/** The agent's declared use case of an agent_text row: an approved use case, AGENT_TEXT_NO_BINDING, or null (body decides). */
+export function agentTextUseCaseOf(metadata) {
+  const m = metadata && typeof metadata === "object" ? metadata : {};
+  const raw = String(m?.agent_text?.use_case ?? m?.use_case ?? "").trim().toLowerCase();
+  if (!raw) return null;
+  if (AGENT_TEXT_UNBOUND.has(raw)) return AGENT_TEXT_NO_BINDING;
+  if (raw === "qualification") return null;
+  return APPROVED_OUTBOUND_USE_CASES.includes(raw) && raw !== "general_followup" ? raw : null;
+}
+
+/** What our outbound asked about a bare number: its body, or the rent question an agent text declared. */
+export function questionOfOutbound(outbound) {
+  const described = describeLastQuestion(outbound?.message_body);
+  const isAgentText = String(outbound?.message_type ?? "").trim().toLowerCase() === "agent_text";
+  const declared = isAgentText ? agentTextUseCaseOf(outbound?.metadata) : null;
+  if (declared === "rent_check") {
+    return described.kind === "non_price_quantity" ? described : { kind: "rent_or_income", k_amount: null };
+  }
+  // independent review 2026-12-20: a DECLARED offer / counter (or any other declared question) never binds a bare number
+  // as rent, whatever its words; the price readings (our $240k scale) still apply
+  const raw = isAgentText ? String(outbound?.metadata?.agent_text?.use_case ?? outbound?.metadata?.use_case ?? "").trim().toLowerCase() : "";
+  if (described.kind === "rent_or_income" && raw && raw !== "qualification" && raw !== "rent_check") {
+    return { kind: "other", k_amount: null };
+  }
+  return described;
+}
+
+export function mapMessageTypeToUseCase(message_type, { metadata = null } = {}) {
   const raw = String(message_type ?? "").trim().toLowerCase();
   if (!raw) return null;
+  if (raw === "agent_text") {
+    const declared = agentTextUseCaseOf(metadata);
+    return declared && declared !== AGENT_TEXT_NO_BINDING ? declared : null;
+  }
 
   const direct = raw.replace(/[\s-]+/g, "_");
   if (APPROVED_OUTBOUND_USE_CASES.includes(direct)) return direct;
@@ -157,6 +211,11 @@ export function deriveUseCaseFromBody(body) {
   for (const [re, useCase] of BODY_QUESTION_PATTERNS) {
     if (re.test(text)) return useCase;
   }
+  // a rent / income question the patterns above do not word ("What does it
+  // bring in altogether each month?", "¿Cuánto le deja al mes?"): only after
+  // every existing pattern (ownership and price stay ahead of it), and only
+  // when rent / income is the message's ONLY question (asksRentOrIncome)
+  if (asksRentOrIncome(text)) return "rent_check";
   return null;
 }
 
@@ -260,7 +319,7 @@ export async function buildConversationContext({
   try {
     const { data, error } = await supabase
       .from("send_queue")
-      .select("id,message_type,message_body,template_id,property_id,provider_message_id,sent_at,delivered_at,queue_status")
+      .select("id,message_type,message_body,template_id,property_id,provider_message_id,sent_at,delivered_at,queue_status,metadata")
       // Campaign rows were written with a bare 10-digit number ("6125589879")
       // while the thread is E.164, so an exact match found no outbound, the
       // context was "unavailable" and a plain "Yes" to "do you still own…?"
@@ -291,7 +350,11 @@ export async function buildConversationContext({
   // "Sure" to "Would you be open to a proposal?" lost its question and went to
   // review (2026-10-05 reply-quality, 5 rows). A specific message_type still
   // wins; general_followup is only the last resort.
-  const raw_message_type_use_case = mapMessageTypeToUseCase(last_outbound.message_type);
+  // an AGNTEI agent text whose agent declared an offer / counter: no question
+  // binding at all (the owning agent reads the reply; see agentTextUseCaseOf)
+  if (String(last_outbound.message_type ?? "").trim().toLowerCase() === "agent_text"
+      && agentTextUseCaseOf(last_outbound.metadata) === AGENT_TEXT_NO_BINDING) return null;
+  const raw_message_type_use_case = mapMessageTypeToUseCase(last_outbound.message_type, { metadata: last_outbound.metadata });
   const message_type_use_case =
     raw_message_type_use_case && !GENERIC_USE_CASES.has(raw_message_type_use_case)
       ? raw_message_type_use_case
@@ -319,8 +382,8 @@ export async function buildConversationContext({
   if (USE_CASE_QUESTION_TYPE[use_case] !== "ownership" && isContinuationQuestion(last_outbound.message_body) && Array.isArray(rows) && rows[1]) {
     const prev = rows[1];
     const prev_use_case =
-      mapMessageTypeToUseCase(prev.message_type) && !GENERIC_USE_CASES.has(mapMessageTypeToUseCase(prev.message_type))
-        ? mapMessageTypeToUseCase(prev.message_type)
+      mapMessageTypeToUseCase(prev.message_type, { metadata: prev.metadata }) && !GENERIC_USE_CASES.has(mapMessageTypeToUseCase(prev.message_type, { metadata: prev.metadata }))
+        ? mapMessageTypeToUseCase(prev.message_type, { metadata: prev.metadata })
         : deriveUseCaseFromBody(prev.message_body);
     if (USE_CASE_QUESTION_TYPE[prev_use_case] === "ownership") {
       use_case = prev_use_case;
@@ -502,7 +565,9 @@ export async function buildConversationContext({
     last_outbound_agent: extractSenderName(last_outbound.message_body),
     // What a bare number in the reply can mean (the ONE money path reads it):
     // "$240k?" sets the thousands scale, "how many square feet?" un-prices it.
-    last_outbound_question: describeLastQuestion(last_outbound.message_body),
+    // An agent text whose agent DECLARED a rent question binds a bare number as
+    // rent even when its words do not say so (2026-12-20).
+    last_outbound_question: questionOfOutbound(last_outbound),
     ...(v2_enabled ? { last_outbound_template_use_case: raw_template_use_case || null } : {}),
   };
 }
