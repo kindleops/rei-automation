@@ -1,5 +1,7 @@
 -- PROPOSED_20261220120000_negotiation_standing_policy_posttest.sql
--- Run AFTER the migration (read-only except the rolled-back proof block). Every check must return ok = true.
+-- Run AFTER the migration. One transaction, rolled back (the proof block writes nothing that survives). Every check
+-- must return ok = true.
+begin;
 select 'tables exist' as check, to_regclass('public.negotiation_standing_policy') is not null and to_regclass('public.negotiation_standing_mints') is not null as ok
 union all select 'born OFF (no policy row)', not exists (select 1 from public.negotiation_standing_policy)
 union all select 'gateway role reads neither table', not has_table_privilege('lc_action_gateway', 'public.negotiation_standing_policy', 'SELECT') and not has_table_privilege('lc_action_gateway', 'public.negotiation_standing_mints', 'SELECT')
@@ -15,8 +17,7 @@ union all select 'service_role reads (never writes) the mint ledger', has_table_
 union all select 'consume enforces the minted amount exactly', pg_get_functiondef('public.negotiation_send_authorization_consume(uuid,text,numeric)'::regprocedure) ~ 'amount_not_the_minted_amount'
 union all select 'mint table is immutable (trigger present)', exists (select 1 from pg_trigger where tgrelid = 'public.negotiation_standing_mints'::regclass and tgname = 'negotiation_standing_mints_immutable');
 
--- PROOF (rolled back): a non-owner cannot set the policy; an UPDATE is refused. Run as a superuser session.
-begin;
+-- PROOF (rolled back with the whole fixture): a non-owner cannot set the policy. Run as a superuser session.
 do $$
 declare v_org uuid := (select org_id from agent.operator_membership where role = 'owner' limit 1); v_ok boolean := false;
 begin
