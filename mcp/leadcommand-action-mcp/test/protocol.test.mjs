@@ -5,7 +5,7 @@ import crypto from 'node:crypto'
 import assert from 'node:assert/strict'
 import Ajv from 'ajv'
 import { connect, fakeGateway, CRED_A } from './helpers.mjs'
-import { REQUESTED_TOOLS, WORKFORCE_TOOLS, OHG_TOOLS, AGENT_MESSAGE_TOOLS, RECORD_TOOLS, CAMPAIGN_TOOLS } from '@/lib/domain/action-gateway/catalog.js'
+import { REQUESTED_TOOLS, WORKFORCE_TOOLS, OHG_TOOLS, AGENT_MESSAGE_TOOLS, RECORD_TOOLS, CAMPAIGN_TOOLS, NEGOTIATION_TOOLS } from '@/lib/domain/action-gateway/catalog.js'
 import { SMS_ALIASES } from '../src/protocol/server.mjs'
 
 test('initialize: server info, tools-only capabilities, instructions name the ONE governed gateway and that agents never approve', async () => {
@@ -26,7 +26,7 @@ test('discovery: every requested tool + the scoped context read; closed bounded 
     const { tools } = await c.client.listTools()
     // (the composer paths retired for agents — queue_authorized_reply, queue_agent_message — are not advertised)
     const RETIRED = ['queue_authorized_reply', 'queue_agent_message']
-    assert.deepEqual(tools.map((t) => t.name).sort(), [...REQUESTED_TOOLS, 'read_conversation_context', ...WORKFORCE_TOOLS.map((n) => `leadcommand_${n}`), ...OHG_TOOLS, ...AGENT_MESSAGE_TOOLS.map((n) => (['events_since', 'agent_lead_pool', 'send_controls'].includes(n) ? `leadcommand_${n}` : n)), ...RECORD_TOOLS, ...CAMPAIGN_TOOLS, ...Object.keys(SMS_ALIASES)].filter((n) => !RETIRED.includes(n)).sort())
+    assert.deepEqual(tools.map((t) => t.name).sort(), [...REQUESTED_TOOLS, 'read_conversation_context', ...WORKFORCE_TOOLS.map((n) => `leadcommand_${n}`), ...OHG_TOOLS, ...AGENT_MESSAGE_TOOLS.map((n) => (['events_since', 'agent_lead_pool', 'send_controls'].includes(n) ? `leadcommand_${n}` : n)), ...RECORD_TOOLS, ...CAMPAIGN_TOOLS, ...NEGOTIATION_TOOLS, ...Object.keys(SMS_ALIASES)].filter((n) => !RETIRED.includes(n)).sort())
     const ajv = new Ajv({ strict: false })
     for (const t of tools) {
       assert.equal(t.inputSchema.type, 'object', t.name)

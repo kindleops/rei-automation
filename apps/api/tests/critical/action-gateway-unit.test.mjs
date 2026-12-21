@@ -7,7 +7,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { ACTIONS, READS, REQUESTED_TOOLS, NEVER_EXPOSED, WORKFORCE_TOOLS, createActionCatalog, OHG_TOOLS, AGENT_MESSAGE_TOOLS, RECORD_TOOLS, CAMPAIGN_TOOLS } from '../../src/lib/domain/action-gateway/catalog.js'
+import { ACTIONS, READS, REQUESTED_TOOLS, NEVER_EXPOSED, WORKFORCE_TOOLS, createActionCatalog, OHG_TOOLS, AGENT_MESSAGE_TOOLS, RECORD_TOOLS, CAMPAIGN_TOOLS, NEGOTIATION_TOOLS } from '../../src/lib/domain/action-gateway/catalog.js'
 import { scopeCovers, envelopeRefusal } from '../../src/lib/domain/action-gateway/gateway.js'
 import { judgeApproval, buildApprovalRequest, agentActionApprovalCapability, approvalSnapshotOf } from '../../src/lib/domain/action-gateway/approvals.js'
 import { cleanText } from '../../src/lib/domain/action-gateway/actions.js'
@@ -22,7 +22,7 @@ const PEPPER = 'p'.repeat(40)
 
 test('catalog: the 22 requested tools + the scoped reads; implemented = the T1 set + set_thread_hold + the T2 family (reversible or request-only) + the report-only reconciliation + the T3 / T4 family; a T3 / T4 tool is never standing-grant-only; nothing never-exposed exists', () => {
   // (the record-sync family, link 10, and the campaign drafts of the service principals link are their own families)
-  const FAMILIES = [...WORKFORCE_TOOLS, ...OHG_TOOLS, ...AGENT_MESSAGE_TOOLS, ...RECORD_TOOLS, ...CAMPAIGN_TOOLS]
+  const FAMILIES = [...WORKFORCE_TOOLS, ...OHG_TOOLS, ...AGENT_MESSAGE_TOOLS, ...RECORD_TOOLS, ...CAMPAIGN_TOOLS, ...NEGOTIATION_TOOLS]
   const all = [...ACTIONS.map((a) => a.name), ...READS.filter((r) => r.name !== 'read_conversation_context').map((r) => r.name)].filter((n) => !FAMILIES.includes(n))
   assert.deepEqual([...all].sort(), [...REQUESTED_TOOLS].sort())
   // + the agent-text family (link #32, owner architecture correction 2026-10-29): ONE T3 seller-facing write — the agent's
@@ -62,8 +62,10 @@ test('catalog: the 22 requested tools + the scoped reads; implemented = the T1 s
     assert.ok(impl.some((a) => a.name === n), `${n} implemented`)
   }
   for (const a of impl) assert.ok(a.tier === TIERS.T1 || (a.tier === TIERS.T2 && (a.reversible === true || a.request_only === true)) || a.tier >= TIERS.T3 || a.name === 'record_seller_counteroffer', a.name)
-  // T3 / T4 always need a per-use authority: a human approval, or (execute_authorized_offer only) a verified envelope ref
-  for (const a of impl.filter((x) => x.tier >= TIERS.T3)) assert.ok(a.envelope_authorized !== true || a.name === 'execute_authorized_offer', a.name)
+  // T3 / T4 always need a per-use authority: a human approval, or a verified envelope ref — execute_authorized_offer (an
+  // operator-granted envelope + send authorization) and (founder 2026-12-20) mint_negotiation_send_authorization (the
+  // OWNER's standing negotiation policy, standing_policy:<id>, re-verified by the database)
+  for (const a of impl.filter((x) => x.tier >= TIERS.T3)) assert.ok(a.envelope_authorized !== true || ['execute_authorized_offer', 'mint_negotiation_send_authorization'].includes(a.name), a.name)
   for (const a of impl) assert.equal(classifyProhibited({ name: a.capability, touches: a.touches, wraps: a.wraps, input_schema: a.input }).prohibited, false, a.name)
   assert.deepEqual(READS.map((r) => r.name).filter((n) => !FAMILIES.includes(n)).sort(), ['prepare_acquisition_offer', 'read_conversation_context'])
   for (const n of NEVER_EXPOSED) assert.equal(createActionCatalog().get(n), null, n)

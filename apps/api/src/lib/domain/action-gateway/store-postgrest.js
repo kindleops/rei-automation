@@ -65,6 +65,8 @@ export function createPostgrestActionStore({ db }) {
     authorizeEnvelope: (id, digest, p) => rpc(db, 'action_gateway_authorize_envelope', { p_intent_id: id, p_credential_digest: digest, p }),
     receiptGet: (id) => rpc(db, 'action_gateway_receipt_get', { p_intent_id: id }),
     negotiationState: (threadId, propertyId) => rpc(db, 'action_gateway_negotiation_state', { p_thread_id: threadId, p_property_id: String(propertyId) }),
+    // founder 2026-12-20: the owner's standing negotiation policy (PROPOSED_20261220120000; no row / off ⇒ OFF)
+    standingPolicy: () => rpc(db, 'action_gateway_negotiation_standing_policy', {}),
     offerAuthority: (propertyId) => rpc(db, 'action_gateway_offer_authority', { p_property_id: String(propertyId) }),
     selfCheck: () => rpc(db, 'action_gateway_self_check', {}),
     // Workforce × Agntei (PROPOSED_20261022110000_workforce_agntei.sql): the principal-bound read (the digest selects the principal)

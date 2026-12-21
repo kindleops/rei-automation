@@ -33,6 +33,9 @@ export const SERVICE_RPCS = Object.freeze(['action_gateway_service_principal', '
 /** The Workforce × Agntei RPCs (PROPOSED_20261022110000_workforce_agntei.sql): pinned to that migration by test/inventory.test.mjs. */
 export const WF_RPCS = Object.freeze(['action_gateway_workforce_read', 'action_gateway_dw_workforce'])
 
+/** The standing negotiation policy link's RPCs (founder 2026-12-20: the policy read + the ONE mint writer): pinned to that migration by test/inventory.test.mjs. */
+export const NEGOTIATION_RPCS = Object.freeze(['action_gateway_negotiation_standing_policy', 'action_gateway_dw_negotiation_mint'])
+
 /** RPCs (POST /rest/v1/rpc/<name>): the gateway's entry points + the hold authority's lookup. */
 export const RPCS = Object.freeze(['action_gateway_controls', 'action_gateway_principal', 'action_gateway_intent_open', 'action_gateway_intent_get', 'action_gateway_refuse',
   'action_gateway_expire', 'action_gateway_await_approval', 'action_gateway_authorize', 'action_gateway_claim', 'action_gateway_complete', 'action_gateway_mark_unknown',
@@ -53,4 +56,6 @@ export const RPCS = Object.freeze(['action_gateway_controls', 'action_gateway_pr
   // link 10 (PROPOSED_20261101120000_record_sync.sql): apply_record_change / apply_person_record_change, get_record_state / _history
   ...RECORD_RPCS,
   // service principals (PROPOSED_20261105120000_action_gateway_service_principals.sql): service credentials, campaign drafts
-  ...SERVICE_RPCS])
+  ...SERVICE_RPCS,
+  // the standing negotiation policy (PROPOSED_20261220120000_negotiation_standing_policy.sql): the policy read + the mint writer
+  ...NEGOTIATION_RPCS])

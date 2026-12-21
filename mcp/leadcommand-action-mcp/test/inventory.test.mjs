@@ -5,8 +5,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { RELATIONS, RPCS, T2_RPCS, T34_RPCS, OHG_RPCS, WF_RPCS, AGENT_MESSAGE_RPCS, RECORD_RPCS, SERVICE_RPCS } from '../src/data/inventory.mjs'
-import { ACTIONS, READS, REQUESTED_TOOLS, NEVER_EXPOSED, WORKFORCE_TOOLS, OHG_TOOLS, AGENT_MESSAGE_TOOLS, RECORD_TOOLS, CAMPAIGN_TOOLS } from '@/lib/domain/action-gateway/catalog.js'
+import { RELATIONS, RPCS, T2_RPCS, T34_RPCS, OHG_RPCS, WF_RPCS, AGENT_MESSAGE_RPCS, RECORD_RPCS, SERVICE_RPCS, NEGOTIATION_RPCS } from '../src/data/inventory.mjs'
+import { ACTIONS, READS, REQUESTED_TOOLS, NEVER_EXPOSED, WORKFORCE_TOOLS, OHG_TOOLS, AGENT_MESSAGE_TOOLS, RECORD_TOOLS, CAMPAIGN_TOOLS, NEGOTIATION_TOOLS } from '@/lib/domain/action-gateway/catalog.js'
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
 const SQL = fs.readFileSync(path.join(REPO, 'supabase/migrations/PROPOSED_20261019160000_action_gateway.sql'), 'utf8')
@@ -17,6 +17,7 @@ const OHG_SQL = fs.readFileSync(path.join(REPO, 'supabase/migrations/PROPOSED_20
 const AM_SQL = fs.readFileSync(path.join(REPO, 'supabase/migrations/PROPOSED_20261029100000_action_gateway_agent_message.sql'), 'utf8')
 const RS_SQL = fs.readFileSync(path.join(REPO, 'supabase/migrations/PROPOSED_20261101120000_record_sync.sql'), 'utf8')
 const SP_SQL = fs.readFileSync(path.join(REPO, 'supabase/migrations/PROPOSED_20261105120000_action_gateway_service_principals.sql'), 'utf8')
+const NP_SQL = fs.readFileSync(path.join(REPO, 'supabase/migrations/PROPOSED_20261220120000_negotiation_standing_policy.sql'), 'utf8')
 
 test('read relations = action_gateway.read_inventory()', () => {
   const m = /-- lc-action-inventory:relations\n\s*select array\[([^\]]+)\]/.exec(SQL)
@@ -56,14 +57,18 @@ test('RPC allowlist = the public functions granted to lc_action_gateway (+ the h
   const sp = [...SP_SQL.matchAll(/create function public\.(action_gateway_[a-z_]+)\(/g)].map((x) => x[1])
   assert.deepEqual([...SERVICE_RPCS].sort(), [...new Set(sp)].sort(), 'service principals RPCs')
   assert.ok(SP_SQL.includes('grant execute on function public.action_gateway_service_principal(text, text), public.action_gateway_dw_campaign_draft(uuid, uuid) to lc_action_gateway;'))
-  assert.deepEqual([...RPCS].filter((r) => r !== 'automation_hold_for').sort(), [...new Set([...created, ...t2, ...t34, ...ohg, ...wf, ...am, ...rs, ...sp])].sort())
+  // the standing negotiation policy: exactly the two public functions that migration creates and grants to lc_action_gateway
+  const np = [...NP_SQL.matchAll(/create function public\.(action_gateway_[a-z_]+)\(/g)].map((x) => x[1])
+  assert.deepEqual([...NEGOTIATION_RPCS].sort(), [...new Set(np)].sort(), 'standing negotiation policy RPCs')
+  assert.ok(NP_SQL.includes('grant execute on function public.action_gateway_negotiation_standing_policy(), public.action_gateway_dw_negotiation_mint(uuid, uuid) to lc_action_gateway;'))
+  assert.deepEqual([...RPCS].filter((r) => r !== 'automation_hold_for').sort(), [...new Set([...created, ...t2, ...t34, ...ohg, ...wf, ...am, ...rs, ...sp, ...np])].sort())
   assert.ok(RPCS.includes('automation_hold_for'))
 })
 
 test('catalog: every requested tool is registered exactly once (prepare_acquisition_offer as a scoped read); nothing never-exposed is; T3 / T4 tools never run on a standing grant alone', () => {
   const names = ACTIONS.map((a) => a.name)
   assert.equal(new Set(names).size, names.length)
-  const FAMILY = [...WORKFORCE_TOOLS, ...OHG_TOOLS, ...AGENT_MESSAGE_TOOLS, ...RECORD_TOOLS, ...CAMPAIGN_TOOLS]
+  const FAMILY = [...WORKFORCE_TOOLS, ...OHG_TOOLS, ...AGENT_MESSAGE_TOOLS, ...RECORD_TOOLS, ...CAMPAIGN_TOOLS, ...NEGOTIATION_TOOLS]
   assert.deepEqual([...names, ...READS.filter((r) => r.name === 'prepare_acquisition_offer' || FAMILY.includes(r.name)).map((r) => r.name)].sort(), [...REQUESTED_TOOLS, ...FAMILY].sort())
   // the campaign draft is a T1 domain write of its ONE writer, registered as such; the read-back is a T1 read; nothing launches
   const draft = ACTIONS.find((a) => a.name === 'create_campaign_draft')
