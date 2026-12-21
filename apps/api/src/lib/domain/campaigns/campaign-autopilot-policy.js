@@ -339,6 +339,11 @@ export function clampThroughput(policy, { campaign, requested = {}, liveCampaign
     if (s === null || !isInt(s) || s < INTERVAL_BOUNDS.min || s > INTERVAL_BOUNDS.max) return { ok: false, code: 'INTERVAL_INVALID' }
     out.send_interval_seconds = s
   }
+  if (requested.contact_window_start !== undefined || requested.contact_window_end !== undefined) {
+    const v = contactWindowChange(requested, campaign)
+    if (!v.ok) return { ok: false, code: v.code }
+    Object.assign(out, v.window)
+  }
   if (requested.campaign_size !== undefined || requested.total_cap !== undefined) {
     const z = campaignSizeChange(requested, campaign)
     if (!z.ok) return { ok: false, code: z.code }
@@ -407,6 +412,29 @@ export function campaignSizeChange(requested = {}, campaign = null) {
   return { ok: true, campaign_size: 'custom', total_cap: n }
 }
 
+/** The texting window the outreach policy allows (adjust_campaign_plan's WINDOW_POLICY, recipient-local). */
+export const CONTACT_WINDOW_POLICY = Object.freeze({ earliest: '08:00', latest: '21:00' })
+const HHMM_RE = /^([01][0-9]|2[0-3]):[0-5][0-9]$/
+const hhmm = (v) => (v === null || v === undefined || v === '' ? null : String(v).slice(0, 5))
+/**
+ * A texting-window change through set_campaign_throughput (lc-drift-1221: ceb554f7 reached 'built' with no window and its
+ * launch was blocked missing_send_window). Each bound HH:MM within 08:00 to 21:00, start before end against the
+ * campaign's current other bound. { ok, code?, window: { contact_window_start?, contact_window_end? } }
+ */
+export function contactWindowChange(requested = {}, campaign = null) {
+  const window = {}
+  for (const k of ['contact_window_start', 'contact_window_end']) {
+    if (requested[k] === undefined) continue
+    const v = String(requested[k] ?? '')
+    if (!HHMM_RE.test(v) || v < CONTACT_WINDOW_POLICY.earliest || v > CONTACT_WINDOW_POLICY.latest) return { ok: false, code: 'WINDOW_OUTSIDE_POLICY' }
+    window[k] = v
+  }
+  const start = window.contact_window_start ?? hhmm(campaign?.contact_window_start)
+  const end = window.contact_window_end ?? hhmm(campaign?.contact_window_end)
+  if (start && end && !(start < end)) return { ok: false, code: 'WINDOW_EMPTY' }
+  return { ok: true, window }
+}
+
 /**
  * What a launch request lacks that its REQUESTER must supply first (the campaign row alone decides it, no policy needed).
  * Each is refused by the policy judge or by the Composer launch itself, and each fix changes a field the launch approval
@@ -420,11 +448,14 @@ export function launchRequestDefect(campaign) {
   if (!low(md.template_use_case)) defects.push('STRATEGY_MISSING')
   const size = low(md.composer_campaign_size)
   if (!COMPOSER_SIZES.includes(size) || (size === 'custom' && !(num(campaign?.total_cap) > 0))) defects.push('CAMPAIGN_SIZE_REQUIRED')
+  // the launch readiness blocks missing_send_window (campaign-launch-readiness.js): the requester sets the window first
+  if (!hhmm(campaign?.contact_window_start) || !hhmm(campaign?.contact_window_end)) defects.push('SEND_WINDOW_REQUIRED')
   if (!defects.length) return null
   const FIX = {
     DAILY_CAP_REQUIRED: 'set_campaign_throughput changes.daily_cap, then request the launch',
     STRATEGY_MISSING: 'the campaign has no strategy (template_use_case): draft it again with one',
     CAMPAIGN_SIZE_REQUIRED: 'set_campaign_throughput changes.campaign_size (all, or custom with total_cap), then request the launch',
+    SEND_WINDOW_REQUIRED: 'set_campaign_throughput changes.contact_window_start / contact_window_end (08:00 to 21:00), then request the launch',
   }
   return { code: defects[0], defects, fix: FIX[defects[0]] }
 }
@@ -436,8 +467,8 @@ export function launchRequestDefect(campaign) {
  * named operator, as before.
  */
 export const REQUESTER_FIXABLE = Object.freeze({
-  launch: Object.freeze(['DAILY_CAP_REQUIRED', 'STRATEGY_MISSING', 'CAMPAIGN_SIZE_REQUIRED']),
-  throughput: Object.freeze(['DAILY_CAP_INVALID', 'INTERVAL_INVALID', 'NOTHING_TO_ADJUST', 'CAMPAIGN_SIZE_INVALID', 'CAMPAIGN_SIZE_NOT_EDITABLE']),
+  launch: Object.freeze(['DAILY_CAP_REQUIRED', 'STRATEGY_MISSING', 'CAMPAIGN_SIZE_REQUIRED', 'SEND_WINDOW_REQUIRED', 'START_AT_NOT_SUPPORTED']),
+  throughput: Object.freeze(['DAILY_CAP_INVALID', 'INTERVAL_INVALID', 'NOTHING_TO_ADJUST', 'CAMPAIGN_SIZE_INVALID', 'CAMPAIGN_SIZE_NOT_EDITABLE', 'WINDOW_OUTSIDE_POLICY', 'WINDOW_EMPTY']),
   build_targets: Object.freeze([]),
   auto_enqueue: Object.freeze([]),
   pause: Object.freeze(['ALREADY_PAUSED']),

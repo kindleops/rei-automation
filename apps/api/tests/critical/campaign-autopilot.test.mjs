@@ -50,12 +50,12 @@ const STOPS_CLEAR = Object.freeze({ global_send_shutdown_at: '', queue_emergency
 const tf = (props) => ({ properties: props })
 function campaigns() {
   return new Map([
-    [DRAFT, { id: DRAFT, name: 'Dallas 75+ tax delinquent', status: 'draft', market: null, daily_cap: 500, total_cap: 1000, send_interval_seconds: 45, auto_queue_enabled: true, emergency_stop_at: null,
+    [DRAFT, { id: DRAFT, name: 'Dallas 75+ tax delinquent', status: 'draft', market: null, daily_cap: 500, total_cap: 1000, send_interval_seconds: 45, contact_window_start: '09:00:00', contact_window_end: '20:00:00', auto_queue_enabled: true, emergency_stop_at: null,
       metadata: { template_use_case: 'ownership_check', stage_code: 'S1', composer_campaign_size: 'custom', target_filters: tf([{ field_key: 'properties.market', operator: 'is_any_of', value: ['Dallas, TX'] }, { field_key: 'properties.final_acquisition_score', operator: 'gte', value: '75' }]) } }],
     [LIVE, { id: LIVE, name: 'Tax Delinquent - Poor and Unsound', status: 'active', market: null, daily_cap: 750, total_cap: 1000, send_interval_seconds: 45, auto_queue_enabled: true, emergency_stop_at: null,
       metadata: { template_use_case: 'ownership_check', composer_campaign_size: 'custom', target_filters: tf([{ field_key: 'properties.tax_delinquent', operator: 'is_true', value: true }, { field_key: 'properties.building_condition', operator: 'is_any_of', value: ['Poor', 'Unsound'] }]) } }],
     [VACANT_HOME_CAMPAIGN_ID, { id: VACANT_HOME_CAMPAIGN_ID, name: 'Entity Graph · Properties · flags: Vacant Home · s', status: 'paused', market: null, daily_cap: 750, auto_queue_enabled: true, emergency_stop_at: null, metadata: { template_use_case: 'ownership_check', target_filters: tf([{ field_key: 'properties.property_id', operator: 'is_any_of', value: ['278618016'] }]) } }],
-    [OTHER, { id: OTHER, name: 'Atlanta draft', status: 'draft', market: 'Atlanta, GA', daily_cap: 500, metadata: { template_use_case: 'ownership_check', composer_campaign_size: 'all', target_filters: tf([]) } }],
+    [OTHER, { id: OTHER, name: 'Atlanta draft', status: 'draft', market: 'Atlanta, GA', daily_cap: 500, contact_window_start: '09:00', contact_window_end: '20:00', metadata: { template_use_case: 'ownership_check', composer_campaign_size: 'all', target_filters: tf([]) } }],
   ])
 }
 function policyRow(over = {}) {
@@ -128,7 +128,7 @@ function world({ policy = policyRow(), controls = { ...STOPS_CLEAR }, launch = n
         const er = a.execution_result || {}
         return { approval_id: a.approval_id, capability_id: a.capability_id, state: st, agent_id: a.intended_change?.agent_id || null, created_at: a.created_at, expires_at: a.expires_at, decided_at: a.decided_at,
           code: { executed: er.code ?? null, failed: er.code || er.error || 'FAILED', refused_drift: er.refused || 'STATE_DRIFTED', cancelled: er.refused || 'CANCELLED', expired: 'EXPIRED' }[st] ?? null,
-          changed_fields: er.changed_fields ?? null, decided_via: er.decided_via ?? null, last_check: last ? { outcome: last.outcome, code: last.code, at: last.at } : null }
+          changed_fields: er.changed_fields ?? null, decided_via: er.decided_via ?? null, guard_code: er.guard_code ?? null, blocker_codes: er.blocker_codes ?? null, launch_ready: er.launch_ready ?? null, readiness_state: er.readiness_state ?? null, last_check: last ? { outcome: last.outcome, code: last.code, at: last.at } : null }
       }),
     }
   }
@@ -956,8 +956,8 @@ test('up-front refusals of request_campaign_launch (nothing filed): CAMPAIGN_SIZ
   assert.ok((await world({ policy: policyRow({ daily_ceiling: 1000, enabled: false }), outcomes: true }).agentFiles('request_campaign_launch', launchInput)).approval_id)
   assert.ok((await world({ policy: policyRow({ daily_ceiling: 1000 }) }).agentFiles('request_campaign_launch', launchInput)).approval_id)
   // the judge refuses the same defects (requester-fixable ⇒ cancelled) for anything filed without the gateway's check
-  assert.deepEqual([...REQUESTER_FIXABLE.launch].sort(), ['CAMPAIGN_SIZE_REQUIRED', 'DAILY_CAP_REQUIRED', 'STRATEGY_MISSING'])
-  assert.equal(launchRequestDefect({ daily_cap: 0, total_cap: null, metadata: { template_use_case: 'ownership_check', composer_campaign_size: 'all' } }), null, 'a zero cap is a cap; all needs no number')
+  assert.deepEqual([...REQUESTER_FIXABLE.launch].sort(), ['CAMPAIGN_SIZE_REQUIRED', 'DAILY_CAP_REQUIRED', 'SEND_WINDOW_REQUIRED', 'START_AT_NOT_SUPPORTED', 'STRATEGY_MISSING'])
+  assert.equal(launchRequestDefect({ daily_cap: 0, total_cap: null, contact_window_start: '08:00:00', contact_window_end: '21:00:00', metadata: { template_use_case: 'ownership_check', composer_campaign_size: 'all' } }), null, 'a zero cap is a cap; all needs no number')
 })
 
 test('set_campaign_throughput sets the campaign size (all | custom + total_cap) on a draft through the Composer\'s rule; the launch then runs (the 22:55 campaign_size_required failure)', async () => {
@@ -1199,4 +1199,57 @@ test('a refused policy launch records WHY: the audience guard\'s code (audience_
   await b.run()
   const lr = await b.capStore.getApproval(ORG, l.approval_id)
   assert.deepEqual([lr.execution_result.code, lr.execution_result.blocker_codes], ['launch_blocked', ['sender_coverage_missing', 'template_not_ready']])
+})
+
+// ── lc-drift-1221 readiness diagnosis: start 'at', the texting window, readiness visible to the agent ─────────────────
+test('start "at" is never an autopilot launch (the scheduled worker activates without the launch authority / live flags and the queue plan blocks auto_queue_disabled_without_operator_action): refused at once; one filed earlier is cancelled START_AT_NOT_SUPPORTED', async () => {
+  const w = world({ targets: DALLAS_TARGETS })
+  const at = { ...launchInput, start: 'at', start_at: '2026-12-22T15:00:00Z' }
+  const r = await w.agentFiles('request_campaign_launch', at)
+  assert.equal(r.refused, 'START_AT_NOT_SUPPORTED')
+  assert.match(r.evidence.fix, /start now/)
+  assert.equal((await approvalsOf(w)).length, 0)
+  const legacy = await w.agentFiles('request_campaign_launch', at, { skipPolicy: true })
+  await w.run()
+  const a = await w.capStore.getApproval(ORG, legacy.approval_id)
+  assert.deepEqual([a.state, a.execution_result.refused], ['cancelled', 'START_AT_NOT_SUPPORTED'])
+  assert.equal(w.calls.launch.length, 0, 'never scheduled')
+})
+
+test('the texting window: a launch without one is refused SEND_WINDOW_REQUIRED (missing_send_window, ceb554f7); set_campaign_throughput sets it within 08:00 to 21:00; then the launch executes', async () => {
+  const w = world({ targets: DALLAS_TARGETS, outcomes: true })
+  w.rows.get(DRAFT).contact_window_start = null
+  w.rows.get(DRAFT).contact_window_end = null
+  const r = await w.agentFiles('request_campaign_launch', launchInput)
+  assert.equal(r.refused, 'SEND_WINDOW_REQUIRED')
+  assert.match(r.evidence.fix, /contact_window_start/)
+  assert.equal((await w.agentFiles('set_campaign_throughput', tp(DRAFT, { contact_window_start: '07:30', contact_window_end: '20:00' }, '0601'))).refused, 'WINDOW_OUTSIDE_POLICY')
+  assert.equal((await w.agentFiles('set_campaign_throughput', tp(DRAFT, { contact_window_start: '20:00', contact_window_end: '09:00' }, '0602'))).refused, 'WINDOW_EMPTY')
+  const t = await w.agentFiles('set_campaign_throughput', tp(DRAFT, { contact_window_start: '09:00', contact_window_end: '20:00' }, '0603'))
+  await w.run()
+  assert.equal((await w.capStore.getApproval(ORG, t.approval_id)).state, 'executed')
+  assert.deepEqual([w.rows.get(DRAFT).contact_window_start, w.rows.get(DRAFT).contact_window_end], ['09:00', '20:00'])
+  const L = await w.agentFiles('request_campaign_launch', launchInput)
+  await w.run()
+  assert.equal((await w.capStore.getApproval(ORG, L.approval_id)).state, 'executed')
+  assert.ok(OUTCOMES_SQL.includes("elsif k in ('contact_window_start', 'contact_window_end') then"), 'the writer bounds it too')
+})
+
+test('get_campaign shows readiness: the blockers the row shows now (with the fix), the plan, and the last launch attempt\'s blocker codes and launch_ready', async () => {
+  const w = world({ targets: DALLAS_TARGETS, outcomes: true, launch: () => ({ ok: false, error: 'launch_blocked', readiness: { state: 'blocked', launch_ready: 412, blocker_codes: ['missing_sender_coverage'], warnings: ['x'] } }) })
+  const L = await w.agentFiles('request_campaign_launch', launchInput)
+  await w.run()
+  const a = await w.capStore.getApproval(ORG, L.approval_id)
+  assert.deepEqual([a.execution_result.code, a.execution_result.blocker_codes, a.execution_result.launch_ready, a.execution_result.readiness_state], ['launch_blocked', ['missing_sender_coverage'], 412, 'blocked'])
+  const { CAMPAIGN_LOGIC } = await import('../../src/lib/domain/action-gateway/actions/campaigns/index.js')
+  w.rows.get(DRAFT).daily_cap = null
+  const out = await CAMPAIGN_LOGIC.get_campaign.read({ input: { campaign_id: DRAFT }, reads: { campaign: async () => w.rows.get(DRAFT), audienceEligibility: async () => [] }, services: { t2: { autopilotFacts: (id) => w.facts(id) } }, coverResource: () => {} })
+  const r = out.campaign.readiness
+  assert.deepEqual(r.known_blockers, ['DAILY_CAP_REQUIRED'])
+  assert.deepEqual(r.plan.contact_window, { start: '09:00', end: '20:00' })
+  assert.deepEqual([r.last_launch_check.code, r.last_launch_check.blocker_codes, r.launch_ready], ['launch_blocked', ['missing_sender_coverage'], 412])
+  assert.equal(out.campaign.autopilot.last_outcome.launch_ready, 412)
+  // before the outcomes read: the row-level part still answers
+  const bare = await CAMPAIGN_LOGIC.get_campaign.read({ input: { campaign_id: DRAFT }, reads: { campaign: async () => w.rows.get(DRAFT), audienceEligibility: async () => [] }, services: {}, coverResource: () => {} })
+  assert.deepEqual([bare.campaign.readiness.known_blockers, bare.campaign.readiness.last_launch_check], [['DAILY_CAP_REQUIRED'], null])
 })

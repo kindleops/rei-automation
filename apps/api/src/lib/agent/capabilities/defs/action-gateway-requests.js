@@ -15,7 +15,7 @@ import { dispositionRuleVerdict } from '../../../domain/action-gateway/actions/t
 import { temperatureRuleVerdict } from '../../../domain/action-gateway/actions/t2/update-lead-temperature.js'
 import { planAdjustmentVerdict } from '../../../domain/action-gateway/actions/t2/adjust-campaign-plan.js'
 import { BUILDABLE } from '../../../domain/action-gateway/actions/campaigns/autopilot.js'
-import { campaignSizeChange } from '../../../domain/campaigns/campaign-autopilot-policy.js'
+import { campaignSizeChange, contactWindowChange } from '../../../domain/campaigns/campaign-autopilot-policy.js'
 
 const gatewayOnly = async () => ({ ok: false, code: 'FILED_BY_ACTION_GATEWAY_ONLY' })
 const fromAgent = (change) => AGENT_SOURCE_RE.test(String(change?.source || ''))
@@ -233,6 +233,12 @@ export const actionGatewayRequestCapabilities = [
         if (!Number.isInteger(values.send_interval_seconds) || values.send_interval_seconds < 15 || values.send_interval_seconds > 3600) return refused('THROUGHPUT_OUT_OF_BOUNDS')
         patch.send_interval_seconds = values.send_interval_seconds
       }
+      // the texting window (lc-drift-1221): 08:00 to 21:00, start before end
+      if (values.contact_window_start !== undefined || values.contact_window_end !== undefined) {
+        const v = contactWindowChange(values, row)
+        if (!v.ok) return refused(v.code)
+        Object.assign(patch, v.window)
+      }
       // the campaign size (lc-drift-1221): the Composer's own payload rule (all ⇒ no total cap; custom ⇒ total_cap), written
       // through the same editor merge the Composer uses, only while the Composer edits the campaign (draft / built)
       let size = null
@@ -248,7 +254,8 @@ export const actionGatewayRequestCapabilities = [
       const beforeCap = row.daily_cap === null || row.daily_cap === undefined ? null : Number(row.daily_cap)
       const r = await ctx.services.campaigns.update(change.campaign_id, patch)
       return { ok: r?.ok === true, code: r?.ok ? 'CAMPAIGN_THROUGHPUT_SET' : String(r?.error || 'UPDATE_REFUSED').slice(0, 80), daily_cap: patch.daily_cap ?? null, send_interval_seconds: patch.send_interval_seconds ?? null, before_daily_cap: beforeCap, clamped: Boolean(ctx.autopilot?.clamped),
-        ...(size ? { campaign_size: size.campaign_size, total_cap: size.total_cap ?? null } : {}) }
+        ...(size ? { campaign_size: size.campaign_size, total_cap: size.total_cap ?? null } : {}),
+        ...(patch.contact_window_start !== undefined ? { contact_window_start: patch.contact_window_start } : {}), ...(patch.contact_window_end !== undefined ? { contact_window_end: patch.contact_window_end } : {}) }
     },
     audit: (input) => ({ campaign_id: input?.campaign_id || null }),
   }),

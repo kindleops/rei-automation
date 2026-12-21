@@ -35,10 +35,10 @@ import { approvalPayloadHash, snapshotHash } from '../../../../agent/capabilitie
 import { launchSnapshot } from '../../../../agent/capabilities/defs/campaigns.js'
 import { TIERS } from '../../constants.js'
 import { gwErr } from '../../errors.js'
-import { client, TEXT, ISO_TIME } from '../t2/_schema.js'
+import { client, TEXT, ISO_TIME, HHMM } from '../t2/_schema.js'
 import { agentSource, cleanText, deny, allow } from '../t2/shared.js'
 import { campaignSnapshot } from '../t2/requests.js'
-import { launchRequestDefect, ceilingOccupancy, campaignSizeChange, LIVE_STATUSES, NEVER_AUTOPILOT_CAMPAIGN_IDS, CAMPAIGN_SIZE_MAX } from '../../../campaigns/campaign-autopilot-policy.js'
+import { launchRequestDefect, ceilingOccupancy, campaignSizeChange, contactWindowChange, LIVE_STATUSES, NEVER_AUTOPILOT_CAMPAIGN_IDS, CAMPAIGN_SIZE_MAX } from '../../../campaigns/campaign-autopilot-policy.js'
 import { normalizeCampaignStatus, isTransitionAllowed } from '../../../campaigns/campaign-state-machine.js'
 
 export const AUTOPILOT_WRITE = 'action_gateway_dw_autopilot_request'
@@ -152,7 +152,7 @@ const spec = (o) => Object.freeze({ tier: TIERS.T2, reversible: false, request_o
 export const LAUNCH_SPEC = spec({
   name: 'request_campaign_launch',
   title: 'Request a campaign launch (autopilot policy or a human decides)',
-  description: 'Ask to launch ONE draft / built campaign. Under the owner\'s campaign autopilot policy a campaign inside it (allowed agent, market, strategy, score, never an excluded campaign, under the daily ceiling, no emergency stop) is approved by the policy; otherwise a named operator decides. Either way the Composer launch re-builds targets and re-checks readiness, suppression, opt-outs, templates, sender coverage and contact hours; any blocker refuses it. Refused at once (nothing filed) when the campaign has no daily_cap, no strategy or no campaign size (DAILY_CAP_REQUIRED, STRATEGY_MISSING, CAMPAIGN_SIZE_REQUIRED: fix them with set_campaign_throughput first), when its cap does not fit under the policy ceiling (ABOVE_DAILY_CEILING, with which campaigns hold it), or while another request of this campaign is pending (LAUNCH_PENDING / CAMPAIGN_CHANGE_PENDING). Read the outcome with get_campaign (campaign.autopilot).',
+  description: 'Ask to launch ONE draft / built campaign. Under the owner\'s campaign autopilot policy a campaign inside it (allowed agent, market, strategy, score, never an excluded campaign, under the daily ceiling, no emergency stop) is approved by the policy; otherwise a named operator decides. Either way the Composer launch re-builds targets and re-checks readiness, suppression, opt-outs, templates, sender coverage and contact hours; any blocker refuses it. Only start now (START_AT_NOT_SUPPORTED). Refused at once (nothing filed) when the campaign has no daily_cap, no strategy, no campaign size or no texting window (DAILY_CAP_REQUIRED, STRATEGY_MISSING, CAMPAIGN_SIZE_REQUIRED, SEND_WINDOW_REQUIRED: fix them with set_campaign_throughput first), when its cap does not fit under the policy ceiling (ABOVE_DAILY_CEILING, with which campaigns hold it), or while another request of this campaign is pending (LAUNCH_PENDING / CAMPAIGN_CHANGE_PENDING). Read the outcome with get_campaign (campaign.autopilot).',
   capability: 'campaigns.request_launch', resource: 'campaign',
   input: obj({ ...client, campaign_id: UUID, start: enumOf(['now', 'at']), start_at: ISO_TIME, expected_eligible: int(1, 1_000_000), reason: REASON }, ['client_request_id', 'campaign_id', 'start', 'reason']),
   wraps: { service: 'capabilities campaigns.prepare_launch_approval → campaign-composer#launchComposedCampaign (owner policy or human approval)', module: 'apps/api/src/lib/agent/capabilities/defs/campaigns.js' },
@@ -168,9 +168,9 @@ export const BUILD_SPEC = spec({
 export const THROUGHPUT_SPEC = spec({
   name: 'set_campaign_throughput',
   title: 'Request a campaign throughput change (autopilot policy or a human decides)',
-  description: 'Ask to set ONE campaign\'s daily_cap (0 to 10,000) and / or send_interval_seconds (15 to 3600, the human plan adjustment\'s floor), and, for a draft / built campaign, its campaign_size (all = every eligible seller, or custom with total_cap 1 to 100,000; a launch needs one). Under the owner\'s autopilot policy the cap is clamped to the policy\'s daily outreach ceiling (with every other running campaign) and its maximum daily step-up; a decrease is never clamped. Never the audience, market, filters, templates or live flags. Read the outcome with get_campaign (campaign.autopilot).',
+  description: 'Ask to set ONE campaign\'s daily_cap (0 to 10,000) and / or send_interval_seconds (15 to 3600, the human plan adjustment\'s floor), and, for a draft / built campaign, its campaign_size (all = every eligible seller, or custom with total_cap 1 to 100,000; a launch needs one), and the texting window contact_window_start / contact_window_end (HH:MM, 08:00 to 21:00 recipient-local; a launch needs one). Under the owner\'s autopilot policy the cap is clamped to the policy\'s daily outreach ceiling (with every other running campaign) and its maximum daily step-up; a decrease is never clamped. Never the audience, market, filters, templates or live flags. Read the outcome with get_campaign (campaign.autopilot).',
   capability: 'campaigns.set_throughput', resource: 'campaign',
-  input: obj({ ...client, campaign_id: UUID, changes: obj({ daily_cap: int(0, 10_000), send_interval_seconds: int(15, 3600), campaign_size: enumOf(['all', 'custom']), total_cap: int(1, CAMPAIGN_SIZE_MAX) }), reason: REASON }, ['client_request_id', 'campaign_id', 'changes', 'reason']),
+  input: obj({ ...client, campaign_id: UUID, changes: obj({ daily_cap: int(0, 10_000), send_interval_seconds: int(15, 3600), campaign_size: enumOf(['all', 'custom']), total_cap: int(1, CAMPAIGN_SIZE_MAX), contact_window_start: HHMM, contact_window_end: HHMM }), reason: REASON }, ['client_request_id', 'campaign_id', 'changes', 'reason']),
   wraps: { service: 'capabilities campaigns.prepare_throughput_approval → campaign-automation-service#updateCampaign (daily_cap, send_interval_seconds)', module: 'apps/api/src/lib/agent/capabilities/defs/action-gateway-requests.js' },
 })
 export const AUTO_ENQUEUE_SPEC = spec({
@@ -204,6 +204,9 @@ export const AUTOPILOT_LOGIC = Object.freeze({
     },
     async policy({ input, resource, services }) {
       if (input.start === 'at' && !input.start_at) return deny('START_AT_REQUIRED')
+      // a scheduled launch would be activated by the scheduled worker without the launch authority or the live flags
+      // (auto_queue is set on the 'now' path only) and blocked at its due time: an agent asks for 'now' when it should begin
+      if (input.start !== 'now') return deny('START_AT_NOT_SUPPORTED', { fix: 'request the launch with start now at the time it should begin' })
       const row = resource.refs.row
       const status = low(row.status)
       if (!LAUNCHABLE.includes(status)) return deny('CAMPAIGN_NOT_LAUNCHABLE', { status })
@@ -267,13 +270,17 @@ export const AUTOPILOT_LOGIC = Object.freeze({
   set_campaign_throughput: {
     async resolve(input, { services }) { return campaignResource(await mustCampaign(services, input.campaign_id)) },
     params(input, resource, { principal }) {
-      const changes = Object.fromEntries(['daily_cap', 'send_interval_seconds', 'campaign_size', 'total_cap'].filter((k) => input.changes?.[k] !== undefined).map((k) => [k, input.changes[k]]))
+      const changes = Object.fromEntries(['daily_cap', 'send_interval_seconds', 'campaign_size', 'total_cap', 'contact_window_start', 'contact_window_end'].filter((k) => input.changes?.[k] !== undefined).map((k) => [k, input.changes[k]]))
       return { campaign_id: resource.id, changes, ...base(input, principal) }
     },
     async policy({ resource, params }) {
       const status = low(resource.refs.row.status)
       if (['archived', 'completed', 'cancelled'].includes(status)) return deny('CAMPAIGN_CLOSED', { status })
       if (!Object.keys(params.changes).length) return deny('NOTHING_TO_ADJUST')
+      if (params.changes.contact_window_start !== undefined || params.changes.contact_window_end !== undefined) {
+        const v = contactWindowChange(params.changes, resource.refs.row)
+        if (!v.ok) return deny(v.code, { rule: 'contact_window_start / contact_window_end HH:MM within 08:00 to 21:00, start before end' })
+      }
       // a campaign size is the Composer's rule: all (no total_cap) or custom + total_cap, only on a draft / built campaign
       if (params.changes.campaign_size !== undefined || params.changes.total_cap !== undefined) {
         const z = campaignSizeChange(params.changes, resource.refs.row)

@@ -272,6 +272,7 @@ export const campaignCapabilities = [
       const refusedWhy = r?.ok === false ? {
         ...(clean(r?.code) ? { guard_code: clean(r.code).slice(0, 80) } : {}),
         ...(Array.isArray(r?.readiness?.blocker_codes) && r.readiness.blocker_codes.length ? { blocker_codes: r.readiness.blocker_codes.slice(0, 10).map((x) => clean(x).slice(0, 60)) } : {}),
+        ...(r?.readiness && typeof r.readiness === 'object' ? { readiness_state: clean(r.readiness.state).slice(0, 20) || null, launch_ready: n(r.readiness.launch_ready), warnings_count: Array.isArray(r.readiness.warnings) ? r.readiness.warnings.length : null } : {}),
       } : {}
       return { ok: r?.ok !== false, code: r?.ok === false ? clean(r?.error) || 'launch_refused' : null, ...refusedWhy, state: clean(r?.state) || null, mode: r?.mode || change.start.mode, scheduled_for: r?.scheduled_for || null, eligible: n(r?.eligible), inserted: n(r?.inserted), idempotent: Boolean(r?.idempotent), readback: { status: lower(back?.campaign?.status) || null } }
     },

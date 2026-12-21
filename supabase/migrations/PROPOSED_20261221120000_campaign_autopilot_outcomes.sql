@@ -14,7 +14,9 @@
 --   public.action_gateway_dw_autopilot_request   REPLACED (same signature, same registry row):
 --       + request_campaign_pause (campaigns.prepare_pause_approval): a campaign the lifecycle may pause, not paused
 --       + set_campaign_throughput accepts campaign_size ('all' | 'custom') and total_cap (1..100,000), the Composer's
---         rule (custom ⇔ total_cap), only for a draft / built campaign
+--         rule (custom ⇔ total_cap), only for a draft / built campaign; and contact_window_start / contact_window_end
+--         (HH:MM, 08:00 to 21:00: a campaign can reach 'built' without a window and its launch then blocks
+--         missing_send_window)
 --       + intended_change.retry_of_approval_id: a display key naming the ended request a re-filing retries (verified);
 --         the JS idempotency dedupes only against LIVE requests, so a failed / cancelled / refused one never blocks a retry
 --       + intended_change.bound_snapshot: a display key (an object; the runner trusts it only when it hashes to the
@@ -132,6 +134,10 @@ begin
           elsif k = 'campaign_size' then
             if jsonb_typeof(v) <> 'string' or (v #>> '{}') not in ('all', 'custom') then
               return action_gateway.finish_intent(i.intent_id, 'refused', 'THROUGHPUT_OUT_OF_BOUNDS', jsonb_build_object('field', k));
+            end if;
+          elsif k in ('contact_window_start', 'contact_window_end') then
+            if jsonb_typeof(v) <> 'string' or (v #>> '{}') !~ '^([01][0-9]|2[0-3]):[0-5][0-9]$' or (v #>> '{}') < '08:00' or (v #>> '{}') > '21:00' then
+              return action_gateway.finish_intent(i.intent_id, 'refused', 'WINDOW_OUTSIDE_POLICY', jsonb_build_object('field', k));
             end if;
           elsif k = 'total_cap' then
             if jsonb_typeof(v) <> 'number' or (v #>> '{}')::numeric <> trunc((v #>> '{}')::numeric) or (v #>> '{}')::numeric < 1 or (v #>> '{}')::numeric > 100000 then
@@ -386,6 +392,8 @@ as $fn$
                          else case when a.expires_at <= now() then 'EXPIRED' end end,
                'changed_fields', a.execution_result -> 'changed_fields',
                'decided_via', a.execution_result ->> 'decided_via',
+               'guard_code', a.execution_result ->> 'guard_code', 'blocker_codes', a.execution_result -> 'blocker_codes',
+               'launch_ready', a.execution_result -> 'launch_ready', 'readiness_state', a.execution_result ->> 'readiness_state',
                'agent_id', a.intended_change ->> 'agent_id',
                'created_at', a.created_at, 'expires_at', a.expires_at, 'decided_at', a.decided_at,
                'last_check', (select jsonb_build_object('outcome', au.outcome, 'code', au.code, 'at', au.at)

@@ -23,7 +23,7 @@ import { gwErr } from '../../errors.js'
 import { client, TEXT } from '../t2/_schema.js'
 import { cleanText, neverReviveCode, deny, allow } from '../t2/shared.js'
 import { AUTOPILOT_ACTIONS, AUTOPILOT_LOGIC, AUTOPILOT_REQUESTS, autopilotFacts, countedFromFacts } from './autopilot.js'
-import { ceilingOccupancy } from '../../../campaigns/campaign-autopilot-policy.js'
+import { ceilingOccupancy, launchRequestDefect } from '../../../campaigns/campaign-autopilot-policy.js'
 
 export const CAMPAIGN_DRAFT_WRITE = 'action_gateway_dw_campaign_draft'
 /** The Composer's strategies and their canonical stage codes (campaign-composer.js#COMPOSER_STRATEGIES; a unit test pins them). */
@@ -51,7 +51,7 @@ export const CREATE_DRAFT_SPEC = Object.freeze({
 export const GET_CAMPAIGN_SPEC = Object.freeze({
   name: 'get_campaign',
   title: 'Read a campaign',
-  description: 'One campaign\'s state now: campaign_id, name, status (draft until a human launches it), strategy, caps, pinned property count, and whether an agent drafted it through the gateway. The read-back after create_campaign_draft. campaign.autopilot: the outcome of every recent autopilot request on this campaign (request_campaign_launch, set_campaign_throughput, build_campaign_targets, request_campaign_pause): state (pending / executed / failed / refused_drift / cancelled / expired), code, the changed fields of a drift, the last policy check, and the daily-ceiling occupancy (which campaigns hold it, their caps, the room left).',
+  description: 'One campaign\'s state now: campaign_id, name, status (draft until a human launches it), strategy, caps, pinned property count, and whether an agent drafted it through the gateway. The read-back after create_campaign_draft. campaign.readiness: what a launch needs that the row already shows (known_blockers: DAILY_CAP_REQUIRED, STRATEGY_MISSING, CAMPAIGN_SIZE_REQUIRED, SEND_WINDOW_REQUIRED), the plan (window, interval, caps, size), and the last launch attempt\'s readiness (blocker codes, guard code, launch_ready, the count expected_eligible is compared to). campaign.autopilot: the outcome of every recent autopilot request on this campaign (request_campaign_launch, set_campaign_throughput, build_campaign_targets, request_campaign_pause): state (pending / executed / failed / refused_drift / cancelled / expired), code, the changed fields of a drift, the last policy check, and the daily-ceiling occupancy (which campaigns hold it, their caps, the room left).',
   capability: 'campaigns.read', tier: TIERS.T1, scope: null, resource: 'campaign',
   input: obj({ campaign_id: UUID }, ['campaign_id']),
   limits: { per_min: 60 },
@@ -148,7 +148,7 @@ export const CAMPAIGN_LOGIC = Object.freeze({
       // list without LeadCommand returning property ids), and how many of them may NOT be contacted right now
       const pinned = pinnedIdsOf(row).map(String)
       const now = await ineligiblePins(pinned, [], reads)
-      return { resource_type: 'campaign', campaign: { ...campaignView(row), audience: { pinned_properties: pinned.length, digest: audienceDigest(pinned), ineligible_now: now.count, ineligible_reasons: now.reasons }, autopilot: autopilotView(await autopilotFacts(services, row.id), row) } }
+      return { resource_type: 'campaign', campaign: { ...campaignView(row), audience: { pinned_properties: pinned.length, digest: audienceDigest(pinned), ineligible_now: now.count, ineligible_reasons: now.reasons }, ...(await (async () => { const facts = await autopilotFacts(services, row.id); return { autopilot: autopilotView(facts, row), readiness: readinessView(row, facts) } })()) } }
     },
   },
 })
@@ -168,6 +168,9 @@ export function autopilotView(facts, row) {
     code: r.code || null,
     changed_fields: Array.isArray(r.changed_fields) ? r.changed_fields : null,
     decided_via: r.decided_via || null,
+    guard_code: r.guard_code || null,
+    blocker_codes: Array.isArray(r.blocker_codes) ? r.blocker_codes : null,
+    launch_ready: r.launch_ready ?? null,
     requested_by_agent: r.agent_id || null,
     created_at: r.created_at || null,
     expires_at: r.expires_at || null,
@@ -184,6 +187,26 @@ export function autopilotView(facts, row) {
     last_outcome: requests.find((r) => r.state !== 'pending' && r.state !== 'executing') || null,
     requests,
     ceiling: occ ? { ceiling: occ.ceiling, used: occ.used, room: occ.room, this_campaign_daily_cap: occ.this_campaign_daily_cap, this_campaign_fits: occ.fits, occupied_by: occ.occupied_by } : null,
+  }
+}
+
+const hhmm = (v) => (v === null || v === undefined || v === '' ? null : String(v).slice(0, 5))
+/**
+ * What the agent can know about launch readiness (lc-drift-1221). The full readiness (suppression, templates, sender
+ * coverage, launch_ready) is computed by the Composer launch itself, on the freshly built audience; the gateway reads
+ * what the row shows now and the LAST launch attempt's readiness (from the outcomes read), never a stale guess.
+ */
+export function readinessView(row, facts) {
+  const md = row?.metadata && typeof row.metadata === 'object' ? row.metadata : {}
+  const defect = launchRequestDefect(row)
+  const lastLaunch = (Array.isArray(facts?.requests) ? facts.requests : []).find((r) => r?.capability_id === AUTOPILOT_REQUESTS.request_campaign_launch.capability_id && r.state !== 'pending' && r.state !== 'executing') || null
+  return {
+    known_blockers: defect ? defect.defects : [],
+    fix: defect ? defect.fix : null,
+    plan: { contact_window: { start: hhmm(row?.contact_window_start), end: hhmm(row?.contact_window_end) }, send_interval_seconds: n(row?.send_interval_seconds), daily_cap: n(row?.daily_cap), total_cap: n(row?.total_cap), campaign_size: md.composer_campaign_size || null },
+    last_launch_check: lastLaunch ? { approval_id: lastLaunch.approval_id, state: lastLaunch.state, code: lastLaunch.code || null, guard_code: lastLaunch.guard_code || null, blocker_codes: Array.isArray(lastLaunch.blocker_codes) ? lastLaunch.blocker_codes : [], readiness_state: lastLaunch.readiness_state || null, launch_ready: lastLaunch.launch_ready ?? null, at: lastLaunch.decided_at || null } : null,
+    launch_ready: lastLaunch?.launch_ready ?? null,
+    computed: 'the full readiness is computed by the launch on the freshly built audience; known_blockers are what the campaign row shows now',
   }
 }
 

@@ -131,7 +131,13 @@ async function judgeInner({ approval, origin, policy, controls, store, db, capSt
 
   if (cap === AUTOPILOT_CAPABILITIES.launch) {
     if (!LAUNCHABLE_STATUSES.includes(status)) return { ok: false, code: 'CAMPAIGN_NOT_LAUNCHABLE', checks }
-    // what the requester must supply first (cap, strategy, size): the Composer launch would refuse it anyway
+    // a scheduled ('at') launch is activated later by the scheduled worker WITHOUT the launch authority or the live flags
+    // (auto_queue is set on the 'now' path only: the queue plan blocks auto_queue_disabled_without_operator_action at the
+    // due time), so the policy never approves one; the requester asks for 'now' when it should begin
+    const startMode = low(approval.intended_change?.start?.mode)
+    checks.push({ check: 'start_now', ok: startMode === 'now', detail: startMode || null })
+    if (startMode !== 'now') return { ok: false, code: 'START_AT_NOT_SUPPORTED', checks }
+    // what the requester must supply first (cap, strategy, size, window): the Composer launch would refuse it anyway
     const defect = launchRequestDefect(campaign)
     checks.push({ check: 'launch_request_complete', ok: !defect, ...(defect ? { detail: defect.defects } : {}) })
     if (defect) return { ok: false, code: defect.code, checks }
@@ -180,6 +186,7 @@ async function judgeInner({ approval, origin, policy, controls, store, db, capSt
     if (clamp.send_interval_seconds !== undefined) throughput.send_interval_seconds = clamp.send_interval_seconds
     if (clamp.campaign_size !== undefined) throughput.campaign_size = clamp.campaign_size
     if (clamp.total_cap !== undefined) throughput.total_cap = clamp.total_cap
+    for (const k of ['contact_window_start', 'contact_window_end']) if (clamp[k] !== undefined) throughput[k] = clamp[k]
     return { ok: true, code: null, checks, ctx_extra: { autopilot: Object.freeze({ authority, throughput: Object.freeze(throughput), clamped: clamp.clamped, reasons: clamp.reasons }) } }
   }
   if (cap === AUTOPILOT_CAPABILITIES.pause) {
