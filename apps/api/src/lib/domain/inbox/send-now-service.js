@@ -3,6 +3,7 @@
 // Validates required fields, resolves from_phone_number, and creates
 // properly structured send_queue rows.
 
+import { recordManualSendForAgent } from "@/lib/domain/inbox/agent-thread-context.js";
 import crypto from "node:crypto";
 
 import { child } from "@/lib/logging/logger.js";
@@ -2955,6 +2956,13 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
     ) || null;
 
   if (bookkeeping_result?.sent) {
+    // founder F5 2026-12-21: a person's manual send on a thread an AGNTEI agent holds is an event the agent reads
+    // (manual_send on the agents' feed). Never a gate: no confirmation, no block; a failure is ignored.
+    await (deps.recordManualSendForAgent || recordManualSendForAgent)(supabase, {
+      threadKey: clean(manual_input.thread_key) || clean(input.thread_key), threadId: clean(input.thread_id) || null, queueRowId: queue_row_id,
+      messageBody: manual_input.message_body || input.message_body || "", operatorId: clean(deps.operator?.user_id || deps.operator?.id) || null,
+      messageType: clean(manual_input.message_type) || "manual_reply",
+    }).catch(() => null);
     return {
       ok: true,
       status: 200,

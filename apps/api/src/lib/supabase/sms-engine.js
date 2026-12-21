@@ -1,3 +1,4 @@
+import { readAgentHolder, AGENT_OWNED_DEFERRED_COLUMNS } from "@/lib/domain/lead-state/agent-owned-thread.js";
 import crypto from "node:crypto";
 import { stampOutboundQuestionKind } from "@/lib/domain/queue/outbound-question-kind.js";
 import { reconcileProviderCallback } from "@/lib/domain/communications/reconcile-provider-callback.js";
@@ -6149,6 +6150,18 @@ export async function upsertInboxThreadState(payload, deps = {}) {
     } else if (insert_payload.is_suppressed === false) {
       // Omit explicit false so a missing prior-true race cannot invent a clear.
       delete insert_payload.is_suppressed;
+    }
+  }
+
+  // founder 2026-12-20 (offer pipeline): a generic projection never clears an AGNTEI agent's thread state (stage, status,
+  // next action, automation state, disposition): the agent's record (apply_record_change) and the decision spine are
+  // the writers there. A suppression (is_suppressed true) keeps the full projection: contact protections always land.
+  if (prior && !(payload.__fragment_safe || payload.__decision_fields_deferred) && insert_payload.is_suppressed !== true && payload.disposition !== "wrong_number" && payload.disposition !== "wrong_person") {
+    const holder = await (deps.readAgentHolder || readAgentHolder)(supabase, thread_key).catch(() => ({ held: true, unreadable: true }));
+    if (holder?.held) {
+      for (const k of AGENT_OWNED_DEFERRED_COLUMNS) delete insert_payload[k];
+      if (prior.is_suppressed === true) insert_payload.is_suppressed = true;
+      else if (insert_payload.is_suppressed === false) delete insert_payload.is_suppressed;
     }
   }
 

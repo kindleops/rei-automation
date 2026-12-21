@@ -8,6 +8,7 @@ import { loadContextWithFallback } from "@/lib/domain/context/load-context-with-
 import { createBrain } from "@/lib/domain/context/resolve-brain.js";
 import { classify } from "@/lib/domain/classification/classify.js";
 import { syncClassifiedInboxThreadState } from "@/lib/supabase/sms-engine.js";
+import { agentOwnedReviewFields } from "@/lib/domain/lead-state/agent-owned-thread.js";
 import { resolveRoute } from "@/lib/domain/routing/resolve-route.js";
 import { normalizeInboundTextgridPhone } from "@/lib/providers/textgrid.js";
 import { resolveCanonicalInboundThreadKey } from "@/lib/domain/inbox/resolve-canonical-inbound-thread.js";
@@ -2952,9 +2953,16 @@ async function handleTextgridInboundWebhookCore(payload = {}, opts = {}) {
             discord_card_error,
           });
         }
-        const intelligence_patch = buildIntelligenceMessageEventPatch(
+        // founder 2026-12-20 (offer pipeline): on a thread an AGNTEI agent holds, the inbound is the agent's to answer:
+        // never a human-review item (human_review_required / needs_human_review / mark_human_review); the engine's
+        // decision stays recorded as evidence (agent-owned-thread.js)
+        const agent_owned_thread = seller_orchestration?.agent_owned || null;
+        const base_intelligence_patch = buildIntelligenceMessageEventPatch(
           seller_stage_reply?.intelligence_snapshot || intelligence_snapshot
         );
+        const intelligence_patch = agent_owned_thread
+          ? agentOwnedReviewFields({ ...base_intelligence_patch, automation_decision: base_intelligence_patch.automation_decision || automation_decision }, { agent_id: agent_owned_thread.agent_id })
+          : base_intelligence_patch;
         const authoritative_intent =
           intelligence_patch.detected_intent ||
           seller_stage_reply?.plan?.inbound_intent ||
