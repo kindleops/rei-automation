@@ -48,6 +48,8 @@ test('matrix: the first capabilities, typed + versioned, with tier, side effect 
     // the campaign autopilot (2026-12-19): filed only by the gateway; decided by the owner's policy or a named operator
     'campaigns.prepare_build_targets_approval': ['internal_write', 'requires_explicit_approval'],
     'campaigns.prepare_throughput_approval': ['internal_write', 'requires_explicit_approval'],
+    // lc-drift-1221: retire a campaign that is not sending (request_campaign_pause), same decide path
+    'campaigns.prepare_pause_approval': ['internal_write', 'requires_explicit_approval'],
     'inbox.find_conversations': ['read', 'autonomous_internal'],
     'inbox.read_thread': ['read', 'autonomous_internal'],
     'inbox.prepare_reply': ['outbound_prepare', 'requires_explicit_approval'],
@@ -546,7 +548,7 @@ test('routes: gate 404 → ops auth → verified named user → rate limit → m
   assert.equal((await handleActionsCatalog(req('/a', { headers: { authorization: 'Bearer bad' } }), opts)).status, 401)
   assert.equal((await handleActionsCatalog(req('/a'), { ...opts, limiter: { check: () => ({ ok: false, code: 'RATE_LIMITED', retry_after_s: 5 }) } })).status, 429)
   const cat = await (await handleActionsCatalog(req('/a'), opts)).json()
-  assert.equal(cat.capabilities.length, 21) // 13 + D1 + the five Action Gateway T2 human-request capabilities (temperature added in fde1f0b9) + the autopilot's build / throughput
+  assert.equal(cat.capabilities.length, 22) // 13 + D1 + the five Action Gateway T2 human-request capabilities (temperature added in fde1f0b9) + the autopilot's build / throughput + the autopilot's pause (lc-drift-1221)
   const inv1 = await handleActionsInvoke(req('/a/invoke', { method: 'POST', body: JSON.stringify({ capability_id: 'campaigns.prepare_launch_approval', input: { campaign_id: CAMPAIGN_ID, start: 'now' } }) }), opts)
   const out = await inv1.json()
   assert.equal(out.status, 'approval_pending')

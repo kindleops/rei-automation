@@ -22,7 +22,8 @@ import { TIERS } from '../../constants.js'
 import { gwErr } from '../../errors.js'
 import { client, TEXT } from '../t2/_schema.js'
 import { cleanText, neverReviveCode, deny, allow } from '../t2/shared.js'
-import { AUTOPILOT_ACTIONS, AUTOPILOT_LOGIC } from './autopilot.js'
+import { AUTOPILOT_ACTIONS, AUTOPILOT_LOGIC, AUTOPILOT_REQUESTS, autopilotFacts, countedFromFacts } from './autopilot.js'
+import { ceilingOccupancy } from '../../../campaigns/campaign-autopilot-policy.js'
 
 export const CAMPAIGN_DRAFT_WRITE = 'action_gateway_dw_campaign_draft'
 /** The Composer's strategies and their canonical stage codes (campaign-composer.js#COMPOSER_STRATEGIES; a unit test pins them). */
@@ -50,7 +51,7 @@ export const CREATE_DRAFT_SPEC = Object.freeze({
 export const GET_CAMPAIGN_SPEC = Object.freeze({
   name: 'get_campaign',
   title: 'Read a campaign',
-  description: 'One campaign\'s state now: campaign_id, name, status (draft until a human launches it), strategy, caps, pinned property count, and whether an agent drafted it through the gateway. The read-back after create_campaign_draft.',
+  description: 'One campaign\'s state now: campaign_id, name, status (draft until a human launches it), strategy, caps, pinned property count, and whether an agent drafted it through the gateway. The read-back after create_campaign_draft. campaign.autopilot: the outcome of every recent autopilot request on this campaign (request_campaign_launch, set_campaign_throughput, build_campaign_targets, request_campaign_pause): state (pending / executed / failed / refused_drift / cancelled / expired), code, the changed fields of a drift, the last policy check, and the daily-ceiling occupancy (which campaigns hold it, their caps, the room left).',
   capability: 'campaigns.read', tier: TIERS.T1, scope: null, resource: 'campaign',
   input: obj({ campaign_id: UUID }, ['campaign_id']),
   limits: { per_min: 60 },
@@ -139,7 +140,7 @@ export const CAMPAIGN_LOGIC = Object.freeze({
     },
   },
   get_campaign: {
-    async read({ input, reads, coverResource }) {
+    async read({ input, reads, services, coverResource }) {
       const row = await reads.campaign(input.campaign_id)
       if (!row) throw gwErr('not_found', 'CAMPAIGN_NOT_FOUND', 'no campaign with this id')
       coverResource({ type: 'campaign', id: String(row.id), refs: { market: row.market || null } })
@@ -147,10 +148,44 @@ export const CAMPAIGN_LOGIC = Object.freeze({
       // list without LeadCommand returning property ids), and how many of them may NOT be contacted right now
       const pinned = pinnedIdsOf(row).map(String)
       const now = await ineligiblePins(pinned, [], reads)
-      return { resource_type: 'campaign', campaign: { ...campaignView(row), audience: { pinned_properties: pinned.length, digest: audienceDigest(pinned), ineligible_now: now.count, ineligible_reasons: now.reasons } } }
+      return { resource_type: 'campaign', campaign: { ...campaignView(row), audience: { pinned_properties: pinned.length, digest: audienceDigest(pinned), ineligible_now: now.count, ineligible_reasons: now.reasons }, autopilot: autopilotView(await autopilotFacts(services, row.id), row) } }
     },
   },
 })
+
+const ACTION_OF_CAP = Object.freeze(Object.fromEntries(Object.entries(AUTOPILOT_REQUESTS).map(([action, c]) => [c.capability_id, action])))
+/**
+ * The requester's view of its autopilot requests on this campaign (lc-drift-1221): every recent request's final (or
+ * current) state and code, the fields a drift changed, the last policy check (why a pending one waits), and the ceiling
+ * occupancy. available: false when the outcomes read is not applied (PROPOSED_20261221120000).
+ */
+export function autopilotView(facts, row) {
+  if (!facts) return { available: false, code: 'AUTOPILOT_OUTCOMES_NOT_AVAILABLE' }
+  const requests = (Array.isArray(facts.requests) ? facts.requests : []).slice(0, 10).map((r) => ({
+    approval_id: r.approval_id || null,
+    action: ACTION_OF_CAP[r.capability_id] || null,
+    state: r.state || null,
+    code: r.code || null,
+    changed_fields: Array.isArray(r.changed_fields) ? r.changed_fields : null,
+    decided_via: r.decided_via || null,
+    requested_by_agent: r.agent_id || null,
+    created_at: r.created_at || null,
+    expires_at: r.expires_at || null,
+    decided_at: r.decided_at || null,
+    last_check: r.last_check && typeof r.last_check === 'object' ? { outcome: r.last_check.outcome || null, code: r.last_check.code || null, at: r.last_check.at || null } : null,
+    waiting_on: r.state === 'pending' ? (r.last_check?.outcome === 'human_required' ? 'named_operator' : r.last_check?.outcome === 'skipped_stop' ? 'emergency_stop_cleared' : 'autopilot_next_run') : null,
+  }))
+  const pol = facts.policy && typeof facts.policy === 'object' ? facts.policy : null
+  const occ = pol?.active === true ? ceilingOccupancy(pol, countedFromFacts(facts), row) : null
+  return {
+    available: true,
+    policy_in_force: pol?.active === true,
+    pending: requests.filter((r) => r.state === 'pending' || r.state === 'executing').map((r) => ({ approval_id: r.approval_id, action: r.action, state: r.state, waiting_on: r.waiting_on })),
+    last_outcome: requests.find((r) => r.state !== 'pending' && r.state !== 'executing') || null,
+    requests,
+    ceiling: occ ? { ceiling: occ.ceiling, used: occ.used, room: occ.room, this_campaign_daily_cap: occ.this_campaign_daily_cap, this_campaign_fits: occ.fits, occupied_by: occ.occupied_by } : null,
+  }
+}
 
 /** sha256 over the sorted, de-duplicated property ids joined by newlines: the audience's identity without the ids. */
 export function audienceDigest(ids) {

@@ -215,8 +215,8 @@ test('the Workforce tools bind the employee to the agent\'s own credential: refu
 
 test('campaign drafts: T1 internal write of the ONE draft writer; closed schema; draft-only params; validation refusals; no launch / schedule / send path anywhere in the catalog', async () => {
   const c = createActionCatalog()
-  // + the campaign autopilot's four REQUEST actions (founder 2026-12-19; actions/campaigns/autopilot.js)
-  assert.deepEqual([...CAMPAIGN_TOOLS].sort(), ['build_campaign_targets', 'create_campaign_draft', 'get_campaign', 'request_campaign_auto_enqueue', 'request_campaign_launch', 'set_campaign_throughput'])
+  // + the campaign autopilot's REQUEST actions (founder 2026-12-19; + request_campaign_pause, lc-drift-1221; actions/campaigns/autopilot.js)
+  assert.deepEqual([...CAMPAIGN_TOOLS].sort(), ['build_campaign_targets', 'create_campaign_draft', 'get_campaign', 'request_campaign_auto_enqueue', 'request_campaign_launch', 'request_campaign_pause', 'set_campaign_throughput'])
   const d = c.get('create_campaign_draft')
   assert.deepEqual([d.tier, d.capability, d.executor.kind, d.executor.fn, d.reversible ?? null, d.standing_reply ?? null], [1, 'campaigns.create_draft', 'domain_write', 'action_gateway_dw_campaign_draft', null, null])
   assert.equal(d, c.get(CREATE_DRAFT_SPEC.name))

@@ -15,6 +15,7 @@ import { dispositionRuleVerdict } from '../../../domain/action-gateway/actions/t
 import { temperatureRuleVerdict } from '../../../domain/action-gateway/actions/t2/update-lead-temperature.js'
 import { planAdjustmentVerdict } from '../../../domain/action-gateway/actions/t2/adjust-campaign-plan.js'
 import { BUILDABLE } from '../../../domain/action-gateway/actions/campaigns/autopilot.js'
+import { campaignSizeChange } from '../../../domain/campaigns/campaign-autopilot-policy.js'
 
 const gatewayOnly = async () => ({ ok: false, code: 'FILED_BY_ACTION_GATEWAY_ONLY' })
 const fromAgent = (change) => AGENT_SOURCE_RE.test(String(change?.source || ''))
@@ -208,7 +209,7 @@ export const actionGatewayRequestCapabilities = [
     id: 'campaigns.prepare_throughput_approval',
     domain: 'campaigns',
     title: 'Set a campaign\'s throughput (agent request)',
-    description: 'A decision on an agent\'s request to set ONE campaign\'s daily_cap and / or send_interval_seconds. Approving writes exactly those fields through the campaign editor\'s validation (under the owner\'s autopilot policy the cap is the policy-clamped value).',
+    description: 'A decision on an agent\'s request to set ONE campaign\'s daily_cap and / or send_interval_seconds, and a draft / built campaign\'s size (all, or custom with total_cap). Approving writes exactly those fields through the campaign editor\'s validation (under the owner\'s autopilot policy the cap is the policy-clamped value).',
     input_schema: obj({ campaign_id: UUID }, ['campaign_id']),
     side_effect: 'internal_write',
     approval_class: 'campaign_launch',
@@ -232,10 +233,44 @@ export const actionGatewayRequestCapabilities = [
         if (!Number.isInteger(values.send_interval_seconds) || values.send_interval_seconds < 15 || values.send_interval_seconds > 3600) return refused('THROUGHPUT_OUT_OF_BOUNDS')
         patch.send_interval_seconds = values.send_interval_seconds
       }
+      // the campaign size (lc-drift-1221): the Composer's own payload rule (all ⇒ no total cap; custom ⇒ total_cap), written
+      // through the same editor merge the Composer uses, only while the Composer edits the campaign (draft / built)
+      let size = null
+      if (values.campaign_size !== undefined || values.total_cap !== undefined) {
+        const z = campaignSizeChange(values, row)
+        if (!z.ok) return refused(z.code)
+        const { composerCampaignPayload } = await import('../../../domain/campaigns/campaign-composer.js')
+        const sp = composerCampaignPayload({ campaign_size: z.campaign_size, ...(z.total_cap !== undefined ? { total_cap: z.total_cap } : {}) }, { isUpdate: true })
+        Object.assign(patch, sp)
+        size = z
+      }
       if (!Object.keys(patch).length) return refused('NOTHING_TO_ADJUST')
       const beforeCap = row.daily_cap === null || row.daily_cap === undefined ? null : Number(row.daily_cap)
       const r = await ctx.services.campaigns.update(change.campaign_id, patch)
-      return { ok: r?.ok === true, code: r?.ok ? 'CAMPAIGN_THROUGHPUT_SET' : String(r?.error || 'UPDATE_REFUSED').slice(0, 80), daily_cap: patch.daily_cap ?? null, send_interval_seconds: patch.send_interval_seconds ?? null, before_daily_cap: beforeCap, clamped: Boolean(ctx.autopilot?.clamped) }
+      return { ok: r?.ok === true, code: r?.ok ? 'CAMPAIGN_THROUGHPUT_SET' : String(r?.error || 'UPDATE_REFUSED').slice(0, 80), daily_cap: patch.daily_cap ?? null, send_interval_seconds: patch.send_interval_seconds ?? null, before_daily_cap: beforeCap, clamped: Boolean(ctx.autopilot?.clamped),
+        ...(size ? { campaign_size: size.campaign_size, total_cap: size.total_cap ?? null } : {}) }
+    },
+    audit: (input) => ({ campaign_id: input?.campaign_id || null }),
+  }),
+  base({
+    id: 'campaigns.prepare_pause_approval',
+    domain: 'campaigns',
+    title: 'Pause a campaign that is not sending (agent request)',
+    description: 'A decision on an agent\'s request to pause (retire) ONE campaign that is not sending, freeing the daily ceiling it holds. Approving runs the campaign lifecycle pause (public.campaign_transition_status). Under the owner\'s autopilot policy only a campaign that is not excluded and not sending; a named operator may approve any pausable one.',
+    input_schema: obj({ campaign_id: UUID }, ['campaign_id']),
+    side_effect: 'internal_write',
+    approval_class: 'campaign_launch',
+    touches: ['campaign_lifecycle'],
+    wraps: { service: 'campaigns/campaign-automation-service#applyCampaignLifecycleAction(pause) → public.campaign_transition_status', module: 'apps/api/src/lib/domain/campaigns/campaign-automation-service.js' },
+    compensation: { kind: 'resume_campaign', note: 'A paused campaign is resumed by a human (request_campaign_resume / Campaign Command); nothing is sent while paused.' },
+    idempotency: (input) => hashCanonical({ c: input.campaign_id, a: 'pause' }),
+    async snapshot(target, ctx) { return campaignSnapshot(await ctx.services.campaigns.row(target.campaign_id), target.campaign_id) },
+    async executeApproved(change, ctx) {
+      if (!fromAgent(change)) return refused('SOURCE_NOT_AN_AGENT')
+      const row = await ctx.services.campaigns.row(change.campaign_id)
+      if (!row) return refused('CAMPAIGN_NOT_FOUND')
+      const r = await ctx.services.campaigns.lifecycle(change.campaign_id, { action: 'pause', reason: `${ctx.autopilot ? 'campaign_autopilot_policy' : 'agent_request_approved'}:retire:${ctx.approval_id}` })
+      return { ok: r?.ok === true, code: r?.ok ? 'CAMPAIGN_PAUSED' : String(r?.code || r?.error || 'PAUSE_REFUSED').slice(0, 80), state: r?.to || r?.state || null }
     },
     audit: (input) => ({ campaign_id: input?.campaign_id || null }),
   }),

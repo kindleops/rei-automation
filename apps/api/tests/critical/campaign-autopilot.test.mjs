@@ -29,9 +29,14 @@ import { AUTOPILOT_ACTIONS, AUTOPILOT_LOGIC, AUTOPILOT_REQUESTS } from '../../sr
 import { ACTIONS } from '../../src/lib/domain/action-gateway/catalog.js'
 import { classifyProhibited } from '../../src/lib/agent/tools/prohibited.js'
 import { hashCanonical } from '../../src/lib/agent/runtime/canonical.js'
+import { blockingRequest, ceilingOccupancy, launchRequestDefect, REQUESTER_FIXABLE } from '../../src/lib/domain/campaigns/campaign-autopilot-policy.js'
+import { autopilotView } from '../../src/lib/domain/action-gateway/actions/campaigns/index.js'
+import { boundSnapshotOf, changedFields } from '../../src/lib/agent/capabilities/approvals.js'
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..')
 const SQL = fs.readFileSync(path.join(REPO, 'supabase/migrations/PROPOSED_20261219120000_campaign_autopilot.sql'), 'utf8')
+const OUTCOMES_SQL = fs.readFileSync(path.join(REPO, 'supabase/migrations/PROPOSED_20261221120000_campaign_autopilot_outcomes.sql'), 'utf8')
+const OUTCOMES_ROLLBACK = fs.readFileSync(path.join(REPO, 'supabase/migrations/PROPOSED_20261221120000_campaign_autopilot_outcomes_rollback.sql'), 'utf8')
 const ORG = '00000000-0000-4000-8000-00000000a001'
 const OWNER = 'a2ee0ffe-6f27-475b-a795-ee617c9472c6'
 const OPERATOR = '11111111-2222-4333-8444-555555555555'
@@ -59,14 +64,14 @@ function policyRow(over = {}) {
     expires_at: new Date(T0 + 30 * 86_400_000).toISOString(), granted_by: OWNER, created_at: new Date(T0 - 3600_000).toISOString(), ...over }
 }
 
-function world({ policy = policyRow(), controls = { ...STOPS_CLEAR }, launch = null, targets = {}, auditFails = false } = {}) {
+function world({ policy = policyRow(), controls = { ...STOPS_CLEAR }, launch = null, targets = {}, auditFails = false, outcomes = false, sending = {} } = {}) {
   let t = T0
   const now = () => t
   const rows = campaigns()
   const audit = []
   const calls = { launch: [], update: [], build: [], system: [] }
   const capStore = createMemoryCapabilityStore({ members: [{ org_id: ORG, user_id: OWNER, role: 'owner' }, { org_id: ORG, user_id: OPERATOR, role: 'operator' }, { org_id: ORG, user_id: AUTOPILOT_ACTOR_ID, role: 'operator' }], now: () => t })
-  const state = { policy, controls, lease: null, auditFails }
+  const state = { policy, controls, lease: null, auditFails, outcomes }
   const origins = new Map() // approval_id → the filing intent (stands in for public.campaign_autopilot_request_origin)
   const store = {
     loadLatestPolicy: async () => state.policy,
@@ -80,6 +85,8 @@ function world({ policy = policyRow(), controls = { ...STOPS_CLEAR }, launch = n
     syncGrants: async (_db, org) => { state.syncs = [...(state.syncs || []), org]; return { ok: true, revoked: ['agt_cyrus:campaigns.request_launch'] } },
     releaseLease: async (_db, holder) => { if (state.lease === holder) state.lease = null },
     requestOrigin: async (_db, id) => origins.get(id) || null,
+    // lc-drift-1221: the retire path's facts (default: not sending)
+    sendingFacts: async (_db, id) => (rows.get(id) ? { auto_send_enabled: false, queued: 0, sent_24h: 0, ...(sending[id] || {}) } : null),
   }
   const services = {
     campaigns: {
@@ -95,7 +102,8 @@ function world({ policy = policyRow(), controls = { ...STOPS_CLEAR }, launch = n
       },
       lifecycle: async (id, input) => { calls.lifecycle = [...(calls.lifecycle || []), { id, ...input }]; if (state.pauseFails) return { ok: false, error: 'lifecycle_down' }; if (input.action === 'pause') rows.get(id).status = 'paused'; return { ok: true, to: rows.get(id).status } },
 
-      update: async (id, patch) => { calls.update.push({ id, patch }); if (state.updateFails) return { ok: false, error: 'down' }; Object.assign(rows.get(id), patch); return { ok: true } },
+      // (the editor merges metadata keys, as campaign-automation-service#updateCampaign does)
+      update: async (id, patch) => { calls.update.push({ id, patch }); if (state.updateFails) return { ok: false, error: 'down' }; const { metadata, campaign_size: _s, ...cols } = patch; Object.assign(rows.get(id), cols); if (metadata) rows.get(id).metadata = { ...rows.get(id).metadata, ...metadata }; return { ok: true } },
       buildTargets: async (id, input) => { calls.build.push({ id, input }); return { ok: true, built_count: 350, preview: { ready_to_queue: 350 } } },
     },
     alerts: { critical: async (payload) => { calls.alerts = [...(calls.alerts || []), payload] } },
@@ -104,16 +112,48 @@ function world({ policy = policyRow(), controls = { ...STOPS_CLEAR }, launch = n
   const setSystemValues = async (pairs, opts) => { calls.system.push({ pairs, opts }); Object.assign(state.controls, pairs); return { ok: true, blocked_keys: [] } }
 
   /** The gateway side: the action's JS executor builds the request; this stands in for the SQL writer (same base check). */
-  async function agentFiles(action, input, { agent = 'agt_cyrus' } = {}) {
+  /** Stands in for public.action_gateway_autopilot_facts (the outcomes link), from the same in-memory state. */
+  async function facts(campaignId) {
+    const all = await capStore.listApprovals(ORG, { capability_ids: [...Object.values(AUTOPILOT_CAPABILITIES)], limit: 200 })
+    const pol = state.policy
+    return {
+      ok: true, version: 2,
+      policy: pol ? { active: pol.enabled === true && Date.parse(pol.expires_at) > t, daily_ceiling: pol.daily_ceiling, max_daily_step_up: pol.max_daily_step_up, expires_at: pol.expires_at } : null,
+      campaigns: [...rows.values()].filter((c) => c.auto_queue_enabled === true && !['draft', 'built', 'paused', 'completed', 'archived', 'cancelled', 'failed'].includes(c.status))
+        .map((c) => ({ id: c.id, name: c.name, status: c.status, daily_cap: c.daily_cap ?? null, auto_queue_enabled: true, auto_send_enabled: c.auto_send_enabled ?? null, emergency_stop: Boolean(c.emergency_stop_at),
+          production_launch: Boolean(c.metadata?.production_launch), live_queue_history: c.live_queue_history !== false })),
+      requests: all.filter((a) => a.target?.campaign_id === campaignId).slice(0, 10).map((a) => {
+        const last = audit.filter((r) => r.approval_id === a.approval_id).at(-1)
+        const st = a.state === 'pending' && Date.parse(a.expires_at) <= t ? 'expired' : a.state
+        const er = a.execution_result || {}
+        return { approval_id: a.approval_id, capability_id: a.capability_id, state: st, agent_id: a.intended_change?.agent_id || null, created_at: a.created_at, expires_at: a.expires_at, decided_at: a.decided_at,
+          code: { executed: er.code ?? null, failed: er.code || er.error || 'FAILED', refused_drift: er.refused || 'STATE_DRIFTED', cancelled: er.refused || 'CANCELLED', expired: 'EXPIRED' }[st] ?? null,
+          changed_fields: er.changed_fields ?? null, decided_via: er.decided_via ?? null, last_check: last ? { outcome: last.outcome, code: last.code, at: last.at } : null }
+      }),
+    }
+  }
+
+  async function agentFiles(action, input, { agent = 'agt_cyrus', skipPolicy = false } = {}) {
     const logic = AUTOPILOT_LOGIC[action]
-    const t2 = { campaign: async (id) => (rows.get(id) ? structuredClone(rows.get(id)) : null) }
+    const outcomes = state.outcomes // the outcomes link applied (it can be applied mid-test: w.state.outcomes = true)
+    const t2 = { campaign: async (id) => (rows.get(id) ? structuredClone(rows.get(id)) : null), ...(outcomes ? { autopilotFacts: facts } : {}) }
     const resource = await logic.resolve(input, { services: { t2 } })
     const params = JSON.parse(JSON.stringify(logic.params(input, resource, { principal: { agent_id: agent } })))
-    const pol = await logic.policy({ input, resource, params })
-    if (pol.decision !== 'allow') return { refused: pol.code }
+    const pol = await logic.policy({ input, resource, params, services: { t2 } })
+    // skipPolicy: a request filed by the gateway BEFORE its up-front refusals existed (the incident's own approvals)
+    if (pol.decision !== 'allow' && !skipPolicy) return { refused: pol.code, evidence: pol.evidence }
     let filed = null
+    let writerRefused = null
     t2.autopilotRequest = async (intentId, token, request) => {
-      sqlWriterMirror(action, params, agent, request)
+      sqlWriterMirror(action, params, agent, request, { outcomes })
+      // the outcomes writer's serialization (one autopilot-decidable request per campaign)
+      if (outcomes && request.target.campaign_id) {
+        const live = (await capStore.listApprovals(ORG, { capability_ids: [...Object.values(AUTOPILOT_CAPABILITIES)], limit: 200 }))
+          .filter((a) => a.target?.campaign_id === request.target.campaign_id && (a.state === 'executing' || (a.state === 'pending' && Date.parse(a.expires_at) > t)) && a.idempotency_key !== request.idempotency_key
+            && !audit.some((r) => r.approval_id === a.approval_id && r.outcome === 'human_required'))
+          .sort((x, y) => x.created_at.localeCompare(y.created_at))[0]
+        if (live) { writerRefused = { refused: live.capability_id === AUTOPILOT_CAPABILITIES.launch ? 'LAUNCH_PENDING' : 'CAMPAIGN_CHANGE_PENDING', approval_id: live.approval_id }; return { status: 'refused', code: writerRefused.refused } }
+      }
       const row = { approval_id: `apr_${hashCanonical({ intentId }).slice(0, 8)}-0000-4000-8000-${hashCanonical({ intentId }).slice(0, 12)}`, org_id: ORG, capability_id: request.capability_id, capability_version: 1,
         tier: 'requires_explicit_approval', requested_by: SPONSOR, provenance: 'model', target: request.target, intended_change: request.intended_change, summary: request.summary,
         snapshot_hash: request.snapshot_hash, payload_hash: request.payload_hash, idempotency_key: request.idempotency_key, expires_at: new Date(t + request.ttl_seconds * 1000).toISOString(), created_at: new Date(t).toISOString() }
@@ -122,20 +162,23 @@ function world({ policy = policyRow(), controls = { ...STOPS_CLEAR }, launch = n
       return { status: 'succeeded', result: { approval_id: filed.approval_id } }
     }
     await logic.execute({ intent: { intent_id: `${action}-${Math.random()}`, params }, services: { t2 }, lease_token: 'lease', org_id: ORG })
-    return filed
+    return writerRefused || filed
   }
   const run = (holder) => runCampaignAutopilot({ db: {}, approvals, capStore, orgId: ORG, now, store, setSystemValues, ...(holder ? { holder } : {}) })
-  return { rows, audit, calls, capStore, approvals, state, run, agentFiles, origins, targets, advance: (ms) => { t += ms }, now }
+  return { rows, audit, calls, capStore, approvals, state, run, agentFiles, origins, targets, facts, advance: (ms) => { t += ms }, now }
 }
 
 /** Mirror of public.action_gateway_dw_autopilot_request's authority check: (intended_change − display keys) = the base built from the intent. */
-function sqlWriterMirror(action, p, agent, request) {
+function sqlWriterMirror(action, p, agent, request, { outcomes = false } = {}) {
   const src = `action_gateway:${agent}`
+  // the outcomes link's writer adds bound_snapshot as a display key (and request_campaign_pause); before it, neither exists
+  const B = outcomes ? ['bound_snapshot', 'retry_of_approval_id'] : []
   const spec = {
-    request_campaign_launch: () => ({ cap: 'campaigns.prepare_launch_approval', display: ['from_status'], target: { campaign_id: p.campaign_id }, base: { action: 'launch', campaign_id: p.campaign_id, start: { mode: p.start.mode, at: p.start.at ?? null }, expected_eligible: p.expected_eligible ?? null, reason: p.reason, agent_id: agent, source: src } }),
-    build_campaign_targets: () => ({ cap: 'campaigns.prepare_build_targets_approval', display: ['from_status'], target: { campaign_id: p.campaign_id }, base: { action: 'build_targets', campaign_id: p.campaign_id, reason: p.reason, agent_id: agent, source: src } }),
-    set_campaign_throughput: () => ({ cap: 'campaigns.prepare_throughput_approval', display: ['from_status', 'before'], target: { campaign_id: p.campaign_id }, base: { action: 'throughput', campaign_id: p.campaign_id, changes: p.changes, reason: p.reason, agent_id: agent, source: src } }),
+    request_campaign_launch: () => ({ cap: 'campaigns.prepare_launch_approval', display: ['from_status', ...B], target: { campaign_id: p.campaign_id }, base: { action: 'launch', campaign_id: p.campaign_id, start: { mode: p.start.mode, at: p.start.at ?? null }, expected_eligible: p.expected_eligible ?? null, reason: p.reason, agent_id: agent, source: src } }),
+    build_campaign_targets: () => ({ cap: 'campaigns.prepare_build_targets_approval', display: ['from_status', ...B], target: { campaign_id: p.campaign_id }, base: { action: 'build_targets', campaign_id: p.campaign_id, reason: p.reason, agent_id: agent, source: src } }),
+    set_campaign_throughput: () => ({ cap: 'campaigns.prepare_throughput_approval', display: ['from_status', 'before', ...B], target: { campaign_id: p.campaign_id }, base: { action: 'throughput', campaign_id: p.campaign_id, changes: p.changes, reason: p.reason, agent_id: agent, source: src } }),
     request_campaign_auto_enqueue: () => ({ cap: 'campaigns.prepare_auto_enqueue_approval', display: [], target: { control: 'queue_auto_enqueue_enabled' }, base: { action: 'auto_enqueue_on', reason: p.reason, agent_id: agent, source: src } }),
+    request_campaign_pause: () => { assert.ok(outcomes, 'request_campaign_pause exists only with the outcomes writer'); return { cap: 'campaigns.prepare_pause_approval', display: ['from_status', ...B], target: { campaign_id: p.campaign_id }, base: { action: 'pause', campaign_id: p.campaign_id, reason: p.reason, agent_id: agent, source: src } } },
   }[action]()
   assert.equal(request.capability_id, spec.cap)
   assert.deepEqual(request.target, spec.target)
@@ -435,8 +478,16 @@ test('decideByPolicy: only an OWNER-granted policy decides; it never decides a n
 })
 
 // ── the gateway side + registry ────────────────────────────────────────────────
-test('gateway: four T2 request_only actions (never prohibited), each filing ONE fixed capability; the migration registers exactly them; grants cover them', () => {
+test('gateway: five T2 request_only actions (never prohibited), each filing ONE fixed capability; the migrations register exactly them; grants cover them', () => {
   const names = ['request_campaign_launch', 'build_campaign_targets', 'set_campaign_throughput', 'request_campaign_auto_enqueue']
+  {
+    const a = ACTIONS.find((x) => x.name === 'request_campaign_pause')
+    assert.deepEqual([a.tier, a.request_only, a.reversible, a.executor.kind], [2, true, false, 'js'])
+    assert.equal(classifyProhibited({ name: a.capability, touches: a.touches, wraps: a.wraps, input_schema: a.input }).prohibited, false)
+    assert.ok(OUTCOMES_SQL.includes("('standing_t2_action', 'request_campaign_pause', 'PROPOSED_20261221120000_campaign_autopilot_outcomes', 'request_only')"))
+    assert.ok(OUTCOMES_SQL.includes("('domain_write_action', 'request_campaign_pause', 'PROPOSED_20261221120000_campaign_autopilot_outcomes', null)"))
+    assert.ok(OUTCOMES_SQL.includes(`'${AUTOPILOT_REQUESTS.request_campaign_pause.capability_id}'`))
+  }
   for (const n of names) {
     const a = ACTIONS.find((x) => x.name === n)
     assert.ok(a, n)
@@ -447,7 +498,7 @@ test('gateway: four T2 request_only actions (never prohibited), each filing ONE 
     assert.ok(SQL.includes(`'${AUTOPILOT_REQUESTS[n].capability_id}'`), n)
   }
   assert.deepEqual(AUTOPILOT_ACTIONS.map((s) => s.capability).sort(), [...AUTOPILOT_GRANT_CAPABILITIES].sort())
-  for (const c of AUTOPILOT_GRANT_CAPABILITIES) assert.ok(SQL.includes(`'${c}'`), `the grant sync mints ${c}`)
+  for (const c of AUTOPILOT_GRANT_CAPABILITIES) assert.ok(OUTCOMES_SQL.includes(`'${c}'`), `the grant sync (outcomes link) mints ${c}`)
   assert.ok(SQL.includes("('definer_function', 'public.action_gateway_dw_autopilot_request(uuid,uuid,jsonb)', 'PROPOSED_20261219120000_campaign_autopilot', null)"))
   // additive only: nothing dropped, altered or replaced
   // statements of the migration itself (function bodies run later, on call): only its OWN new tables get RLS
@@ -591,7 +642,8 @@ test('review 2: one run at a time (run lease); an audit write failure stops deci
   w.state.lease = null
   // the audit is down: the first decision cannot be recorded ⇒ nothing further is decided
   w.state.auditFails = true
-  await w.agentFiles('set_campaign_throughput', { client_request_id: 'req-tp-00202', campaign_id: LIVE, changes: { daily_cap: 1000 }, reason: 'scale more' })
+  // (another campaign: a second request of the SAME campaign filed while the first is pending is serialized, lc-drift-1221)
+  await w.agentFiles('set_campaign_throughput', { client_request_id: 'req-tp-00202', campaign_id: DRAFT, changes: { daily_cap: 600 }, reason: 'scale more' })
   const r = await w.run('this-run')
   assert.equal(r.ok, false)
   assert.equal(r.audit_failures, 1)
@@ -718,4 +770,351 @@ test('re-review: a naturally expired policy loses its grants on the next run (sy
   await d.run()
   assert.equal(d.state.syncs, undefined, 'a disabled policy was synced when the owner turned it off')
   assert.ok(SQL.includes("'SYSTEM_ACTOR_IS_A_LOGIN'") && SQL.includes("select exists (select 1 from auth.users where id = $1)"))
+})
+
+// ── lc-drift-1221: the campaign-autopilot drift defect class (incident 2026-12-21, campaign ceb554f7) ─────────────────
+const approvalsOf = async (w) => w.capStore.listApprovals(ORG, { capability_ids: Object.values(AUTOPILOT_CAPABILITIES), limit: 200 })
+const tp = (id, changes, k) => ({ client_request_id: `req-dr-${k}`, campaign_id: id, changes, reason: 'set the daily cap' })
+const noStranded = async (w) => {
+  for (const a of await approvalsOf(w)) {
+    assert.ok(a.state !== 'pending', `${a.approval_id} (${a.capability_id}) is not left pending`)
+    if (a.state !== 'executed') assert.match(String(a.execution_result?.refused || a.execution_result?.code || ''), /^[A-Z_]{4,}$/, `${a.approval_id} ended ${a.state} with an explicit code`)
+  }
+}
+
+test('incident replay (fixed): launch without a daily cap is refused SYNCHRONOUSLY; the agent sets the cap, then the launch executes. Nothing strands or drifts', async () => {
+  for (const outcomes of [false, true]) {
+    const w = world({ targets: DALLAS_TARGETS, outcomes })
+    w.rows.get(DRAFT).daily_cap = null
+    // 22:37:07 request_campaign_launch → DAILY_CAP_REQUIRED now, nothing filed (the judge's own code, the fix named)
+    const l1 = await w.agentFiles('request_campaign_launch', launchInput)
+    assert.equal(l1.refused, 'DAILY_CAP_REQUIRED', `outcomes ${outcomes}`)
+    assert.match(l1.evidence.fix, /set_campaign_throughput/)
+    assert.equal((await approvalsOf(w)).length, 0, 'nothing was filed')
+    // +6 s set_campaign_throughput 500 → the runner executes it (null → 500)
+    w.advance(6000)
+    const t = await w.agentFiles('set_campaign_throughput', tp(DRAFT, { daily_cap: 500 }, '0001'))
+    await w.run()
+    assert.equal((await w.capStore.getApproval(ORG, t.approval_id)).state, 'executed')
+    assert.equal(w.rows.get(DRAFT).daily_cap, 500)
+    // the agent requests the launch again: filed, the runner launches it
+    w.advance(60_000)
+    const l2 = await w.agentFiles('request_campaign_launch', { ...launchInput, client_request_id: 'req-launch-0002' })
+    assert.ok(l2.approval_id, 'filed')
+    if (outcomes) assert.deepEqual(boundSnapshotOf(await w.capStore.getApproval(ORG, l2.approval_id)), launchSnapshot({ campaign: w.rows.get(DRAFT) }), 'the bound snapshot travels with the request (hash-checked)')
+    await w.run()
+    assert.equal((await w.capStore.getApproval(ORG, l2.approval_id)).state, 'executed', `outcomes ${outcomes}`)
+    assert.equal(w.rows.get(DRAFT).status, 'active')
+    await noStranded(w)
+  }
+})
+
+test('incident approvals filed BEFORE the fix, in the incident order: the doomed launch is cancelled DAILY_CAP_REQUIRED (not left pending to drift), the throughput filed behind it is cancelled LAUNCH_PENDING; re-filed in order, both execute', async () => {
+  const w = world({ targets: DALLAS_TARGETS })
+  w.rows.get(DRAFT).daily_cap = null
+  const L = await w.agentFiles('request_campaign_launch', launchInput, { skipPolicy: true })
+  w.advance(6000)
+  const T = await w.agentFiles('set_campaign_throughput', tp(DRAFT, { daily_cap: 500 }, '0101'))
+  w.advance(200_000) // the runner at 22:40:26
+  const r = await w.run()
+  const l = await w.capStore.getApproval(ORG, L.approval_id)
+  assert.deepEqual([l.state, l.execution_result.refused, l.decision], ['cancelled', 'DAILY_CAP_REQUIRED', null], 'ended now, never approved or denied')
+  assert.equal(l.decided_by, AUTOPILOT_ACTOR_ID)
+  const t = await w.capStore.getApproval(ORG, T.approval_id)
+  assert.deepEqual([t.state, t.execution_result.refused], ['cancelled', 'LAUNCH_PENDING'])
+  assert.equal(t.execution_result.detail.blocked_by_approval_id, L.approval_id)
+  assert.deepEqual(r.results.map((x) => [x.action, x.outcome, x.code]), [['launch', 'cancelled', 'DAILY_CAP_REQUIRED'], ['throughput', 'cancelled', 'LAUNCH_PENDING']])
+  const la = w.audit.find((x) => x.approval_id === L.approval_id)
+  assert.deepEqual([la.outcome, la.code, la.checks.approval_state], ['skipped_policy', 'DAILY_CAP_REQUIRED', 'cancelled'], 'audited')
+  assert.equal(w.audit.find((x) => x.approval_id === T.approval_id).checks.blocked_by, L.approval_id)
+  assert.equal(w.calls.update.length + w.calls.launch.length, 0, 'nothing executed')
+  // the agent reads both outcomes (get_campaign, the outcomes link now applied) and re-files in order: the identical
+  // throughput is a NEW approval (the campaign's latest decided request is part of its idempotency), never
+  // IDENTICAL_REQUEST_ALREADY_DECIDED
+  w.state.outcomes = true
+  w.advance(60_000)
+  const T2 = await w.agentFiles('set_campaign_throughput', tp(DRAFT, { daily_cap: 500 }, '0102'))
+  assert.notEqual(T2.approval_id, T.approval_id)
+  await w.run()
+  assert.equal((await w.capStore.getApproval(ORG, T2.approval_id)).state, 'executed')
+  w.advance(60_000)
+  const L2 = await w.agentFiles('request_campaign_launch', { ...launchInput, client_request_id: 'req-launch-0102' })
+  await w.run()
+  assert.equal((await w.capStore.getApproval(ORG, L2.approval_id)).state, 'executed')
+  await noStranded(w)
+})
+
+test('drift on a genuine third-party change still refuses (STATE_DRIFTED); the audit shows the BOUND snapshot before, the current after, and the fields that differ', async () => {
+  const w = world({ targets: DALLAS_TARGETS, outcomes: true })
+  const a = await w.agentFiles('request_campaign_launch', launchInput)
+  const bound = launchSnapshot({ campaign: w.rows.get(DRAFT) })
+  w.rows.get(DRAFT).total_cap = 2000 // an operator edits the campaign in Campaign Command
+  await w.run()
+  const after = await w.capStore.getApproval(ORG, a.approval_id)
+  assert.deepEqual([after.state, after.execution_result.refused, after.decision], ['refused_drift', 'STATE_DRIFTED', 'approve'], 'the drift check is unchanged')
+  assert.deepEqual(after.execution_result.changed_fields, ['total_cap'])
+  assert.equal(w.calls.launch.length, 0)
+  const row = w.audit.find((x) => x.approval_id === a.approval_id)
+  assert.equal(row.outcome, 'refused_drift')
+  assert.deepEqual(row.before, bound, 'before = the state the request was bound to')
+  assert.deepEqual(row.after, launchSnapshot({ campaign: w.rows.get(DRAFT) }), 'after = the state now')
+  assert.notDeepEqual(row.before, row.after, 'never the same state twice')
+  assert.deepEqual(row.checks.changed_fields, ['total_cap'])
+  // filed before the writer recorded the bound state: the audit says so instead of repeating the current state
+  const old = world({ targets: DALLAS_TARGETS })
+  const b = await old.agentFiles('request_campaign_launch', launchInput)
+  old.rows.get(DRAFT).total_cap = 2000
+  await old.run()
+  const r2 = old.audit.find((x) => x.approval_id === b.approval_id)
+  assert.equal(r2.before.bound_snapshot, 'not_recorded')
+  assert.equal(r2.before.snapshot_hash_prefix, b.snapshot_hash.slice(0, 12))
+  assert.equal(r2.after.total_cap, 2000)
+  assert.equal(r2.checks.changed_fields, null)
+  // a forged bound snapshot (does not hash to the approval's snapshot_hash) is never trusted
+  assert.equal(boundSnapshotOf({ snapshot_hash: b.snapshot_hash, intended_change: { bound_snapshot: { ...bound, daily_cap: 1 } } }), null)
+  assert.deepEqual(changedFields({ a: 1, b: { x: 1 } }, { a: 1, b: { x: 2 }, c: null }), ['b'])
+})
+
+test('a request waiting for a human does not block the agent; once the agent\'s own change executes it is CANCELLED STATE_DRIFTED at once (changed fields named), never stranded', async () => {
+  const w = world({ policy: policyRow({ allowed_markets: ['Houston, TX'] }), targets: DALLAS_TARGETS, outcomes: true })
+  const L = await w.agentFiles('request_campaign_launch', launchInput)
+  await w.run()
+  assert.equal(w.audit.find((x) => x.approval_id === L.approval_id).code, 'MARKET_NOT_ALLOWED', 'outside the policy: waits for a named operator')
+  assert.equal(autopilotView(await w.facts(DRAFT), w.rows.get(DRAFT)).pending[0].waiting_on, 'named_operator')
+  // the agent changes the cap meanwhile: not refused (the launch waits for a human), executed (a draft never sends from it)
+  w.advance(60_000)
+  const T = await w.agentFiles('set_campaign_throughput', tp(DRAFT, { daily_cap: 400 }, '0201'))
+  assert.ok(T.approval_id, 'filed')
+  await w.run()
+  assert.equal((await w.capStore.getApproval(ORG, T.approval_id)).state, 'executed')
+  const l = await w.capStore.getApproval(ORG, L.approval_id)
+  assert.deepEqual([l.state, l.execution_result.refused, l.execution_result.changed_fields], ['cancelled', 'STATE_DRIFTED', ['daily_cap']])
+  const row = w.audit.filter((x) => x.approval_id === L.approval_id).at(-1)
+  assert.deepEqual([row.outcome, row.before.daily_cap, row.after.daily_cap, row.checks.judged], ['refused_drift', 500, 400, 'MARKET_NOT_ALLOWED'])
+  await noStranded(w)
+})
+
+test('one request per campaign: with the outcomes writer a change filed while a launch is pending is refused LAUNCH_PENDING at once; the same launch re-filed is the same approval; the runner mirrors it for older filings', async () => {
+  const w = world({ targets: DALLAS_TARGETS, outcomes: true })
+  const L = await w.agentFiles('request_campaign_launch', launchInput)
+  const T = await w.agentFiles('set_campaign_throughput', tp(DRAFT, { daily_cap: 300 }, '0301'))
+  assert.deepEqual([T.refused, T.approval_id], ['LAUNCH_PENDING', L.approval_id])
+  const B = await w.agentFiles('build_campaign_targets', { client_request_id: 'req-dr-0302', campaign_id: DRAFT, reason: 'rebuild first' })
+  assert.equal(B.refused, 'LAUNCH_PENDING')
+  const again = await w.agentFiles('request_campaign_launch', { ...launchInput, client_request_id: 'req-launch-0303' })
+  assert.equal(again.approval_id, L.approval_id, 'a re-filing of the same request dedupes, never refused')
+  // other campaigns are independent
+  assert.ok((await w.agentFiles('set_campaign_throughput', tp(LIVE, { daily_cap: 700 }, '0304'))).approval_id)
+  await w.run()
+  assert.equal((await w.capStore.getApproval(ORG, L.approval_id)).state, 'executed')
+  // vice versa: a launch while a change is pending → CAMPAIGN_CHANGE_PENDING
+  const v = world({ targets: DALLAS_TARGETS, outcomes: true })
+  await v.agentFiles('set_campaign_throughput', tp(DRAFT, { daily_cap: 400 }, '0305'))
+  assert.equal((await v.agentFiles('request_campaign_launch', launchInput)).refused, 'CAMPAIGN_CHANGE_PENDING')
+  // the runner's mirror (filed before the writer serialized): the later one is cancelled, the earlier decided
+  const m = world({ targets: DALLAS_TARGETS })
+  const L3 = await m.agentFiles('request_campaign_launch', launchInput)
+  m.advance(6000)
+  const T3 = await m.agentFiles('set_campaign_throughput', tp(DRAFT, { daily_cap: 300 }, '0306'))
+  await m.run()
+  assert.equal((await m.capStore.getApproval(ORG, L3.approval_id)).state, 'executed')
+  const t3 = await m.capStore.getApproval(ORG, T3.approval_id)
+  assert.deepEqual([t3.state, t3.execution_result.refused], ['cancelled', 'LAUNCH_PENDING'])
+  assert.equal(m.calls.update.length, 0, 'the throughput never ran against the launched campaign')
+  assert.ok(OUTCOMES_SQL.includes("case when w.capability_id = 'campaigns.prepare_launch_approval' then 'LAUNCH_PENDING' else 'CAMPAIGN_CHANGE_PENDING' end"), 'the writer refuses it')
+  assert.ok(OUTCOMES_SQL.includes("and not exists (select 1 from public.campaign_autopilot_audit au where au.approval_id = a.approval_id and au.outcome = 'human_required')"), 'a human-waiting request does not block')
+  // pure rule
+  const x = { approval_id: 'apr_x', target: { campaign_id: DRAFT }, created_at: new Date(T0 + 10_000).toISOString() }
+  const y = (o) => ({ approval_id: 'apr_y', capability_id: AUTOPILOT_CAPABILITIES.launch, target: { campaign_id: DRAFT }, created_at: new Date(T0).toISOString(), expires_at: new Date(T0 + 3600_000).toISOString(), state: 'pending', ...o })
+  assert.equal(blockingRequest(x, [y()], new Map(), T0 + 20_000).code, 'LAUNCH_PENDING')
+  assert.equal(blockingRequest(x, [y()], new Map([['apr_y', T0 + 5000]]), T0 + 20_000), null, 'waiting for a human: no block')
+  assert.equal(blockingRequest(x, [y({ state: 'executed', executed_at: new Date(T0 + 5000).toISOString() })], new Map(), T0 + 20_000), null, 'decided before x was filed')
+  assert.equal(blockingRequest(x, [y({ state: 'cancelled', decided_at: new Date(T0 + 15_000).toISOString() })], new Map(), T0 + 20_000).code, 'LAUNCH_PENDING', 'live when x was filed')
+  assert.equal(blockingRequest(x, [y({ capability_id: AUTOPILOT_CAPABILITIES.throughput })], new Map(), T0 + 20_000).code, 'CAMPAIGN_CHANGE_PENDING')
+  assert.equal(blockingRequest(x, [y({ target: { campaign_id: LIVE } })], new Map(), T0 + 20_000), null)
+})
+
+test('up-front refusals of request_campaign_launch (nothing filed): CAMPAIGN_SIZE_REQUIRED, STRATEGY_MISSING, and ABOVE_DAILY_CEILING with who holds the ceiling', async () => {
+  const w = world({ targets: DALLAS_TARGETS, outcomes: true })
+  delete w.rows.get(DRAFT).metadata.composer_campaign_size
+  const s1 = await w.agentFiles('request_campaign_launch', launchInput)
+  assert.deepEqual([s1.refused, s1.evidence.defects], ['CAMPAIGN_SIZE_REQUIRED', ['CAMPAIGN_SIZE_REQUIRED']])
+  w.rows.get(DRAFT).metadata.composer_campaign_size = 'custom'; w.rows.get(DRAFT).total_cap = null
+  assert.equal((await w.agentFiles('request_campaign_launch', launchInput)).refused, 'CAMPAIGN_SIZE_REQUIRED', 'custom with no number')
+  w.rows.get(DRAFT).total_cap = 1000
+  delete w.rows.get(DRAFT).metadata.template_use_case
+  assert.equal((await w.agentFiles('request_campaign_launch', launchInput)).refused, 'STRATEGY_MISSING')
+  assert.equal((await approvalsOf(w)).length, 0)
+  // the ceiling: 1,000; the live campaign holds 750; this one asks 500 → refused with the breakdown
+  const c = world({ policy: policyRow({ daily_ceiling: 1000 }), targets: DALLAS_TARGETS, outcomes: true })
+  const r = await c.agentFiles('request_campaign_launch', launchInput)
+  assert.equal(r.refused, 'ABOVE_DAILY_CEILING')
+  assert.deepEqual([r.evidence.ceiling, r.evidence.used, r.evidence.room, r.evidence.this_campaign_daily_cap], [1000, 750, 250, 500])
+  assert.deepEqual(r.evidence.occupied_by, [{ campaign_id: LIVE, status: 'active', daily_cap: 750 }])
+  assert.match(r.evidence.fix, /request_campaign_pause/)
+  // policy off: no ceiling refusal at the gateway (a named operator decides); before the outcomes read: filed as before
+  assert.ok((await world({ policy: policyRow({ daily_ceiling: 1000, enabled: false }), outcomes: true }).agentFiles('request_campaign_launch', launchInput)).approval_id)
+  assert.ok((await world({ policy: policyRow({ daily_ceiling: 1000 }) }).agentFiles('request_campaign_launch', launchInput)).approval_id)
+  // the judge refuses the same defects (requester-fixable ⇒ cancelled) for anything filed without the gateway's check
+  assert.deepEqual([...REQUESTER_FIXABLE.launch].sort(), ['CAMPAIGN_SIZE_REQUIRED', 'DAILY_CAP_REQUIRED', 'STRATEGY_MISSING'])
+  assert.equal(launchRequestDefect({ daily_cap: 0, total_cap: null, metadata: { template_use_case: 'ownership_check', composer_campaign_size: 'all' } }), null, 'a zero cap is a cap; all needs no number')
+})
+
+test('set_campaign_throughput sets the campaign size (all | custom + total_cap) on a draft through the Composer\'s rule; the launch then runs (the 22:55 campaign_size_required failure)', async () => {
+  const w = world({ targets: DALLAS_TARGETS, outcomes: true })
+  delete w.rows.get(DRAFT).metadata.composer_campaign_size
+  w.rows.get(DRAFT).total_cap = null
+  assert.equal((await w.agentFiles('set_campaign_throughput', tp(DRAFT, { campaign_size: 'all', total_cap: 10 }, '0401'))).refused, 'CAMPAIGN_SIZE_INVALID')
+  assert.equal((await w.agentFiles('set_campaign_throughput', tp(DRAFT, { campaign_size: 'custom' }, '0402'))).refused, 'CAMPAIGN_SIZE_INVALID')
+  assert.equal((await w.agentFiles('set_campaign_throughput', tp(LIVE, { campaign_size: 'all' }, '0403'))).refused, 'CAMPAIGN_SIZE_NOT_EDITABLE')
+  const t = await w.agentFiles('set_campaign_throughput', tp(DRAFT, { campaign_size: 'custom', total_cap: 800 }, '0404'))
+  await w.run()
+  const a = await w.capStore.getApproval(ORG, t.approval_id)
+  assert.equal(a.state, 'executed')
+  assert.deepEqual([a.execution_result.campaign_size, a.execution_result.total_cap], ['custom', 800])
+  assert.deepEqual([w.rows.get(DRAFT).metadata.composer_campaign_size, w.rows.get(DRAFT).total_cap], ['custom', 800])
+  assert.ok(w.rows.get(DRAFT).metadata.target_filters, 'the editor merge keeps the composition')
+  const L = await w.agentFiles('request_campaign_launch', launchInput)
+  await w.run()
+  assert.equal((await w.capStore.getApproval(ORG, L.approval_id)).state, 'executed')
+  // 'all' clears the number (the Composer's rule)
+  const v = world({ outcomes: true })
+  const t2 = await v.agentFiles('set_campaign_throughput', tp(OTHER, { campaign_size: 'all' }, '0405'))
+  await v.run()
+  assert.equal((await v.capStore.getApproval(ORG, t2.approval_id)).state, 'executed')
+  assert.deepEqual([v.rows.get(OTHER).metadata.composer_campaign_size, v.rows.get(OTHER).total_cap], ['all', null])
+  assert.ok(OUTCOMES_SQL.includes("elsif k = 'campaign_size' then") && OUTCOMES_SQL.includes("'CAMPAIGN_SIZE_NOT_EDITABLE'"), 'the writer bounds it too')
+})
+
+test('request_campaign_pause retires a campaign that is NOT sending under the policy (frees the ceiling); a sending or excluded one goes to a human; Vacant Home never', async () => {
+  const w = world({ policy: policyRow({ allowed_markets: ['*'], min_acquisition_score: null }), outcomes: true })
+  const p = await w.agentFiles('request_campaign_pause', { client_request_id: 'req-dr-0501', campaign_id: LIVE, reason: 'dead campaign holds 750 of the ceiling' })
+  assert.ok(boundSnapshotOf(await w.capStore.getApproval(ORG, p.approval_id)))
+  await w.run()
+  const a = await w.capStore.getApproval(ORG, p.approval_id)
+  assert.deepEqual([a.state, a.execution_result.code], ['executed', 'CAMPAIGN_PAUSED'])
+  assert.equal(w.rows.get(LIVE).status, 'paused')
+  assert.match(w.calls.lifecycle[0].reason, /^campaign_autopilot_policy:retire:apr_/)
+  assert.equal(w.audit.find((x) => x.approval_id === p.approval_id).action, 'pause')
+  assert.equal((await w.agentFiles('request_campaign_pause', { client_request_id: 'req-dr-0502', campaign_id: LIVE, reason: 'again please' })).refused, 'ALREADY_PAUSED')
+  assert.equal((await w.agentFiles('request_campaign_pause', { client_request_id: 'req-dr-0503', campaign_id: VACANT_HOME_CAMPAIGN_ID, reason: 'never this one' })).refused, 'CAMPAIGN_NEVER_AUTOPILOT')
+  assert.equal((await w.agentFiles('request_campaign_pause', { client_request_id: 'req-dr-0504', campaign_id: DRAFT, reason: 'a draft cannot pause' })).refused, 'CAMPAIGN_NOT_PAUSABLE')
+  // sending (auto_send on and rows queued) → a named operator decides
+  const s = world({ policy: policyRow({ allowed_markets: ['*'], min_acquisition_score: null }), outcomes: true, sending: { [LIVE]: { auto_send_enabled: true, queued: 40, sent_24h: 120 } } })
+  const q = await s.agentFiles('request_campaign_pause', { client_request_id: 'req-dr-0505', campaign_id: LIVE, reason: 'retire it' })
+  await s.run()
+  assert.equal((await s.capStore.getApproval(ORG, q.approval_id)).state, 'pending')
+  assert.equal(s.audit.find((x) => x.approval_id === q.approval_id).code, 'CAMPAIGN_SENDING')
+  assert.equal(s.calls.lifecycle, undefined)
+  // excluded by the owner → a named operator decides
+  const e = world({ policy: policyRow({ allowed_markets: ['*'], min_acquisition_score: null, excluded_campaign_ids: [LIVE, VACANT_HOME_CAMPAIGN_ID] }), outcomes: true })
+  const x = await e.agentFiles('request_campaign_pause', { client_request_id: 'req-dr-0506', campaign_id: LIVE, reason: 'retire it' })
+  await e.run()
+  assert.equal(e.audit.find((r) => r.approval_id === x.approval_id).code, 'CAMPAIGN_EXCLUDED')
+  // the decide capability is registered (a named operator may decide it), never model-facing
+  const reg = createDefaultCapabilityRegistry()
+  assert.ok(reg.get(AUTOPILOT_CAPABILITIES.pause))
+  assert.ok(!capabilityToolDefs(reg).map((t) => t.name).includes('cap__campaigns__prepare_pause_approval'))
+  assert.ok(OUTCOMES_SQL.includes("caps text[] := array['campaigns.request_launch', 'campaigns.build_targets', 'campaigns.set_throughput', 'campaigns.request_auto_enqueue', 'campaigns.request_pause'];"), 'the policy grants it')
+  assert.ok(OUTCOMES_SQL.includes("'pause', 'policy_saved'"), 'the audit records it')
+})
+
+test('the ceiling counts what the feeder feeds: a live campaign with no production stamp and no live queue history (the 22:55 HOT LEADS case) does not hold it; scheduled ones do; auto_send alone decides nothing', () => {
+  const p = policyRow({ daily_ceiling: 2500 })
+  const dead = { id: 'dbcfe227-4423-4b74-bb28-2af02c45dde7', status: 'active', auto_queue_enabled: true, auto_send_enabled: false, daily_cap: 750, feeds_now: false }
+  const scheduled = { id: '9799d345-0000-4000-8000-000000000000', status: 'scheduled', auto_queue_enabled: true, auto_send_enabled: false, daily_cap: 750 }
+  const fed = { id: 'aaaaaaaa-0000-4000-8000-000000000000', status: 'active', auto_queue_enabled: true, auto_send_enabled: false, daily_cap: 500, feeds_now: true }
+  const hot = { id: 'b8134925-0000-4000-8000-000000000000', status: 'draft', daily_cap: 1720 }
+  assert.equal(countsTowardCeiling(dead), false)
+  assert.equal(countsTowardCeiling({ ...dead, feeds_now: undefined }), true, 'an unknown feeder fact counts (fail closed)')
+  assert.equal(countsTowardCeiling(scheduled), true)
+  assert.equal(countsTowardCeiling(fed), true, 'auto_send off is no evidence it will not send')
+  const occ = ceilingOccupancy(p, [dead, scheduled].filter(countsTowardCeiling), hot)
+  assert.deepEqual([occ.used, occ.room, occ.fits], [750, 1750, true], '750 + 1,720 fits under 2,500 once the dead campaign is not counted')
+  assert.deepEqual(occ.occupied_by.map((o) => o.campaign_id), [scheduled.id])
+  assert.equal(ceilingOccupancy(p, [{ ...dead, feeds_now: true }, scheduled], hot).fits, false, 'counted, it is the 22:55 refusal (1,500 + 1,720)')
+})
+
+test('get_campaign carries the outcome of the agent\'s requests (state, code, changed fields, last check) and the ceiling occupancy', async () => {
+  const w = world({ targets: DALLAS_TARGETS, outcomes: true })
+  w.rows.get(DRAFT).daily_cap = null
+  await w.agentFiles('request_campaign_launch', launchInput, { skipPolicy: true })
+  await w.run()
+  const v = autopilotView(await w.facts(DRAFT), w.rows.get(DRAFT))
+  assert.equal(v.available, true)
+  assert.deepEqual([v.last_outcome.action, v.last_outcome.state, v.last_outcome.code, v.last_outcome.last_check.outcome], ['request_campaign_launch', 'cancelled', 'DAILY_CAP_REQUIRED', 'skipped_policy'])
+  assert.deepEqual(v.pending, [])
+  assert.equal(v.policy_in_force, true)
+  assert.deepEqual([v.ceiling.ceiling, v.ceiling.used, v.ceiling.occupied_by[0].campaign_id], [2500, 750, LIVE])
+  assert.deepEqual(autopilotView(null, w.rows.get(DRAFT)), { available: false, code: 'AUTOPILOT_OUTCOMES_NOT_AVAILABLE' }, 'before the outcomes read: said, not guessed')
+  // the real read-back wires it (services.t2.autopilotFacts) without failing the read when it is absent
+  const { CAMPAIGN_LOGIC } = await import('../../src/lib/domain/action-gateway/actions/campaigns/index.js')
+  const reads = { campaign: async () => w.rows.get(DRAFT), audienceEligibility: async () => [] }
+  const read = (services) => CAMPAIGN_LOGIC.get_campaign.read({ input: { campaign_id: DRAFT }, reads, services, coverResource: () => {} })
+  assert.equal((await read({ t2: { autopilotFacts: (id) => w.facts(id) } })).campaign.autopilot.last_outcome.code, 'DAILY_CAP_REQUIRED')
+  assert.equal((await read({ t2: { autopilotFacts: async () => { throw Object.assign(new Error('no fn'), { code: 'PGRST202' }) } } })).campaign.autopilot.available, false)
+  assert.equal((await read({})).campaign.autopilot.available, false)
+})
+
+test('the outcomes migration: replaces only the writer, the grant sync and the request origin (same signatures), adds one gateway read; its rollback restores the 20261219 bodies verbatim', () => {
+  const code = OUTCOMES_SQL.replace(/\$fn\$[\s\S]*?\$fn\$/g, '').replace(/^\s*--.*$/gm, '')
+  const replaced = [...code.matchAll(/create or replace function ([a-z_.]+)\(/g)].map((m) => m[1]).sort()
+  assert.deepEqual(replaced, ['public.action_gateway_dw_autopilot_request', 'public.campaign_autopilot_request_origin', 'public.campaign_autopilot_sync_grants'])
+  assert.deepEqual([...code.matchAll(/create function ([a-z_.]+)\(/g)].map((m) => m[1]), ['public.action_gateway_autopilot_facts'])
+  assert.ok(!/\bdrop\s+(table|function)|\bdelete\s+from|\bupdate\s+public\./i.test(code), 'nothing dropped or deleted')
+  assert.ok(OUTCOMES_SQL.includes("grant execute on function public.action_gateway_autopilot_facts(uuid) to lc_action_gateway;"))
+  assert.ok(OUTCOMES_SQL.includes("('definer_function', 'public.action_gateway_autopilot_facts(uuid)', 'PROPOSED_20261221120000_campaign_autopilot_outcomes', null)"), 'the self-check allowlist')
+  for (const fn of ['public.action_gateway_dw_autopilot_request(', 'public.campaign_autopilot_sync_grants(', 'public.campaign_autopilot_request_origin(']) {
+    const i = SQL.indexOf(`create function ${fn}`)
+    const j = SQL.indexOf('$fn$;', SQL.indexOf('$fn$', SQL.indexOf('$fn$', i) + 4) - 1)
+    const original = SQL.slice(i, j + 5).replace('create function', 'create or replace function')
+    assert.ok(OUTCOMES_ROLLBACK.includes(original), `the rollback restores ${fn} verbatim`)
+  }
+  assert.ok(OUTCOMES_ROLLBACK.includes('drop function if exists public.action_gateway_autopilot_facts(uuid);'))
+  assert.ok(OUTCOMES_ROLLBACK.includes("where capability = 'campaigns.request_pause' and revoked_at is null"))
+})
+
+test('expected_eligible (apr_25550384, eligible_changed): a policy-decided launch never passes the human pin (the audience guard re-checks instead); a named operator\'s approval keeps the exact match; the gateway refuses it while the policy is in force', async () => {
+  // the incident shape: filed with expected_eligible 412, decided a cycle later when the rebuilt launch_ready is 398;
+  // the Composer refuses eligible_changed on an exact-match miss (stands in for campaign-composer.js:1105)
+  const composer = (args) => (args.expected_eligible !== undefined && args.expected_eligible !== 398 ? { ok: false, error: 'eligible_changed' } : { ok: true, state: 'active', mode: 'now', eligible: 398, inserted: 100 })
+  const w = world({ targets: DALLAS_TARGETS, launch: composer })
+  const a = await w.agentFiles('request_campaign_launch', { ...launchInput, expected_eligible: 412 })
+  w.advance(20 * 60_000)
+  await w.run()
+  assert.equal((await w.capStore.getApproval(ORG, a.approval_id)).state, 'executed', 'decided by the policy: no eligible_changed')
+  assert.equal(w.calls.launch[0].expected_eligible, undefined)
+  assert.equal(typeof w.calls.launch[0].audience_guard, 'function', 'the freshly built audience is re-checked against the policy instead')
+  // a named operator approves exactly what they reviewed: the pin stays
+  const h = world({ policy: null, targets: DALLAS_TARGETS, launch: composer })
+  const b = await h.agentFiles('request_campaign_launch', { ...launchInput, expected_eligible: 412 })
+  const d = await h.approvals.decide({ org_id: ORG, identity: { user_id: OPERATOR, verified: true, named: true }, approval_id: b.approval_id, decision: 'approve', payload_hash: b.payload_hash })
+  assert.deepEqual([d.state, d.execution_result.code], ['failed', 'eligible_changed'])
+  assert.equal(h.calls.launch[0].expected_eligible, 412)
+  // with the outcomes read and the policy in force the gateway says so at once
+  const g = world({ targets: DALLAS_TARGETS, outcomes: true })
+  assert.equal((await g.agentFiles('request_campaign_launch', { ...launchInput, expected_eligible: 412 })).refused, 'EXPECTED_ELIGIBLE_NOT_USED_BY_AUTOPILOT')
+  assert.ok((await g.agentFiles('request_campaign_launch', launchInput)).approval_id)
+})
+
+test('a request that ENDED never blocks its retry (apr_25550384 failed, every identical re-file returned it): the same launch against unchanged state is a new approval, linked retry_of when the outcomes read is applied', async () => {
+  for (const outcomes of [false, true]) {
+    let calls = 0
+    const w = world({ targets: DALLAS_TARGETS, outcomes, launch: () => (++calls === 1 ? { ok: false, error: 'launch_blocked' } : { ok: true, state: 'active', mode: 'now', eligible: 300, inserted: 100 }) })
+    const L1 = await w.agentFiles('request_campaign_launch', launchInput)
+    await w.run()
+    assert.equal((await w.capStore.getApproval(ORG, L1.approval_id)).state, 'failed')
+    assert.equal(w.rows.get(DRAFT).status, 'draft', 'unchanged state')
+    w.advance(60_000)
+    const L2 = await w.agentFiles('request_campaign_launch', { ...launchInput, client_request_id: 'req-launch-retry' })
+    assert.ok(L2.approval_id && L2.approval_id !== L1.approval_id, `outcomes ${outcomes}: a NEW approval, not the failed one`)
+    assert.equal(L2.state, 'pending')
+    if (outcomes) {
+      assert.equal(L2.intended_change.retry_of_approval_id, L1.approval_id, 'linked to the request it retries')
+      assert.match(L2.summary[0], /^Retry of apr_/)
+    } else assert.equal(L2.intended_change.retry_of_approval_id, undefined)
+    await w.run()
+    assert.equal((await w.capStore.getApproval(ORG, L2.approval_id)).state, 'executed', `outcomes ${outcomes}`)
+  }
+  assert.ok(OUTCOMES_SQL.includes("if ic ? 'retry_of_approval_id' and not exists ("), 'the writer verifies the link')
 })

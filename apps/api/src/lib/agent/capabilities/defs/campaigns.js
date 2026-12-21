@@ -258,7 +258,12 @@ export const campaignCapabilities = [
     async executeApproved(change, ctx) {
       // under the owner's standing policy (campaign autopilot) the launch says so, and re-checks the freshly built audience
       const ap = ctx.autopilot || null
-      const r = await ctx.services.campaigns.launch({ campaign_id: change.campaign_id, launch_key: `agent-approval:${ctx.approval_id}`, start: change.start, expected_eligible: change.expected_eligible ?? undefined, operator: ctx.approver,
+      // expected_eligible is a HUMAN reviewer's exact-match pin (the Composer refuses eligible_changed when the rebuilt
+      // launch_ready differs). A policy-decided launch runs up to a runner cycle or more later while eligibility is
+      // re-checked every 10 minutes, so the pin would almost always refuse it (apr_25550384, 2026-12-21): under the policy
+      // it is not passed; the audience guard re-checks the FRESHLY built audience instead, and the ceiling / campaign size
+      // bound the volume. A named operator's approval keeps the exact match.
+      const r = await ctx.services.campaigns.launch({ campaign_id: change.campaign_id, launch_key: `agent-approval:${ctx.approval_id}`, start: change.start, expected_eligible: ap ? undefined : (change.expected_eligible ?? undefined), operator: ctx.approver,
         audit: ap ? { source: 'campaign_autopilot_policy', authority: 'auto_approved', approval_id: ctx.approval_id, policy_id: ap.authority?.policy_id || null } : { source: 'agent_approval', approval_id: ctx.approval_id },
         ...(ap ? { authority: ap.authority, audience_guard: ap.audienceGuard } : {}) })
       const back = await loadCampaign(ctx.services, change.campaign_id)

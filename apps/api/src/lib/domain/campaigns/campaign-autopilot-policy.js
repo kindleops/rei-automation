@@ -15,6 +15,7 @@
 // autopilot decides nothing.
 //
 // Fail closed everywhere: an unreadable fact, a missing value or an unknown shape is "outside the policy".
+import { isTransitionAllowed, normalizeCampaignStatus } from './campaign-state-machine.js'
 
 export const AUTOPILOT_HARD_DAILY_LIMIT = 10_000
 /** CODE FLOOR (founder): never autopiloted, whatever a policy says (Vacant Home). Also enforced by the table CHECK and the SQL writer. */
@@ -30,16 +31,30 @@ export const AUTOPILOT_CAPABILITIES = Object.freeze({
   build_targets: 'campaigns.prepare_build_targets_approval',
   throughput: 'campaigns.prepare_throughput_approval',
   auto_enqueue: 'campaigns.prepare_auto_enqueue_approval',
+  // 2026-12-21 (lc-drift-1221): retire a campaign that is not sending, so the agent frees the ceiling it holds
+  pause: 'campaigns.prepare_pause_approval',
 })
 export const AUTOPILOT_CAPABILITY_IDS = Object.freeze(Object.values(AUTOPILOT_CAPABILITIES))
 /** The gateway grants the owner's policy save keeps in step with the allowed agents (the definer sync function mints exactly these). */
-export const AUTOPILOT_GRANT_CAPABILITIES = Object.freeze(['campaigns.request_launch', 'campaigns.build_targets', 'campaigns.set_throughput', 'campaigns.request_auto_enqueue'])
+export const AUTOPILOT_GRANT_CAPABILITIES = Object.freeze(['campaigns.request_launch', 'campaigns.build_targets', 'campaigns.set_throughput', 'campaigns.request_auto_enqueue', 'campaigns.request_pause'])
 /** Campaign states the feeder feeds (run-campaign-outbound-feeder.js#findFeedableCampaigns). */
 export const LIVE_STATUSES = Object.freeze(['active', 'activating', 'live_limited'])
 /** States whose auto-queue campaigns do NOT count toward the daily ceiling (not yet launched, paused or ended); every
  * other state (scheduled, queued, activating, active, live_limited, anything unknown) counts: fail closed. */
 export const NOT_COUNTED_STATUSES = Object.freeze(['draft', 'built', 'paused', 'completed', 'archived', 'cancelled', 'failed'])
+/**
+ * Does a campaign occupy the daily ceiling? (lc-drift-1221 ruling, documented.) The ceiling bounds what the FEEDER turns
+ * into sends, so a campaign counts exactly when the feeder feeds it or will without anyone deciding anything:
+ *   auto-queue on and not draft / built / paused / ended, AND, for a LIVE status (active / activating / live_limited),
+ *   the store's feeder fact `feeds_now` is not false (run-campaign-outbound-feeder.js#findFeedableCampaigns: a live
+ *   campaign is fed only with a production-launch stamp or a live (non-proof) queue history).
+ * auto_send_enabled is NOT the test: the feeder stopped requiring it (a schedule-live campaign is fed without it) and the
+ * cockpit's transmission rules disagree about it, so "auto_send off" is no evidence that a campaign will not send. A
+ * scheduled / queued / activating campaign counts (it goes live on its own); an unknown fact counts (fail closed). A
+ * dead campaign that still holds the ceiling is retired by request_campaign_pause.
+ */
 export const countsTowardCeiling = (c) => c?.auto_queue_enabled === true && !NOT_COUNTED_STATUSES.includes(String(c?.status ?? '').trim().toLowerCase())
+  && !(LIVE_STATUSES.includes(String(c?.status ?? '').trim().toLowerCase()) && c?.feeds_now === false)
 export const LAUNCHABLE_STATUSES = Object.freeze(['draft', 'built'])
 /** build-targets under the policy: a draft / built campaign, or a running one (never a paused, closed or failed one). */
 export const BUILDABLE_STATUSES = Object.freeze([...LAUNCHABLE_STATUSES, ...LIVE_STATUSES])
@@ -319,6 +334,12 @@ export function clampThroughput(policy, { campaign, requested = {}, liveCampaign
     if (s === null || !isInt(s) || s < INTERVAL_BOUNDS.min || s > INTERVAL_BOUNDS.max) return { ok: false, code: 'INTERVAL_INVALID' }
     out.send_interval_seconds = s
   }
+  if (requested.campaign_size !== undefined || requested.total_cap !== undefined) {
+    const z = campaignSizeChange(requested, campaign)
+    if (!z.ok) return { ok: false, code: z.code }
+    out.campaign_size = z.campaign_size
+    if (z.total_cap !== undefined) out.total_cap = z.total_cap
+  }
   if (!Object.keys(out).length) return { ok: false, code: 'NOTHING_TO_ADJUST' }
   const clamped = out.daily_cap !== undefined && out.daily_cap !== num(requested.daily_cap)
   return { ok: true, code: null, ...out, clamped, reasons: uniq(reasons) }
@@ -351,6 +372,7 @@ export const ACTION_OF_CAPABILITY = Object.freeze({
   [AUTOPILOT_CAPABILITIES.build_targets]: 'build_campaign_targets',
   [AUTOPILOT_CAPABILITIES.throughput]: 'set_campaign_throughput',
   [AUTOPILOT_CAPABILITIES.auto_enqueue]: 'request_campaign_auto_enqueue',
+  [AUTOPILOT_CAPABILITIES.pause]: 'request_campaign_pause',
 })
 
 /** The requesting agent an approval names (written by the gateway's definer from the intent's own agent_id). */
@@ -360,3 +382,149 @@ export function requesterOf(approval) {
   return AGENT_ID_RE.test(a) && low(ic.source) === `action_gateway:${a}` ? a : null
 }
 export const agentAllowed = (policy, agentId) => Boolean(agentId) && (policy?.allowed_agents || []).map(low).includes(low(agentId))
+
+// ── lc-drift-1221: requests that cannot execute as filed, serialization, ceiling occupancy, retiring dead campaigns ──
+export const CAMPAIGN_SIZE_MAX = 100_000
+export const COMPOSER_SIZES = Object.freeze(['all', 'custom'])
+
+/**
+ * A campaign-size change (the Composer's own rule, campaign-composer.js#composerCampaignPayload): 'all' = every eligible
+ * seller (no total cap), 'custom' = the stated total_cap (1 to 100,000). Only while the Composer edits the campaign
+ * (draft / built): a launched campaign's size is commanded in Campaign Command. { ok, code?, campaign_size, total_cap? }
+ */
+export function campaignSizeChange(requested = {}, campaign = null) {
+  const size = low(requested.campaign_size)
+  if (!COMPOSER_SIZES.includes(size)) return { ok: false, code: 'CAMPAIGN_SIZE_INVALID' }
+  if (campaign && !LAUNCHABLE_STATUSES.includes(low(campaign.status))) return { ok: false, code: 'CAMPAIGN_SIZE_NOT_EDITABLE' }
+  if (size === 'all') return requested.total_cap === undefined || requested.total_cap === null ? { ok: true, campaign_size: 'all' } : { ok: false, code: 'CAMPAIGN_SIZE_INVALID' }
+  const n = num(requested.total_cap)
+  if (n === null || !isInt(n) || n < 1 || n > CAMPAIGN_SIZE_MAX) return { ok: false, code: 'CAMPAIGN_SIZE_INVALID' }
+  return { ok: true, campaign_size: 'custom', total_cap: n }
+}
+
+/**
+ * What a launch request lacks that its REQUESTER must supply first (the campaign row alone decides it, no policy needed).
+ * Each is refused by the policy judge or by the Composer launch itself, and each fix changes a field the launch approval
+ * is bound to (daily_cap, template_use_case, campaign_size / total_cap), so a request filed without it could only ever be
+ * cancelled or drift. null = none. { code, defects: [codes], fix }
+ */
+export function launchRequestDefect(campaign) {
+  const md = campaign?.metadata && typeof campaign.metadata === 'object' ? campaign.metadata : {}
+  const defects = []
+  if (num(campaign?.daily_cap) === null) defects.push('DAILY_CAP_REQUIRED')
+  if (!low(md.template_use_case)) defects.push('STRATEGY_MISSING')
+  const size = low(md.composer_campaign_size)
+  if (!COMPOSER_SIZES.includes(size) || (size === 'custom' && !(num(campaign?.total_cap) > 0))) defects.push('CAMPAIGN_SIZE_REQUIRED')
+  if (!defects.length) return null
+  const FIX = {
+    DAILY_CAP_REQUIRED: 'set_campaign_throughput changes.daily_cap, then request the launch',
+    STRATEGY_MISSING: 'the campaign has no strategy (template_use_case): draft it again with one',
+    CAMPAIGN_SIZE_REQUIRED: 'set_campaign_throughput changes.campaign_size (all, or custom with total_cap), then request the launch',
+  }
+  return { code: defects[0], defects, fix: FIX[defects[0]] }
+}
+
+/**
+ * Refusals that end an agent's request at once (approval CANCELLED with the code, audited) instead of leaving it
+ * pending: the request can never execute as filed. Either its requester must change a field the approval is bound to
+ * (so it would drift), or the intended change itself is invalid. Everything else outside the policy still waits for a
+ * named operator, as before.
+ */
+export const REQUESTER_FIXABLE = Object.freeze({
+  launch: Object.freeze(['DAILY_CAP_REQUIRED', 'STRATEGY_MISSING', 'CAMPAIGN_SIZE_REQUIRED']),
+  throughput: Object.freeze(['DAILY_CAP_INVALID', 'INTERVAL_INVALID', 'NOTHING_TO_ADJUST', 'CAMPAIGN_SIZE_INVALID', 'CAMPAIGN_SIZE_NOT_EDITABLE']),
+  build_targets: Object.freeze([]),
+  auto_enqueue: Object.freeze([]),
+  pause: Object.freeze(['ALREADY_PAUSED']),
+})
+export const requesterFixable = (action, code) => (REQUESTER_FIXABLE[action] || []).includes(String(code || ''))
+
+/** The live states of an approval (it may still be decided / is being executed). */
+const LIVE_APPROVAL = ['pending', 'executing']
+const ms = (v) => { const t = Date.parse(v); return Number.isFinite(t) ? t : null }
+/** When an approval stopped being live (decided / executed / expired), null = still live at `now`. */
+function liveUntil(a, now) {
+  if (LIVE_APPROVAL.includes(a?.state)) { const e = ms(a.expires_at); return a.state === 'pending' && e !== null && e <= now ? e : null }
+  return Math.max(...[a?.executed_at, a?.decided_at, a?.updated_at, a?.created_at].map(ms).filter((x) => x !== null))
+}
+
+/**
+ * PENDING-CHANGE SERIALIZATION (lc-drift-1221). One autopilot-decidable request per campaign at a time: a request filed
+ * while another autopilot request of the SAME campaign was live (pending or executing) and NOT waiting for a human is
+ * refused: LAUNCH_PENDING when that one is a launch, else CAMPAIGN_CHANGE_PENDING. The gateway's writer refuses it at
+ * filing (synchronously); this is the runner's mirror for anything filed before that writer was applied.
+ * A request already judged outside the policy (waiting for a named operator) does not block: the agent may fix the cause
+ * itself, and once its own change executes the human-waiting request drifts and is CANCELLED at once (STATE_DRIFTED, the
+ * changed fields named), never left to strand.
+ *   x         the pending approval being decided        all  the recent autopilot approvals (any state)
+ *   humanAt   approval_id → the first time it was judged human_required (ms), if ever
+ * Returns { approval_id, action, code } of the blocker, or null.
+ */
+export function blockingRequest(x, all = [], humanAt = new Map(), now = Date.now()) {
+  const cid = low(x?.target?.campaign_id)
+  if (!cid) return null
+  const filed = ms(x.created_at)
+  if (filed === null) return null
+  const earlier = all
+    .filter((y) => y && y.approval_id !== x.approval_id && AUTOPILOT_CAPABILITY_IDS.includes(y.capability_id) && low(y.target?.campaign_id) === cid)
+    .filter((y) => { const c = ms(y.created_at); return c !== null && (c < filed || (c === filed && String(y.approval_id) < String(x.approval_id))) })
+    .filter((y) => { const until = liveUntil(y, now); return until === null || until > filed })
+    .filter((y) => { const h = humanAt.get(y.approval_id); return !(Number.isFinite(h) && h <= filed) })
+    .sort((a, b) => ms(a.created_at) - ms(b.created_at))
+  const y = earlier[0]
+  if (!y) return null
+  const launch = y.capability_id === AUTOPILOT_CAPABILITIES.launch
+  return { approval_id: y.approval_id, action: launch ? 'launch' : Object.keys(AUTOPILOT_CAPABILITIES).find((k) => AUTOPILOT_CAPABILITIES[k] === y.capability_id), code: launch ? 'LAUNCH_PENDING' : 'CAMPAIGN_CHANGE_PENDING' }
+}
+
+/**
+ * Who occupies the daily ceiling, for a campaign about to add its cap: the counted campaigns (countsTowardCeiling) other
+ * than this one, their caps, the room left. The breakdown an agent needs to free room itself (lower a cap, or retire a
+ * campaign that is not sending with request_campaign_pause).
+ */
+export function ceilingOccupancy(policy, counted = [], campaign = null) {
+  const others = counted.filter((c) => countsTowardCeiling(c) && low(c.id) !== low(campaign?.id))
+  const used = liveCapSum(others)
+  const ceiling = effectiveCeiling(policy)
+  const cap = num(campaign?.daily_cap)
+  return {
+    ceiling,
+    used: Number.isFinite(used) ? used : 'unbounded',
+    room: Number.isFinite(used) ? Math.max(0, ceiling - used) : 0,
+    this_campaign_daily_cap: cap,
+    fits: cap !== null && Number.isFinite(used) && used + cap <= ceiling,
+    occupied_by: others.slice(0, 25).map((c) => ({ campaign_id: c.id, name: clean(c.name).slice(0, 80) || null, status: low(c.status) || null, daily_cap: num(c.daily_cap), auto_send_enabled: c.auto_send_enabled ?? null, feeds_now: c.feeds_now ?? null })),
+  }
+}
+
+/**
+ * Is a campaign NOT sending (the retire path's precondition)? auto_send off, or nothing queued and nothing sent in the
+ * last 24 hours. An unknown count is "sending" (fail closed).
+ */
+export function notSending(facts) {
+  if (!facts) return false
+  if (facts.auto_send_enabled !== true) return true
+  return facts.queued === 0 && facts.sent_24h === 0
+}
+
+/**
+ * request_campaign_pause under the policy: never an excluded / never-autopilot campaign; only a campaign the lifecycle may
+ * pause; only one that is not sending (a pause of a sending campaign goes to a human, or to the pause_campaign safety
+ * action where an agent holds it). { ok, code, checks }
+ */
+export function pauseVerdict(policy, campaign, facts) {
+  const checks = []
+  const add = (check, ok, detail) => { checks.push(detail === undefined ? { check, ok } : { check, ok, detail }); return ok }
+  if (!campaign?.id) return { ok: false, code: 'CAMPAIGN_NOT_FOUND', checks }
+  const id = low(campaign.id)
+  if (!add('not_never_autopilot', !NEVER_AUTOPILOT_CAMPAIGN_IDS.includes(id))) return { ok: false, code: 'CAMPAIGN_NEVER_AUTOPILOT', checks }
+  if (!add('not_excluded_campaign', !(policy.excluded_campaign_ids || []).map(low).includes(id))) return { ok: false, code: 'CAMPAIGN_EXCLUDED', checks }
+  const flag = excludedFlagOf(policy, campaign)
+  if (!add('no_excluded_flag', !flag, flag || undefined)) return { ok: false, code: 'EXCLUDED_FLAG', checks }
+  const from = normalizeCampaignStatus(campaign.status)
+  if (from === 'paused') { add('not_paused', false); return { ok: false, code: 'ALREADY_PAUSED', checks } }
+  if (!add('pausable', isTransitionAllowed(from, 'paused'), from)) return { ok: false, code: 'CAMPAIGN_NOT_PAUSABLE', checks }
+  const quiet = notSending(facts)
+  if (!add('not_sending', quiet, facts ? { auto_send_enabled: facts.auto_send_enabled ?? null, queued: facts.queued ?? null, sent_24h: facts.sent_24h ?? null } : 'unreadable')) return { ok: false, code: 'CAMPAIGN_SENDING', checks }
+  return { ok: true, code: null, checks }
+}

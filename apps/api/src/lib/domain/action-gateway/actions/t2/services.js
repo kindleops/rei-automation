@@ -50,5 +50,9 @@ export function createT2Services({ db }) {
     humanRequest: (intentId, token, request) => rpc(db, 'action_gateway_dw_human_request', { p_intent_id: intentId, p_lease_token: token, p_request: request }),
     // the campaign autopilot's request writer (PROPOSED_20261219120000_campaign_autopilot.sql)
     autopilotRequest: (intentId, token, request) => rpc(db, 'action_gateway_dw_autopilot_request', { p_intent_id: intentId, p_lease_token: token, p_request: request }),
+    // the autopilot facts the gateway may read (PROPOSED_20261221120000_campaign_autopilot_outcomes.sql): the policy's
+    // ceiling, the auto-queue campaigns + their feeder facts, one campaign's recent autopilot requests. Throws when the
+    // read is not applied; callers treat that as "not available" (behaviour before the link).
+    autopilotFacts: (campaignId) => rpc(db, 'action_gateway_autopilot_facts', { p_campaign_id: campaignId }),
   })
 }

@@ -1,7 +1,7 @@
 // CAMPAIGN AUTOPILOT: the database reads and writes (service-role Supabase client). Every read fails CLOSED: an error
 // becomes a thrown READ_FAILED (the runner then decides nothing) or an explicit "unknown" the pure rules treat as
 // outside the policy. Nothing here decides anything; campaign-autopilot-policy.js holds the rules.
-import { STOP_KEYS, countsTowardCeiling } from './campaign-autopilot-policy.js'
+import { STOP_KEYS, LIVE_STATUSES, countsTowardCeiling } from './campaign-autopilot-policy.js'
 
 export const POLICY_TABLE = 'campaign_autopilot_policy'
 export const AUDIT_TABLE = 'campaign_autopilot_audit'
@@ -65,9 +65,41 @@ export async function campaignRow(db, id) {
 /** The campaigns that count toward the ceiling and that the feeder feeds once live: auto-queue on and not draft / built /
  * paused / ended (scheduled and activating included; an unknown state counts). */
 export async function liveCampaigns(db) {
-  const r = await db.from('campaigns').select('id,name,status,market,daily_cap,send_interval_seconds,auto_queue_enabled,emergency_stop_at,metadata').eq('auto_queue_enabled', true)
+  const r = await db.from('campaigns').select('id,name,status,market,daily_cap,send_interval_seconds,auto_queue_enabled,auto_send_enabled,emergency_stop_at,metadata').eq('auto_queue_enabled', true)
   if (r?.error) throw fail('live_campaigns', r.error)
-  return (r?.data || []).filter(countsTowardCeiling)
+  const rows = (r?.data || []).filter(countsTowardCeiling)
+  // the feeder fact of every LIVE one (policy#countsTowardCeiling): fed only with a production-launch stamp or a live
+  // queue history, never while its own emergency stop is set. An unreadable fact leaves it counted (fail closed).
+  const live = rows.filter((c) => LIVE_STATUSES.includes(String(c.status ?? '').trim().toLowerCase()))
+  if (live.length) {
+    const [{ hasLiveQueueHistory }, { isCampaignProductionLaunch }] = await Promise.all([import('./run-campaign-outbound-feeder.js'), import('./campaign-live-execution.js')])
+    for (const c of live) {
+      if (String(c.emergency_stop_at ?? '').trim()) { c.feeds_now = false; continue }
+      if (isCampaignProductionLaunch(c)) { c.feeds_now = true; continue }
+      try { c.feeds_now = await hasLiveQueueHistory(db, c.id) } catch { /* unknown: counted */ }
+    }
+  }
+  return rows.filter(countsTowardCeiling)
+}
+
+/** The queue states that are still to be sent (campaign-progress.js#ACTIVE_QUEUE_STATUSES). */
+export const QUEUED_STATUSES = Object.freeze(['queued', 'scheduled', 'pending', 'ready', 'approved', 'processing', 'sending'])
+
+/**
+ * Is a campaign sending? { auto_send_enabled, queued, sent_24h } for the retire path (policy#notSending). A count that
+ * cannot be read is null (unknown: "sending", fail closed); an unreadable campaign is null.
+ */
+export async function sendingFacts(db, campaignId, { now = Date.now() } = {}) {
+  if (!UUID_RE.test(String(campaignId || ''))) return null
+  const c = await db.from('campaigns').select('id,auto_send_enabled').eq('id', String(campaignId)).limit(1)
+  if (c?.error || !(c?.data || [])[0]) return null
+  const count = async (q) => { try { const r = await q; return r?.error || !Number.isFinite(r?.count) ? null : r.count } catch { return null } }
+  const since = new Date(now - 86_400_000).toISOString()
+  const [queued, sent24] = await Promise.all([
+    count(db.from('send_queue').select('id', { count: 'exact', head: true }).eq('campaign_id', String(campaignId)).in('queue_status', [...QUEUED_STATUSES])),
+    count(db.from('send_queue').select('id', { count: 'exact', head: true }).eq('campaign_id', String(campaignId)).gte('sent_at', since)),
+  ])
+  return { auto_send_enabled: c.data[0].auto_send_enabled === true, queued, sent_24h: sent24 }
 }
 
 /**
