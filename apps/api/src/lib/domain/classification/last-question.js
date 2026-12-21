@@ -37,7 +37,7 @@ function questionSentences(body) {
 // Not a rent question even with a monthly word (independent review 2026-12-20): terms / note / carry / payments /
 // walk-away wording ("What would you need per month if we did terms?", "…monthly to carry the note…"), the mortgage,
 // taxes, insurance — and any price / ownership / offer wording in the same sentence.
-const NOT_RENT_RE = /\b(?:terms|note|carry|carrying|carried|payments?|walk[-\s]?away|financ\w*|seller\s+financ\w*|owner\s+financ\w*|mortgage|loan|hipoteca|taxes|impuestos|insurance|seguro|pay\s+you|we\s+pay|need\s+(?:per|a|each)\s+month|necesita(?:r[ií]a)?\s+al\s+mes)\b/i
+export const NOT_RENT_RE = /\b(?:terms|note|carry|carrying|carried|payments?|walk[-\s]?away|financ\w*|seller\s+financ\w*|owner\s+financ\w*|mortgage|loan|hipoteca|taxes|impuestos|insurance|seguro|pay\s+you|we\s+pay|need\s+(?:per|a|each)\s+month|necesita(?:r[ií]a)?\s+al\s+mes)\b/i
 const OTHER_QUESTION_RE = /\b(?:price|asking|number\s+in\s+mind|want\s+for|take\s+for|sell(?:ing)?\s+(?:it|for)|offer|owe|own(?:er)?|still\s+own|precio|due[ñn]o|vender|oferta)\b/i
 /** Is this question sentence about the property's rent / income (and nothing else)? */
 function isRentQuestion(s) {

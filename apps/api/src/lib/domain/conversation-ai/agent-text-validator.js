@@ -30,7 +30,7 @@
 import { validateOutbound, askedInOpenBurst, AUTOMATION_DISCLOSURE_RE, validateWriterSafety } from './outbound-validator.js'
 import { buildCanonicalLedger } from './fact-ledger.js'
 import { moneyMentions } from './validator.js'
-import { asksRentOrIncome } from '../classification/last-question.js'
+import { asksRentOrIncome, NOT_RENT_RE } from '../classification/last-question.js'
 import { claimedNames } from './playbook/v3/style-validator.js'
 import { isStopRequest } from './stop-request.js'
 import { conditionGroundingReasons, conditionEvidenceOf, conditionFamiliesIn } from './condition-grounding.js'
@@ -117,14 +117,31 @@ function sentenceAmounts(sentence) {
   return [...new Set(moneyMentions(sentence).map((m) => Math.round(Number(m.amount) || 0)).filter((n) => n > 0)
     .concat((sentence.match(/\$\s?[0-9][0-9,]*(?:\.[0-9]+)?|\b[0-9]{1,3}(?:,[0-9]{3})+\b|\b[0-9]{2,3}\s?k\b|\b[0-9]{4,7}\b/gi) || []).map(toAmount)).filter((n) => n > 0))]
 }
-/** The text without the QUESTIONS that only echo the seller's own rent / income figures (monthly band). */
+// Re-review 2026-12-20: an echo is one of a WHITELIST of CONFIRMATION shapes only — anything else with a figure (a
+// "Would $900 a month work?", "How about $900 a month on terms?", "Could you do $900 a month?") is a PROPOSAL and needs a
+// permit. EN: "Is that $X a month (for both units / in total)?", "So $X a month (in total / altogether / combined)(, right)?",
+// "That's $X a month?"; ES: "¿Eso es $X al mes (en total)?", "¿Entonces $X al mes (en total)?", "¿Son $X al mes (en total)?".
+const ECHO_AMOUNT = String.raw`(?:about\s+|around\s+|unos\s+|como\s+)?\$?\s*[0-9][0-9,]*(?:\.[0-9]{1,2})?\s*k?`
+const ECHO_MONTH = String.raw`(?:a|per|each)\s+month|\/\s*mo(?:nth)?|monthly`
+const ECHO_MONTH_ES = String.raw`al\s+mes|por\s+mes|mensuales?`
+const ECHO_TAIL = String.raw`(?:\s+(?:in\s+total|total|altogether|all\s+together|combined|in\s+rent|of\s+rent|for\s+(?:both|all|the)\s+(?:\w+\s+)?(?:units?|doors|apartments|sides)))*`
+const ECHO_TAIL_ES = String.raw`(?:\s+(?:en\s+total|de\s+renta|por\s+(?:las|los)\s+(?:dos|tres|cuatro)\s+(?:unidades|apartamentos)))*`
+const LEAD_IN = String.raw`^\s*(?:(?:ok(?:ay)?|got\s+it|thanks|thank\s+you|great|perfect|understood|gracias|perfecto|entendido)[^.?!]{0,20}?[,.!]?\s+)?`
+const ECHO_SHAPES = [
+  new RegExp(`${LEAD_IN}is\\s+that\\s+${ECHO_AMOUNT}\\s+(?:${ECHO_MONTH})${ECHO_TAIL}\\s*\\?\\s*$`, 'i'),
+  new RegExp(`${LEAD_IN}so\\s+${ECHO_AMOUNT}\\s+(?:${ECHO_MONTH})${ECHO_TAIL}(?:\\s*,?\\s*right)?\\s*\\?\\s*$`, 'i'),
+  new RegExp(`${LEAD_IN}that'?s\\s+${ECHO_AMOUNT}\\s+(?:${ECHO_MONTH})${ECHO_TAIL}(?:\\s*,?\\s*right)?\\s*\\?\\s*$`, 'i'),
+  new RegExp(`${LEAD_IN}¿?\\s*(?:eso\\s+es|entonces|son|serían|serian)\\s+${ECHO_AMOUNT}\\s+(?:${ECHO_MONTH_ES})${ECHO_TAIL_ES}(?:\\s*,?\\s*(?:verdad|correcto|cierto))?\\s*\\?\\s*$`, 'iu'),
+]
+export const isConfirmationEchoShape = (sentence) => ECHO_SHAPES.some((re) => re.test(String(sentence || '')))
+/** The text without the CONFIRMATION questions that only echo the seller's own rent / income figures (monthly band). */
 export function withoutSellerFigureEchoes(t, thread) {
   const theirs = rentFiguresOf(thread)
   if (!theirs.size) return t
   return t.split(/(?<=[.?!])\s+/).filter((sentence) => {
     const amounts = sentenceAmounts(sentence)
-    const echo = /\?\s*$/.test(sentence) && amounts.length > 0 && amounts.every((n) => n <= MONTHLY_RENT_BAND_MAX && theirs.has(n))
-      && RENT_CUE_RE.test(sentence) && !OURS_TO_PAY_RE.test(sentence) && !isOfferTermsSentence(sentence) && !SELLER_PRICE_CUE_RE.test(sentence.replace(RENT_CUE_RE, ' '))
+    const echo = isConfirmationEchoShape(sentence) && amounts.length > 0 && amounts.every((n) => n <= MONTHLY_RENT_BAND_MAX && theirs.has(n))
+      && !NOT_RENT_RE.test(sentence) && !OURS_TO_PAY_RE.test(sentence) && !isOfferTermsSentence(sentence)
     return !echo
   }).join(' ')
 }

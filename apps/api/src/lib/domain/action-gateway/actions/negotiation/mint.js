@@ -60,13 +60,32 @@ const deny = (code, evidence = {}) => ({ decision: 'deny', code, evidence })
 const decisionOf = (input) => ({ decision_id: input.decision_id, kind: input.kind, amount: input.amount, max_price: input.max_price ?? input.amount, structure: input.structure, terms: input.terms,
   projected_net_profit: input.projected_net_profit, profit_basis: input.profit_basis, expires_in_hours: input.expires_in_hours })
 
-/** The portfolio's properties as LeadCommand RECORDS them: the deal's own property + the other ids, each one found. */
-async function recordedPortfolio(reads, input) {
+// LeadCommand's own property record (type, units, class, owner): the term class and the portfolio's owner come from it
+const PROPERTY_RECORD_FIELDS = 'property_id,property_type,units_count,master_owner_id,asset_subclass,normalized_asset_subclass,property_group,original_property_type,asset_type,commercial_property_type,property_class,asset_class,normalized_asset_class,is_self_storage,is_commercial_retail,market'
+async function propertyRecord(reads, id) {
+  try {
+    const r = await reads.client.from('properties').select(PROPERTY_RECORD_FIELDS).eq('property_id', String(id)).limit(1)
+    if (!r?.error && r?.data?.[0]) return r.data[0]
+  } catch { /* the narrow read below */ }
+  try { return await reads.property(id) } catch { return null }
+}
+
+/**
+ * The portfolio as LeadCommand RECORDS it (re-review 2026-12-20): every other property must exist AND share the deal
+ * property's owner (properties.master_owner_id, non-null) — two unrelated properties never make a portfolio.
+ */
+async function recordedPortfolio(reads, input, dealProperty = null) {
   const others = [...new Set((input.portfolio_property_ids || []).map(String).filter((x) => x !== String(input.property_id)))]
-  if (!others.length) return { count: 0, refs: [], missing: 0 }
+  if (!others.length) return { count: 0, refs: [], missing: 0, other_owner: 0 }
+  const owner = String(dealProperty?.master_owner_id ?? '').trim()
   let missing = 0
-  for (const id of others) { let p = null; try { p = await reads.property(id) } catch { p = null } if (!p) missing += 1 }
-  return { count: missing ? 0 : others.length + 1, refs: others.map((id) => pref(id)), missing }
+  let otherOwner = 0
+  for (const id of others) {
+    const p = await propertyRecord(reads, id)
+    if (!p) { missing += 1; continue }
+    if (!owner || String(p.master_owner_id ?? '').trim() !== owner) otherOwner += 1
+  }
+  return { count: missing || otherOwner ? 0 : others.length + 1, refs: others.map((id) => pref(id)), missing, other_owner: otherOwner }
 }
 
 async function standingOf(store) {
@@ -91,9 +110,8 @@ export const MINT_LOGIC = Object.freeze({
     if (!state?.scope_hash || !state?.thread_ref) throw gwErr('refused', 'SCOPE_UNRESOLVED', 'the thread / property scope could not be resolved')
     const d = decisionOf(input)
     // the term class from LeadCommand's own property record (the database re-derives it and never accepts a looser one)
-    let property = null
-    try { property = await reads.property(input.property_id) } catch { property = null }
-    const portfolio = await recordedPortfolio(reads, input)
+    const property = await propertyRecord(reads, input.property_id)
+    const portfolio = await recordedPortfolio(reads, input, property)
     return { thread_id: resource.id, property_ref: pref(input.property_id), scope_hash: state.scope_hash, thread_ref: state.thread_ref,
       policy_id: s.policy_id, policy_version: s.version, term_class: termClassOf({ property, portfolioCount: portfolio.count }),
       ...(portfolio.refs.length ? { portfolio_property_refs: portfolio.refs } : {}), decision: d }
@@ -113,8 +131,11 @@ export const MINT_LOGIC = Object.freeze({
       property = a?.property || null
       engineMao = a?.plan?.available ? num(a.plan.mao?.amount) : null
     } catch { return deny('UNDERWRITING_UNREADABLE') }
-    const portfolio = await recordedPortfolio(reads, input)
+    const dealRecord = await propertyRecord(reads, input.property_id)
+    if (dealRecord) property = { ...(property || {}), ...dealRecord }
+    const portfolio = await recordedPortfolio(reads, input, dealRecord)
     if (portfolio.missing) return deny('PORTFOLIO_PROPERTY_NOT_FOUND', { missing: portfolio.missing })
+    if (portfolio.other_owner) return deny('PORTFOLIO_PROPERTY_NOT_SAME_OWNER', { not_same_owner: portfolio.other_owner })
     const v = evaluateMint({ standing: s, decision: decisionOf(input), property, portfolioCount: portfolio.count, engineMao, now: now() })
     if (!v.ok) return deny(v.code, { reasons: v.reasons.slice(0, 16), term_class: v.term_class || null })
     return { decision: 'allow', envelope_ref: `standing_policy:${s.policy_id}`,

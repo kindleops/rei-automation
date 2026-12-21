@@ -89,7 +89,7 @@ const ORG = '00000000-0000-4000-8000-0000000000c1'
 const THREAD = '11111111-1111-4111-8111-111111111111'
 const future = () => new Date(Date.now() + 86_400_000).toISOString()
 const past = () => new Date(Date.now() - 1000).toISOString()
-function world({ policyRow = ROW, held = false, grants = ['negotiation.mint_send_authorization'], ceiling = 4 } = {}) {
+function world({ policyRow = ROW, held = false, grants = ['negotiation.mint_send_authorization'], ceiling = 4, records = null } = {}) {
   const own = mintAgentCredential(PEPPER)
   const calls = { authorizeEnvelope: [], domainWrite: [], refused: [] }
   let intent = null
@@ -110,7 +110,8 @@ function world({ policyRow = ROW, held = false, grants = ['negotiation.mint_send
   }
   const reads = {
     async thread(id) { return id === THREAD ? { id, thread_key: '+15555550123', property_id: '227876842', market: 'Minneapolis' } : null },
-    async property(id) { return id === '227876842' ? { ...SFR, market: 'Minneapolis' } : null },
+    async property(id) { return records ? (records[id] || null) : id === '227876842' ? { ...SFR, market: 'Minneapolis' } : null },
+    ...(records ? { client: { from: () => { let id = null; const b = { select: () => b, eq: (_c, v) => { id = v; return b }, limit: async () => ({ data: records[id] ? [records[id]] : [], error: null }) }; return b } } } : {}),
   }
   const services = { holdCheck: async () => ({ held }), loadOfferAuthority: async () => ({ property: SFR, plan: { available: false } }) }
   const gateway = createActionGateway({ store, reads, services, pepper: PEPPER, dataOrgId: ORG })
@@ -157,4 +158,23 @@ test('review: commercial terms for a portfolio only when every property is RECOR
   // an SFR + a portfolio id LeadCommand does not record → refused
   let r = await w.gateway.call({ credential: w.token, ...MINT({ client_request_id: 'mint-0000002', structure: 'portfolio', portfolio_property_ids: ['999999'] }) })
   assert.deepEqual([r.ok, r.code], [false, 'PORTFOLIO_PROPERTY_NOT_FOUND'], JSON.stringify(r))
+})
+
+test('re-review: a portfolio is the deal owner\'s recorded properties only (master_owner_id); unrelated properties refuse', async () => {
+  const records = {
+    '227876842': { ...SFR, master_owner_id: 'mo_1' },
+    '300001': { property_id: '300001', property_type: 'Single Family Residential', units_count: 1, master_owner_id: 'mo_1' },
+    '300002': { property_id: '300002', property_type: 'Single Family Residential', units_count: 1, master_owner_id: 'mo_other' },
+  }
+  const commercialTerms = { closing_days: 90, earnest_money: 1000, as_is: true, closing_costs_paid_by: 'buyer', inspection_period_business_days: 30, assignable: true, extended_due_diligence: true }
+  let w = world({ records })
+  let r = await w.gateway.call({ credential: w.token, ...MINT({ client_request_id: 'mint-0000003', structure: 'portfolio', portfolio_property_ids: ['300002'], terms: commercialTerms }) })
+  assert.deepEqual([r.ok, r.code], [false, 'PORTFOLIO_PROPERTY_NOT_SAME_OWNER'], JSON.stringify(r))
+  w = world({ records })
+  r = await w.gateway.call({ credential: w.token, ...MINT({ client_request_id: 'mint-0000004', structure: 'portfolio', portfolio_property_ids: ['300001'], terms: commercialTerms }) })
+  assert.equal(r.ok, true, JSON.stringify(r))
+  // an owner the deal property does not record never matches
+  w = world({ records: { ...records, '227876842': { ...SFR, master_owner_id: null }, '300001': { ...records['300001'], master_owner_id: null } } })
+  r = await w.gateway.call({ credential: w.token, ...MINT({ client_request_id: 'mint-0000005', structure: 'portfolio', portfolio_property_ids: ['300001'], terms: commercialTerms }) })
+  assert.deepEqual([r.ok, r.code], [false, 'PORTFOLIO_PROPERTY_NOT_SAME_OWNER'], JSON.stringify(r))
 })

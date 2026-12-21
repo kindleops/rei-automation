@@ -135,6 +135,8 @@ test('review: hostile / legal, stop-like and suppression-candidate inbounds keep
     [{ ...base, automation_decision: { next_action: 'mark_human_review', audit_reason: 'possible_stop_language' } }, 'unclear'],
     [{ ...base, automation_decision: { next_action: 'mark_human_review', audit_reason: 'attorney_mentioned' } }, 'unclear'],
     [{ ...base, automation_decision: { next_action: 'mark_human_review', canonical_intent: 'wrong_number' } }, null],
+    [{ ...base, automation_decision: { next_action: 'mark_human_review', suppression_candidate: true } }, 'unclear'],
+    [{ ...base, automation_decision: { next_action: 'mark_human_review', hold_pending_sends: true } }, 'unclear'],
   ]) {
     assert.deepEqual(agentOwnedReviewFields(fields, { agent_id: 'agt_sloane', intent }), fields, JSON.stringify([intent, fields.automation_decision]))
   }

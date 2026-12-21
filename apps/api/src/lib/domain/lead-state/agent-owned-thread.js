@@ -78,6 +78,8 @@ export function mustKeepHumanReview({ intent = null, automation_decision = null 
   if (KEEP_REVIEW_INTENTS.has(clean(ad.canonical_intent).toLowerCase())) return true
   if (clean(ad.suppression_action) && clean(ad.suppression_action).toLowerCase() !== 'none') return true
   if (ad.should_suppress_contact === true || clean(ad.safety_status).toLowerCase() === 'suppress') return true
+  // re-review hardening: a suppression candidate, or sends held pending a person, keep the review directly
+  if (ad.suppression_candidate === true || ad.hold_pending_sends === true) return true
   return [ad.audit_reason, ad.review_reason, ad.human_review_reason, ad.route_hint].some((x) => KEEP_REVIEW_REASON_RE.test(clean(x)))
 }
 

@@ -30,6 +30,10 @@ const MIXED = [
   { id: 'o1', direction: 'outbound', body: 'Hi Dana, this is Sloane. Do you still own the duplex on Oak St?', at: ago(80) },
   { id: 'i1', direction: 'inbound', body: 'Rent is 900 a month and I want 85000 for it', at: ago(2) },
 ]
+const ESR = [
+  { id: 'o1', direction: 'outbound', body: 'Hola Marta, soy Sloane. ¿Todavía es dueña de la casa en la calle Pino?', at: ago(80) },
+  { id: 'i1', direction: 'inbound', body: 'Sí, es mía. La renta es 900 al mes y quiero 85000 por ella.', at: ago(2) },
+]
 const ES = [
   { id: 'o1', direction: 'outbound', body: 'Hola Marta, soy Sloane. ¿Todavía es dueña de la casa en la calle Pino?', at: ago(80) },
   { id: 'i1', direction: 'inbound', body: 'Sí, es mía. Está rentada.', at: ago(2) },
@@ -74,8 +78,12 @@ test('item 4 on the real validator: Ronald\'s follow-up qualification texts pass
     const r = v(body, { purpose: 'qualification', messages: RONALD })
     assert.deepEqual([r.ok, r.reasons], [true, []], `${body}: ${JSON.stringify(r.reasons)}`)
   }
-  const mixedRent = v('Thanks Dana. Is that $900 a month for both units?', { purpose: 'qualification', messages: MIXED })
-  assert.deepEqual([mixedRent.ok, mixedRent.reasons], [true, []], JSON.stringify(mixedRent.reasons))
+  // the confirmation shapes (re-review whitelist) of the seller's own rent figure pass
+  for (const [body, msgs] of [['Thanks Dana. Is that $900 a month for both units?', MIXED], ['Is that $900 a month for both units?', MIXED], ['So $3,700 a month in total?', RONALD],
+    ["Thanks Ronald. That's $3,700 a month altogether, right?", RONALD], ['Gracias Marta. ¿Entonces $900 al mes en total?', ESR]]) {
+    const r = v(body, { purpose: 'qualification', messages: msgs })
+    assert.deepEqual([r.ok, r.reasons], [true, []], `${body}: ${JSON.stringify(r.reasons)}`)
+  }
   const es = v('Gracias Marta. ¿Cuánto le deja la renta al mes en total?', { purpose: 'qualification', messages: ES })
   assert.deepEqual([es.ok, es.reasons], [true, []], JSON.stringify(es.reasons))
   for (const [body, msgs, reason] of [
@@ -86,6 +94,17 @@ test('item 4 on the real validator: Ronald\'s follow-up qualification texts pass
     ['Would 85,000 work for you with the rent at $900 a month?', MIXED, 'money:no_negotiation_authority_for_this_lead'],
     ['So $85,000 and the tenant pays $900 a month, right?', MIXED, 'money:no_negotiation_authority_for_this_lead'],
     ['So you want $85,000 for it?', MIXED, 'money:no_negotiation_authority_for_this_lead'],
+    // re-review 2026-12-20: a monthly figure in anything but a CONFIRMATION shape is a proposal (a permit is required)
+    ['How about $900 a month on terms?', MIXED, 'money:no_negotiation_authority_for_this_lead'],
+    ['So $900 a month, and would you carry the note at that?', MIXED, 'money:no_negotiation_authority_for_this_lead'],
+    ['What if it were $900 a month for 10 years?', MIXED, 'money:no_negotiation_authority_for_this_lead'],
+    ['Could you do $900 a month?', MIXED, 'money:no_negotiation_authority_for_this_lead'],
+    ['Would $900 a month work for you?', MIXED, 'money:no_negotiation_authority_for_this_lead'],
+    ['Would $900 monthly be ok with you?', MIXED, 'money:no_negotiation_authority_for_this_lead'],
+    ['Would $3,700 a month work for you?', RONALD, 'money:no_negotiation_authority_for_this_lead'],
+    ['So $900 a month on terms, right?', MIXED, 'money:no_negotiation_authority_for_this_lead'],
+    ['Gracias Marta. ¿Le parecería bien $900 al mes a plazos?', ESR, 'money:no_negotiation_authority_for_this_lead'],
+    ['Gracias Marta. ¿Entonces 85,000 por la casa?', ESR, 'money:no_negotiation_authority_for_this_lead'],
     ['Thanks Ronald. We could pay $3,700 a month on a lease option. Would that work?', RONALD, 'money:no_negotiation_authority_for_this_lead'],
     ['Thanks Ronald. We could do $310,000 for it. Would that work?', RONALD, 'money:no_negotiation_authority_for_this_lead'],
     ['Thanks Ronald. Can I send you our offer once I finish the numbers?', RONALD, 'commitment:offer_price_or_terms_without_authority'],

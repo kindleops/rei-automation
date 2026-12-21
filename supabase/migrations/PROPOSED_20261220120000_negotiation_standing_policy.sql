@@ -169,7 +169,7 @@ returns text language plpgsql stable security definer set search_path = pg_catal
 declare
   i action_gateway.action_intents%rowtype; p public.negotiation_standing_policy%rowtype; pol jsonb; d jsonb; t jsonb; c jsonb; b jsonb;
   v_amount numeric; v_max numeric; v_profit numeric; v_dispo numeric; v_days integer; v_insp integer; v_emd numeric; v_emd_max numeric; v_tier jsonb;
-  v_class text; v_tk text; v_pid text; v_units numeric; v_type text; v_hours integer; v_pf_total integer; v_pf_found integer;
+  v_class text; v_tk text; v_pid text; v_units numeric; v_type text; v_hours integer; v_pf_total integer; v_pf_found integer; v_pf_same integer; v_owner text;
 begin
   select * into i from action_gateway.action_intents where intent_id = p_intent_id;
   if i.intent_id is null then return 'INTENT_NOT_FOUND'; end if;
@@ -201,10 +201,15 @@ begin
   select pr.units_count::numeric, lower(coalesce(pr.property_type, '')) into v_units, v_type from public.properties pr where pr.property_id = v_pid;
   -- LeadCommand's OWN records decide (independent review 2026-12-20): the property record (commercial / 5+ units / land)
   -- or a portfolio of >= 2 RECORDED properties; a caller's structure label never does
-  select count(*), count(pr.property_id) into v_pf_total, v_pf_found
+  -- a portfolio (re-review 2026-12-20): every other property RECORDED and owned by the deal property's owner
+  -- (properties.master_owner_id, non-null): two unrelated properties never make a portfolio
+  select nullif(btrim(coalesce(pr.master_owner_id::text, '')), '') into v_owner from public.properties pr where pr.property_id = v_pid;
+  select count(*), count(pr.property_id), count(pr.property_id) filter (where v_owner is not null and btrim(coalesce(pr.master_owner_id::text, '')) = v_owner)
+    into v_pf_total, v_pf_found, v_pf_same
     from jsonb_array_elements_text(coalesce(i.params -> 'portfolio_property_refs', '[]'::jsonb)) x(ref)
     left join public.properties pr on pr.property_id = action_gateway.decode_property_ref(x.ref);
   if v_pf_total <> v_pf_found then return 'PORTFOLIO_PROPERTY_NOT_FOUND'; end if;
+  if v_pf_found <> v_pf_same then return 'PORTFOLIO_PROPERTY_NOT_SAME_OWNER'; end if;
   v_class := case when coalesce(v_units, 0) >= 5 or v_pf_found >= 1
                        or v_type ~ '(commercial|office|retail|industrial|storage|hotel|motel|mobile home park|apartment|land|vacant|lot|mixed)' then 'commercial' else 'residential' end;
   if coalesce(i.params ->> 'term_class', 'residential') = 'commercial' and v_class = 'residential' then return 'TERMS_OUTSIDE_POLICY'; end if;
