@@ -212,7 +212,7 @@ test('PG campaign draft: create_campaign_draft (through the service) makes ONE d
     const back = await sterling('get_campaign', { campaign_id: id })
     assert.equal(back.ok, true, JSON.stringify(back))
     assert.deepEqual([back.result.campaign.campaign_id, back.result.campaign.status, back.result.campaign.is_draft, back.result.campaign.pinned_properties, back.result.campaign.drafted_by_agent, back.result.campaign.launch],
-      [id, 'draft', true, 3, 'agt_sterling', 'human_only'])
+      [id, 'draft', true, 3, 'agt_sterling', 'request_campaign_launch'])
     assert.equal((await sterling('get_campaign', { campaign_id: crypto.randomUUID() })).error.code, 'CAMPAIGN_NOT_FOUND')
     // the audience read-back: the exact pinned set (as a digest, no ids returned) and how many may not be contacted now
     assert.deepEqual([back.result.campaign.audience.pinned_properties, back.result.campaign.audience.digest, back.result.campaign.audience.ineligible_now],

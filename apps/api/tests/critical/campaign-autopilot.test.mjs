@@ -1120,25 +1120,40 @@ test('a request that ENDED never blocks its retry (apr_25550384 failed, every id
 })
 
 // ── lc-drift-1221 #7: apr_f00cc5c5 failed audience_outside_policy: the target read was capped at 1,000 rows ─────────
-/** A Supabase-shaped client that behaves like PostgREST with max-rows 1,000: every response is capped at 1,000 rows. */
-function cappedClient({ targets = [], properties = [], failPageAt = null, maxRows = 1000 } = {}) {
+/** A Supabase-shaped client that behaves like PostgREST with max-rows 1,000: every response is capped at 1,000 rows.
+ * Supports what the store uses (select with count / head, eq, in, gt, or "status.is.null,status.not.in.(..)", order,
+ * limit, range). onRead(table, n) runs before the n-th data read of a table (concurrent writes under a paged read). */
+function cappedClient({ targets = [], properties = [], campaigns = [], failPageAt = null, maxRows = 1000, onRead = null } = {}) {
   const calls = []
-  const tables = { campaign_targets: targets, properties }
+  const tables = { campaign_targets: targets, properties, campaigns }
+  const reads = {}
   const from = (table) => {
-    const q = { table, filters: [], range: null, count: false, order: null }
+    const q = { table, filters: [], range: null, count: false, head: false, order: null, limit: null }
     const b = {
-      select: (_cols, opts) => { q.count = opts?.count === 'exact'; return b },
+      select: (_cols, opts) => { q.count = opts?.count === 'exact'; q.head = opts?.head === true; return b },
       eq: (k, v) => { q.filters.push((r) => r[k] === v); return b },
       in: (k, vs) => { q.filters.push((r) => vs.includes(r[k])); return b },
+      gt: (k, v) => { q.filters.push((r) => String(r[k]) > String(v)); return b },
+      or: (expr) => {
+        const m = /^status\.is\.null,status\.not\.in\.\((.*)\)$/.exec(expr)
+        assert.ok(m, `unsupported or(): ${expr}`)
+        const list = m[1].split(',')
+        q.filters.push((r) => r.status === null || r.status === undefined || !list.includes(r.status))
+        return b
+      },
       order: (k) => { q.order = k; return b },
+      limit: (n) => { q.limit = n; return b },
       range: (a, z) => { q.range = [a, z]; return b },
       then: (res, rej) => {
-        calls.push({ table, range: q.range })
-        if (table === 'campaign_targets' && failPageAt !== null && q.range && q.range[0] >= failPageAt) return Promise.resolve({ data: null, error: { message: 'page failed' } }).then(res, rej)
+        if (!q.head) { reads[table] = (reads[table] || 0) + 1; if (onRead) onRead(table, reads[table], tables) }
+        calls.push({ table, head: q.head, limit: q.limit, range: q.range })
+        if (table === 'campaign_targets' && !q.head && failPageAt !== null && reads[table] >= failPageAt) return Promise.resolve({ data: null, error: { message: 'page failed' } }).then(res, rej)
         let rows = tables[table].filter((r) => q.filters.every((f) => f(r)))
         if (q.order) rows = [...rows].sort((x, y) => String(x[q.order]).localeCompare(String(y[q.order])))
         const count = rows.length
+        if (q.head) return Promise.resolve({ data: null, error: null, count: q.count ? count : null }).then(res, rej)
         if (q.range) rows = rows.slice(q.range[0], q.range[1] + 1)
+        if (q.limit !== null) rows = rows.slice(0, q.limit)
         rows = rows.slice(0, maxRows) // the PostgREST cap
         return Promise.resolve({ data: rows, error: null, count: q.count ? count : null }).then(res, rej)
       },
@@ -1163,7 +1178,9 @@ test('target evidence is read in pages ≤ 1,000 (PostgREST max-rows): 1,387 tar
   const db = cappedClient(mkTargets(HOT, 1387))
   const f = await targetFacts(db, HOT)
   assert.deepEqual([f.total, f.incomplete, f.markets, f.null_market, f.min_score, f.null_score], [1387, undefined, ['Dallas, TX'], 0, 78, 0])
-  assert.deepEqual(db.calls.filter((c) => c.table === 'campaign_targets').map((c) => c.range), [[0, 999], [1000, 1999]], 'two pages, none above 1,000')
+  const pages = db.calls.filter((c) => c.table === 'campaign_targets' && !c.head)
+  assert.equal(pages.length, 2, 'two keyset pages')
+  assert.ok(pages.every((c) => c.limit <= 1000), 'none above 1,000')
   // the incident: the old single read came back with 1,000 of 1,387 ⇒ incomplete ⇒ TARGETS_UNREADABLE; now inside
   assert.deepEqual(targetsInsidePolicy(policyRow({ allowed_markets: ['*'], min_acquisition_score: null }), f), { ok: true, code: null })
   assert.equal(targetsInsidePolicy(policyRow(), f).ok, true, 'Dallas, score ≥ 60')
@@ -1177,13 +1194,49 @@ test('target evidence is read in pages ≤ 1,000 (PostgREST max-rows): 1,387 tar
   assert.equal(targetsInsidePolicy(policyRow({ allowed_markets: ['*'], min_acquisition_score: null }), big).ok, true)
   assert.equal(targetsInsidePolicy(policyRow({ allowed_markets: ['*'], min_acquisition_score: null }), { total: 0, markets: [] }).code, 'NO_TARGETS')
   // a page that errors: the read fails (READ_FAILED), nothing is taken as evidence
-  await assert.rejects(targetFacts(cappedClient({ ...mkTargets(HOT, 1387), failPageAt: 1000 }), HOT), (e) => e.code === 'READ_FAILED')
-  // rows vanishing under the read: incomplete with its reason
-  const shrinking = cappedClient(mkTargets(HOT, 1387))
-  const realFrom = shrinking.from
-  let n = 0
-  shrinking.from = (t) => { const b = realFrom(t); if (t !== 'campaign_targets') return b; n += 1; if (n > 1) { const then = b.then; b.then = (res, rej) => then((r) => res({ ...r, data: [] }), rej) } return b }
-  assert.equal((await targetFacts(shrinking, HOT)).reason, 'TARGETS_READ_INCOMPLETE')
+  await assert.rejects(targetFacts(cappedClient({ ...mkTargets(HOT, 1387), failPageAt: 2 }), HOT), (e) => e.code === 'READ_FAILED')
+  // review R2: concurrent writes under the paged read (a row inserted below the cursor, one deleted above it: the
+  // total is unchanged, a row was skipped): never complete evidence
+  const t = mkTargets(HOT, 1387)
+  const churn = cappedClient({ ...t, onRead: (table, n, tables) => {
+    if (table !== 'campaign_targets' || n !== 2) return
+    tables.campaign_targets.push({ id: 't000000a', campaign_id: HOT, property_id: 'p000000', priority_score: 80 })
+    tables.campaign_targets.splice(tables.campaign_targets.findIndex((x) => x.id === 't001386'), 1)
+  } })
+  assert.equal((await targetFacts(churn, HOT)).reason, 'TARGETS_READ_INCOMPLETE')
+})
+
+test('review of df958377 / da789860: "not sending" never trusts auto_send (B1); the ceiling read is complete or fails (R1); activating and emergency-stopped campaigns keep their place (R3); the writer pauses what the lifecycle pauses', async () => {
+  const { pauseVerdict, notSending } = await import('../../src/lib/domain/campaigns/campaign-autopilot-policy.js')
+  const p = policyRow({ allowed_markets: ['*'], min_acquisition_score: null })
+  const live = { id: LIVE, name: 'x', status: 'active' }
+  // B1: auto_send off but sending ⇒ NOT retirable; unknown counts ⇒ not retirable; only both counts read and zero
+  assert.equal(pauseVerdict(p, live, { auto_send_enabled: false, queued: 500, sent_24h: 300 }).code, 'CAMPAIGN_SENDING')
+  assert.equal(pauseVerdict(p, live, { auto_send_enabled: false, queued: null, sent_24h: null }).code, 'CAMPAIGN_SENDING')
+  assert.equal(pauseVerdict(p, live, { auto_send_enabled: false, queued: 0, sent_24h: null }).code, 'CAMPAIGN_SENDING')
+  assert.equal(pauseVerdict(p, live, { auto_send_enabled: true, queued: 0, sent_24h: 0 }).ok, true)
+  assert.equal(pauseVerdict(p, { ...live, status: 'live_limited' }, { queued: 0, sent_24h: 0 }).ok, true, 'live_limited is active to the lifecycle')
+  assert.equal(notSending(null), false)
+  assert.ok(OUTCOMES_SQL.includes("'live_limited', 'started', 'live_scheduled') then"), 'the writer pauses the same states (aliases included)')
+  // R3
+  assert.equal(countsTowardCeiling({ status: 'activating', auto_queue_enabled: true, daily_cap: 500, feeds_now: false }), true, 'activating always counts')
+  assert.equal(countsTowardCeiling({ status: 'live_limited', auto_queue_enabled: true, daily_cap: 500, feeds_now: false }), false)
+  // R1: 1,043 auto-queue campaigns, most ended; 1,150 counted ones: read completely (paged), filtered in the database
+  const { liveCampaigns } = await import('../../src/lib/domain/campaigns/campaign-autopilot-store.js')
+  const rows = []
+  for (let i = 0; i < 1100; i += 1) rows.push({ id: `c${String(i).padStart(5, '0')}`, status: 'archived', auto_queue_enabled: true, daily_cap: 750 })
+  for (let i = 0; i < 1150; i += 1) rows.push({ id: `d${String(i).padStart(5, '0')}`, status: i % 2 ? 'scheduled' : 'activating', auto_queue_enabled: true, daily_cap: 1, emergency_stop_at: i === 0 ? '2026-12-21T00:00:00Z' : null })
+  rows.push({ id: 'e00000', status: null, auto_queue_enabled: true, daily_cap: 1 })
+  const db = cappedClient({ campaigns: rows })
+  const got = await liveCampaigns(db)
+  assert.equal(got.length, 1151, 'every counted campaign, past the 1,000-row cap; a NULL status counts; a stopped one counts')
+  assert.ok(db.calls.filter((c) => c.table === 'campaigns' && !c.head).every((c) => c.limit <= 1000))
+  // a read that changes under it fails (an under-counted ceiling would fail open)
+  const moving = cappedClient({ campaigns: rows.map((r) => ({ ...r })), onRead: (table, n, tables) => { if (table === 'campaigns' && n === 2) tables.campaigns.push({ id: 'd00000a', status: 'scheduled', auto_queue_enabled: true, daily_cap: 9 }) } })
+  await assert.rejects(liveCampaigns(moving), (e) => e.code === 'READ_FAILED')
+  // the gateway's facts: an emergency stop does not take a running campaign off the ceiling
+  const { countedFromFacts } = await import('../../src/lib/domain/action-gateway/actions/campaigns/autopilot.js')
+  assert.equal(countedFromFacts({ campaigns: [{ id: 'x', status: 'active', auto_queue_enabled: true, daily_cap: 5, emergency_stop: true, production_launch: true }] })[0].feeds_now, true)
 })
 
 test('a refused policy launch records WHY: the audience guard\'s code (audience_outside_policy) and the readiness blocker codes (launch_blocked)', async () => {

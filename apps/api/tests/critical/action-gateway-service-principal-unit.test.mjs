@@ -244,7 +244,7 @@ test('campaign drafts: T1 internal write of the ONE draft writer; closed schema;
   assert.equal(w.intents.length, 0)
   // the read-back projection: ids, codes and counts only
   const v = campaignView({ id: CAMPAIGN, name: 'Call 312 555 0161 list', status: 'Draft', metadata: { target_filters: { properties: [{ field_key: 'properties.property_id', value: ['1', '2'] }] }, composer_source: { kind: 'action_gateway', agent_id: 'agt_sterling' } } })
-  assert.deepEqual([v.campaign_id, v.status, v.is_draft, v.pinned_properties, v.drafted_through_gateway, v.drafted_by_agent, v.launch], [CAMPAIGN, 'draft', true, 2, true, 'agt_sterling', 'human_only'])
+  assert.deepEqual([v.campaign_id, v.status, v.is_draft, v.pinned_properties, v.drafted_through_gateway, v.drafted_by_agent, v.launch], [CAMPAIGN, 'draft', true, 2, true, 'agt_sterling', 'request_campaign_launch'])
   assert.ok(!/312/.test(v.name), 'a phone in a name is masked')
 })
 

@@ -165,7 +165,9 @@ begin
         select id, lower(btrim(coalesce(status, ''))) status into c from public.campaigns where id = (p ->> 'campaign_id')::uuid;
         if c.id is null then return action_gateway.finish_intent(i.intent_id, 'failed', 'CAMPAIGN_NOT_FOUND', '{}'::jsonb); end if;
         if c.status = 'paused' then return action_gateway.finish_intent(i.intent_id, 'refused', 'ALREADY_PAUSED', '{}'::jsonb); end if;
-        if c.status not in ('queued', 'scheduled', 'activating', 'active', 'failed') then
+        -- the lifecycle's pausable states (campaign-state-machine.js, legacy aliases included: live_limited = active,
+        -- started = activating, live_scheduled = scheduled)
+        if c.status not in ('queued', 'scheduled', 'activating', 'active', 'failed', 'live_limited', 'started', 'live_scheduled') then
           return action_gateway.finish_intent(i.intent_id, 'refused', 'CAMPAIGN_NOT_PAUSABLE', jsonb_build_object('from_status', c.status));
         end if;
       when 'request_campaign_auto_enqueue' then

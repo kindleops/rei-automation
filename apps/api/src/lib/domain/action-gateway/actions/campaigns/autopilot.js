@@ -38,7 +38,7 @@ import { gwErr } from '../../errors.js'
 import { client, TEXT, ISO_TIME, HHMM } from '../t2/_schema.js'
 import { agentSource, cleanText, deny, allow } from '../t2/shared.js'
 import { campaignSnapshot } from '../t2/requests.js'
-import { launchRequestDefect, ceilingOccupancy, campaignSizeChange, contactWindowChange, LIVE_STATUSES, NEVER_AUTOPILOT_CAMPAIGN_IDS, CAMPAIGN_SIZE_MAX } from '../../../campaigns/campaign-autopilot-policy.js'
+import { launchRequestDefect, ceilingOccupancy, campaignSizeChange, contactWindowChange, FEEDER_FACT_STATUSES, NEVER_AUTOPILOT_CAMPAIGN_IDS, CAMPAIGN_SIZE_MAX } from '../../../campaigns/campaign-autopilot-policy.js'
 import { normalizeCampaignStatus, isTransitionAllowed } from '../../../campaigns/campaign-state-machine.js'
 
 export const AUTOPILOT_WRITE = 'action_gateway_dw_autopilot_request'
@@ -109,9 +109,10 @@ export async function autopilotFacts(services, campaignId) {
 export function countedFromFacts(facts) {
   return (Array.isArray(facts?.campaigns) ? facts.campaigns : []).map((c) => {
     const status = low(c.status)
-    const live = LIVE_STATUSES.includes(status)
+    const running = FEEDER_FACT_STATUSES.includes(status)
+    // an emergency-stopped campaign keeps its place on the ceiling (fail closed: its cap returns when the stop clears)
     return { id: c.id, name: c.name ?? null, status, daily_cap: c.daily_cap ?? null, auto_queue_enabled: c.auto_queue_enabled === true, auto_send_enabled: c.auto_send_enabled ?? null,
-      ...(live ? { feeds_now: c.emergency_stop === true ? false : (c.production_launch === true || c.live_queue_history === true) } : {}) }
+      ...(running ? { feeds_now: c.production_launch === true || c.live_queue_history === true } : {}) }
   })
 }
 
@@ -185,7 +186,7 @@ export const AUTO_ENQUEUE_SPEC = spec({
 export const PAUSE_SPEC = spec({
   name: 'request_campaign_pause',
   title: 'Request a pause of a campaign that is not sending (autopilot policy or a human decides)',
-  description: 'Ask to pause (retire) ONE campaign that is not sending (auto_send off, or nothing queued and nothing sent in 24 hours), to free the daily ceiling it holds. Under the owner\'s autopilot policy it is approved for a campaign that is not excluded and not sending; otherwise a named operator decides. Runs the campaign lifecycle pause (public.campaign_transition_status); resuming is a human decision (request_campaign_resume). Read the outcome with get_campaign (campaign.autopilot).',
+  description: 'Ask to pause (retire) ONE campaign that is not sending (nothing queued and nothing sent in the last 24 hours), to free the daily ceiling it holds. Under the owner\'s autopilot policy it is approved for a campaign that is not excluded and not sending; otherwise a named operator decides. Runs the campaign lifecycle pause (public.campaign_transition_status); resuming is a human decision (request_campaign_resume). Read the outcome with get_campaign (campaign.autopilot).',
   capability: 'campaigns.request_pause', resource: 'campaign',
   input: obj({ ...client, campaign_id: UUID, reason: REASON }, ['client_request_id', 'campaign_id', 'reason']),
   wraps: { service: 'capabilities campaigns.prepare_pause_approval → campaign-automation-service#applyCampaignLifecycleAction(pause) → public.campaign_transition_status', module: 'apps/api/src/lib/agent/capabilities/defs/action-gateway-requests.js' },

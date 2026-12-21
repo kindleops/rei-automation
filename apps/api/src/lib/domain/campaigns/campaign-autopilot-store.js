@@ -1,7 +1,7 @@
 // CAMPAIGN AUTOPILOT: the database reads and writes (service-role Supabase client). Every read fails CLOSED: an error
 // becomes a thrown READ_FAILED (the runner then decides nothing) or an explicit "unknown" the pure rules treat as
 // outside the policy. Nothing here decides anything; campaign-autopilot-policy.js holds the rules.
-import { STOP_KEYS, LIVE_STATUSES, countsTowardCeiling } from './campaign-autopilot-policy.js'
+import { STOP_KEYS, FEEDER_FACT_STATUSES, NOT_COUNTED_STATUSES, countsTowardCeiling } from './campaign-autopilot-policy.js'
 
 export const POLICY_TABLE = 'campaign_autopilot_policy'
 export const AUDIT_TABLE = 'campaign_autopilot_audit'
@@ -62,19 +62,59 @@ export async function campaignRow(db, id) {
   return (r?.data || [])[0] || null
 }
 
-/** The campaigns that count toward the ceiling and that the feeder feeds once live: auto-queue on and not draft / built /
- * paused / ended (scheduled and activating included; an unknown state counts). */
+/** PostgREST caps every response at max-rows (1,000 by default): every multi-row read here is paged no larger. */
+export const PAGE_SIZE = 1000
+
+/**
+ * Read EVERY row of a filtered table, keyset-paged by id (stable under concurrent inserts / deletes, unlike offsets over
+ * random uuids), de-duplicated by id, and counted before and after. { rows, complete } — complete only when the count
+ * read at the end equals the distinct rows read (lc-drift-1221 review R1 / R2). A page error throws READ_FAILED.
+ */
+export async function readAllById(db, table, cols, where, what, { pageSize = PAGE_SIZE, max = Infinity } = {}) {
+  const size = Math.max(1, Math.min(Number(pageSize) || PAGE_SIZE, PAGE_SIZE))
+  const count = async () => {
+    const r = await where(db.from(table).select('id', { count: 'exact', head: true }))
+    if (r?.error) throw fail(what, r.error)
+    return Number.isFinite(r?.count) ? r.count : null
+  }
+  const before = await count()
+  if (before === null) return { rows: [], complete: false, count: null, reason: 'COUNT_UNREADABLE' }
+  if (before > max) return { rows: [], complete: false, count: before, reason: 'ABOVE_LIMIT' }
+  const byId = new Map()
+  let last = null
+  for (;;) {
+    let q = where(db.from(table).select(cols))
+    if (last !== null) q = q.gt('id', last)
+    const r = await q.order('id', { ascending: true }).limit(size)
+    if (r?.error) throw fail(what, r.error)
+    const page = r?.data || []
+    for (const x of page) byId.set(String(x.id), x)
+    if (page.length < size) break
+    last = page[page.length - 1].id
+    if (byId.size > Math.min(max, before) + size) break // runaway guard: the table grew under the read
+  }
+  const after = await count()
+  const rows = [...byId.values()]
+  return { rows, count: after, complete: after !== null && after === rows.length, reason: after === rows.length ? null : 'CHANGED_UNDER_READ' }
+}
+
+/**
+ * The campaigns that count toward the ceiling (policy#countsTowardCeiling): auto-queue on and not draft / built / paused /
+ * ended, filtered in the database (a NULL status is kept: it counts) and read completely (paged; a read that cannot be
+ * made complete FAILS: an under-counted ceiling would fail open). The feeder fact of a RUNNING one (active / live_limited):
+ * fed only with a production-launch stamp or a live queue history; an unreadable fact leaves it counted. An
+ * emergency-stopped or activating campaign always counts (its cap returns when it runs).
+ */
 export async function liveCampaigns(db) {
-  const r = await db.from('campaigns').select('id,name,status,market,daily_cap,send_interval_seconds,auto_queue_enabled,auto_send_enabled,emergency_stop_at,metadata').eq('auto_queue_enabled', true)
-  if (r?.error) throw fail('live_campaigns', r.error)
-  const rows = (r?.data || []).filter(countsTowardCeiling)
-  // the feeder fact of every LIVE one (policy#countsTowardCeiling): fed only with a production-launch stamp or a live
-  // queue history, never while its own emergency stop is set. An unreadable fact leaves it counted (fail closed).
-  const live = rows.filter((c) => LIVE_STATUSES.includes(String(c.status ?? '').trim().toLowerCase()))
-  if (live.length) {
+  const notCounted = `(${NOT_COUNTED_STATUSES.join(',')})`
+  const read = await readAllById(db, 'campaigns', 'id,name,status,market,daily_cap,send_interval_seconds,auto_queue_enabled,auto_send_enabled,emergency_stop_at,metadata',
+    (q) => q.eq('auto_queue_enabled', true).or(`status.is.null,status.not.in.${notCounted}`), 'live_campaigns')
+  if (!read.complete) throw fail('live_campaigns', `incomplete read (${read.reason || 'unknown'})`)
+  const rows = read.rows.filter(countsTowardCeiling)
+  const running = rows.filter((c) => FEEDER_FACT_STATUSES.includes(String(c.status ?? '').trim().toLowerCase()))
+  if (running.length) {
     const [{ hasLiveQueueHistory }, { isCampaignProductionLaunch }] = await Promise.all([import('./run-campaign-outbound-feeder.js'), import('./campaign-live-execution.js')])
-    for (const c of live) {
-      if (String(c.emergency_stop_at ?? '').trim()) { c.feeds_now = false; continue }
+    for (const c of running) {
       if (isCampaignProductionLaunch(c)) { c.feeds_now = true; continue }
       try { c.feeds_now = await hasLiveQueueHistory(db, c.id) } catch { /* unknown: counted */ }
     }
@@ -102,40 +142,28 @@ export async function sendingFacts(db, campaignId, { now = Date.now() } = {}) {
   return { auto_send_enabled: c.data[0].auto_send_enabled === true, queued, sent_24h: sent24 }
 }
 
-/** PostgREST caps every response at max-rows (1,000 by default): campaign targets are read in pages no larger. */
-export const TARGET_PAGE_SIZE = 1000
+export const TARGET_PAGE_SIZE = PAGE_SIZE
 
 /**
  * The target facts that may stand as audience evidence: { total, markets, null_market, min_score, null_score }.
  * The market is the PROPERTY's (public.properties.market), never campaign_targets.market: that column falls back to the
  * campaign's own market and is not evidence of where the seller is. The score is the build's priority_score (the
  * property's final_acquisition_score at build).
- * Read in pages of TARGET_PAGE_SIZE ordered by id (lc-drift-1221, 2026-12-21 apr_f00cc5c5: one .range(0, 4999) read came
- * back capped at 1,000 rows of 1,387, was taken as "incomplete" and refused every launch of a campaign above 1,000 targets).
- * Fail closed: a page error throws READ_FAILED; more targets than TARGET_EVIDENCE_LIMIT ⇒ { incomplete, reason:
- * TARGETS_EXCEED_EVIDENCE_LIMIT } (an explicit bound, rows not read); fewer rows than counted (changing under the read)
- * ⇒ { incomplete, reason: TARGETS_READ_INCOMPLETE }. A property that cannot be read is an unknown market.
+ * Read COMPLETELY, keyset-paged by id (lc-drift-1221 #7, 2026-12-21 apr_f00cc5c5: one .range(0, 4999) read came back
+ * capped at 1,000 of 1,387 rows and refused every launch above 1,000 targets; review R2: offset paging over random ids
+ * could skip or repeat a row under concurrent writes). Fail closed: a page error throws READ_FAILED; more targets than
+ * TARGET_EVIDENCE_LIMIT ⇒ { incomplete, reason: TARGETS_EXCEED_EVIDENCE_LIMIT } (an explicit bound, rows not read);
+ * a count that changed under the read ⇒ { incomplete, reason: TARGETS_READ_INCOMPLETE }. A property that cannot be read
+ * is an unknown market.
  */
 export async function targetFacts(db, campaignId, { pageSize = TARGET_PAGE_SIZE, limit = TARGET_EVIDENCE_LIMIT } = {}) {
-  const size = Math.max(1, Math.min(Number(pageSize) || TARGET_PAGE_SIZE, TARGET_PAGE_SIZE))
-  const page = async (from, withCount) => {
-    const r = await db.from('campaign_targets').select('id,property_id,priority_score', withCount ? { count: 'exact' } : undefined)
-      .eq('campaign_id', campaignId).order('id', { ascending: true }).range(from, from + size - 1)
-    if (r?.error) throw fail('campaign_targets', r.error)
-    return r
-  }
-  const first = await page(0, true)
-  const rows = [...(first?.data || [])]
-  const total = Number.isFinite(first?.count) ? first.count : null
-  if (total === null) return { total: rows.length, incomplete: true, reason: 'TARGETS_COUNT_UNREADABLE', markets: [], null_market: 1, min_score: null, null_score: 1 }
-  if (total > limit) return { total, incomplete: true, reason: 'TARGETS_EXCEED_EVIDENCE_LIMIT', limit, markets: [], null_market: 1, min_score: null, null_score: 1 }
-  let last = rows.length
-  while (rows.length < total && last > 0) {
-    const r = await page(rows.length, false)
-    last = (r?.data || []).length
-    rows.push(...(r?.data || []))
-  }
-  if (rows.length < total) return { total, incomplete: true, reason: 'TARGETS_READ_INCOMPLETE', read: rows.length, markets: [], null_market: 1, min_score: null, null_score: 1 }
+  const unknown = { markets: [], null_market: 1, min_score: null, null_score: 1 }
+  const read = await readAllById(db, 'campaign_targets', 'id,property_id,priority_score', (q) => q.eq('campaign_id', campaignId), 'campaign_targets', { pageSize, max: limit })
+  if (read.reason === 'COUNT_UNREADABLE') return { total: 0, incomplete: true, reason: 'TARGETS_COUNT_UNREADABLE', ...unknown }
+  if (read.reason === 'ABOVE_LIMIT') return { total: read.count, incomplete: true, reason: 'TARGETS_EXCEED_EVIDENCE_LIMIT', limit, ...unknown }
+  if (!read.complete) return { total: read.count ?? read.rows.length, incomplete: true, reason: 'TARGETS_READ_INCOMPLETE', read: read.rows.length, ...unknown }
+  const rows = read.rows
+  const total = rows.length
   const ids = [...new Set(rows.map((t) => String(t.property_id ?? '').trim()).filter(Boolean))]
   const marketOf = new Map()
   for (let i = 0; i < ids.length; i += 500) {

@@ -54,7 +54,11 @@ export const NOT_COUNTED_STATUSES = Object.freeze(['draft', 'built', 'paused', '
  * dead campaign that still holds the ceiling is retired by request_campaign_pause.
  */
 export const countsTowardCeiling = (c) => c?.auto_queue_enabled === true && !NOT_COUNTED_STATUSES.includes(String(c?.status ?? '').trim().toLowerCase())
-  && !(LIVE_STATUSES.includes(String(c?.status ?? '').trim().toLowerCase()) && c?.feeds_now === false)
+  && !(FEEDER_FACT_STATUSES.includes(String(c?.status ?? '').trim().toLowerCase()) && c?.feeds_now === false)
+/** The statuses whose feeder fact may take a campaign off the ceiling: running ones. 'activating' always counts (it is
+ * hydrating its first chunk now), and so does an emergency-stopped campaign (its cap returns the moment the stop
+ * clears): the store never sets feeds_now = false for a stop (review of da789860, R3). */
+export const FEEDER_FACT_STATUSES = Object.freeze(['active', 'live_limited'])
 export const LAUNCHABLE_STATUSES = Object.freeze(['draft', 'built'])
 /** build-targets under the policy: a draft / built campaign, or a running one (never a paused, closed or failed one). */
 export const BUILDABLE_STATUSES = Object.freeze([...LAUNCHABLE_STATUSES, ...LIVE_STATUSES])
@@ -534,18 +538,18 @@ export function ceilingOccupancy(policy, counted = [], campaign = null) {
 }
 
 /**
- * Is a campaign NOT sending (the retire path's precondition)? auto_send off, or nothing queued and nothing sent in the
- * last 24 hours. An unknown count is "sending" (fail closed).
+ * Is a campaign NOT sending (the retire path's precondition)? Nothing queued AND nothing sent in the last 24 hours, both
+ * counts read (an unknown count is "sending": fail closed). auto_send_enabled is NOT evidence: nothing gates transmission
+ * on it (Composer / autopilot launches leave it off and still send) (review of df958377, B1).
  */
 export function notSending(facts) {
   if (!facts) return false
-  if (facts.auto_send_enabled !== true) return true
-  return facts.queued === 0 && facts.sent_24h === 0
+  return Number.isInteger(facts.queued) && Number.isInteger(facts.sent_24h) && facts.queued === 0 && facts.sent_24h === 0
 }
 
 /**
  * request_campaign_pause under the policy: never an excluded / never-autopilot campaign; only a campaign the lifecycle may
- * pause; only one that is not sending (a pause of a sending campaign goes to a human, or to the pause_campaign safety
+ * pause; only one that is not sending (nothing queued, nothing sent in 24 hours) (a pause of a sending campaign goes to a human, or to the pause_campaign safety
  * action where an agent holds it). { ok, code, checks }
  */
 export function pauseVerdict(policy, campaign, facts) {

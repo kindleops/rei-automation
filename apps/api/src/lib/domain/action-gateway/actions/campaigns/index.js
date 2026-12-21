@@ -7,8 +7,9 @@
 //                          campaigns.create_draft, the same capability the agent capability plane's Campaign Composer
 //                          draft carries (agent/capabilities/defs/campaigns.js). Status DRAFT, always: the ONE
 //                          lease-bound writer (public.action_gateway_dw_campaign_draft) inserts a draft and nothing
-//                          else. It builds no targets, schedules nothing, queues nothing, sends nothing. A human
-//                          launches from Campaign Command; no gateway tool can launch, schedule or resume a campaign.
+//                          else. It builds no targets, schedules nothing, queues nothing, sends nothing. A launch is a
+//                          separate REQUEST (request_campaign_launch: the owner's autopilot policy or a named operator
+//                          decides; a human may also launch from Campaign Command); no gateway tool launches directly.
 //                          Idempotent per client_request_id (the gateway intent) AND per intent inside the writer (the
 //                          composer key is derived from the intent's idempotency key: a recovery re-execution finds the
 //                          draft it already made).
@@ -37,7 +38,7 @@ const n = (v) => (v === null || v === undefined || v === '' || !Number.isFinite(
 export const CREATE_DRAFT_SPEC = Object.freeze({
   name: 'create_campaign_draft',
   title: 'Create a campaign draft (never sent)',
-  description: 'Create a DRAFT campaign in LeadCommand\'s Campaign Composer for a pinned set of properties: property_ids and / or thread_ids (leads; each lead\'s property is pinned). Status is always draft: no targets are built, nothing is scheduled, queued or sent, and no gateway tool can launch it (a human launches from Campaign Command, where every launch gate runs). Retrying with the same client_request_id returns the same draft. Read it back with get_campaign.',
+  description: 'Create a DRAFT campaign in LeadCommand\'s Campaign Composer for a pinned set of properties: property_ids and / or thread_ids (leads; each lead\'s property is pinned). Status is always draft: no targets are built, nothing is scheduled, queued or sent. Launching is a separate request (request_campaign_launch: the owner\'s autopilot policy or a named operator decides, and the Composer launch runs every launch gate). Retrying with the same client_request_id returns the same draft. Read it back with get_campaign.',
   capability: 'campaigns.create_draft', tier: TIERS.T1, resource: 'system',
   input: obj({ ...client, name: TEXT(80, 3), template_use_case: enumOf(STRATEGIES), property_ids: list(PROPERTY_ID, MAX_PINNED_PROPERTIES), thread_ids: list(UUID, MAX_LEADS),
     campaign_size: enumOf(['all', 'custom']), total_cap: int(1, 100_000), daily_cap: int(0, 100_000) }, ['client_request_id', 'name']),
@@ -51,7 +52,7 @@ export const CREATE_DRAFT_SPEC = Object.freeze({
 export const GET_CAMPAIGN_SPEC = Object.freeze({
   name: 'get_campaign',
   title: 'Read a campaign',
-  description: 'One campaign\'s state now: campaign_id, name, status (draft until a human launches it), strategy, caps, pinned property count, and whether an agent drafted it through the gateway. The read-back after create_campaign_draft. campaign.readiness: what a launch needs that the row already shows (known_blockers: DAILY_CAP_REQUIRED, STRATEGY_MISSING, CAMPAIGN_SIZE_REQUIRED, SEND_WINDOW_REQUIRED), the plan (window, interval, caps, size), and the last launch attempt\'s readiness (blocker codes, guard code, launch_ready, the count expected_eligible is compared to). campaign.autopilot: the outcome of every recent autopilot request on this campaign (request_campaign_launch, set_campaign_throughput, build_campaign_targets, request_campaign_pause): state (pending / executed / failed / refused_drift / cancelled / expired), code, the changed fields of a drift, the last policy check, and the daily-ceiling occupancy (which campaigns hold it, their caps, the room left).',
+  description: 'One campaign\'s state now: campaign_id, name, status (draft until it is launched: request_campaign_launch, decided by the owner\'s autopilot policy or a named operator), strategy, caps, pinned property count, and whether an agent drafted it through the gateway. The read-back after create_campaign_draft. campaign.readiness: what a launch needs that the row already shows (known_blockers: DAILY_CAP_REQUIRED, STRATEGY_MISSING, CAMPAIGN_SIZE_REQUIRED, SEND_WINDOW_REQUIRED), the plan (window, interval, caps, size), and the last launch attempt\'s readiness (blocker codes, guard code, launch_ready, the count expected_eligible is compared to). campaign.autopilot: the outcome of every recent autopilot request on this campaign (request_campaign_launch, set_campaign_throughput, build_campaign_targets, request_campaign_pause): state (pending / executed / failed / refused_drift / cancelled / expired), code, the changed fields of a drift, the last policy check, and the daily-ceiling occupancy (which campaigns hold it, their caps, the room left).',
   capability: 'campaigns.read', tier: TIERS.T1, scope: null, resource: 'campaign',
   input: obj({ campaign_id: UUID }, ['campaign_id']),
   limits: { per_min: 60 },
@@ -84,7 +85,9 @@ export function campaignView(row) {
     created_at: row?.created_at || null,
     drafted_through_gateway: src.kind === 'action_gateway',
     drafted_by_agent: src.kind === 'action_gateway' ? src.agent_id || null : null,
-    launch: 'human_only',
+    // how a launch happens (lc-drift-1221): an agent REQUESTS it (request_campaign_launch); the owner's campaign autopilot
+    // policy decides a request inside it, a named operator anything else (Campaign Command launches stay human)
+    launch: 'request_campaign_launch',
   }
 }
 
@@ -136,7 +139,7 @@ export const CAMPAIGN_LOGIC = Object.freeze({
         const nr = neverReviveCode({ thread_id: tid })
         if (nr) return deny(nr, {})
       }
-      return allow({ status: 'draft', pinned_properties: resource.refs.property_ids.length, sends: 0, launch: 'human_only' })
+      return allow({ status: 'draft', pinned_properties: resource.refs.property_ids.length, sends: 0, launch: 'request_campaign_launch' })
     },
   },
   get_campaign: {
