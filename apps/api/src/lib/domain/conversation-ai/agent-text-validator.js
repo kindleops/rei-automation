@@ -30,7 +30,6 @@
 import { validateOutbound, askedInOpenBurst, AUTOMATION_DISCLOSURE_RE, validateWriterSafety } from './outbound-validator.js'
 import { buildCanonicalLedger } from './fact-ledger.js'
 import { moneyMentions } from './validator.js'
-import { asksRentOrIncome, NOT_RENT_RE } from '../classification/last-question.js'
 import { claimedNames } from './playbook/v3/style-validator.js'
 import { isStopRequest } from './stop-request.js'
 import { conditionGroundingReasons, conditionEvidenceOf, conditionFamiliesIn } from './condition-grounding.js'
@@ -84,66 +83,14 @@ export function offerTermsSentences(t) {
   return t.split(/(?<=[.?!])\s+/).filter(isOfferTermsSentence)
 }
 
-// THE SELLER'S OWN FIGURE, echoed in a rent / income question or confirmation ("So $3,700 a month in total?"): not our
-// price. Only when every amount in the sentence is a number the seller wrote, the sentence is about rent / income, and
-// nothing in it is ours to pay or offer.
-const RENT_CUE_RE = /\b(?:a|per|each|every)\s+month\b|\/\s*mo\b|\bmonthly\b|\brents?\b|\brental\b|\bincome\b|\bbring(?:s|ing)?\s+in\b|\bal\s+mes\b|\bpor\s+mes\b|\bmensual(?:es)?\b|\brentas?\b|\balquiler(?:es)?\b|\bingresos?\b/i
-const OURS_TO_PAY_RE = /\b(?:we|I|us|our)\b[^.?!]{0,40}\b(?:pay|offer|give|do|cover|purchase|buy|lease|rent\s+it)\b|(?:^|[^\p{L}])(?:pagamos|pagar[ií]amos|ofrecemos|ofrezco|damos|dar[ií]amos)(?![\p{L}])/iu
-// Independent review (2026-12-20, REQUEST CHANGES): an echo is ONLY a QUESTION, and only of figures the seller wrote as
-// RENT / INCOME (a clause of theirs naming rent / income, or a bare answer to our own rent / income question) inside a
-// monthly-rent band. A seller PRICE figure ("I want 85000 for it") is never an echo, a statement never is.
-export const MONTHLY_RENT_BAND_MAX = 25000
-const SELLER_PRICE_CUE_RE = /\b(?:want|wants|wanted|asking|ask|sell|selling|sale|take|price|priced|for\s+it|for\s+the\s+(?:house|property|place)|offer|owe|payoff|mortgage|quiero|pido|vender|venta|precio|debo)\b/i
+// NO SELLER-FIGURE ECHO EXEMPTION (operator decision on the second re-review, 2026-12-20): any dollar figure in an agent
+// text requires a permit, exactly as before this branch — a restated figure is indistinguishable from a proposal ("We
+// can make that work. So $1,500 a month?"). Agents confirm rent WITHOUT restating the figure ("Is that for both units
+// combined?"). Only figure-free qualification wording is narrowed (OFFER_TERMS_RE above).
 const toAmount = (r) => { const k = /k$/i.test(r.trim()); const n = Number(r.replace(/[$,k\s]/gi, '')); return Math.round(k ? n * 1000 : n) }
-function rentFiguresOf(thread) {
-  const out = new Set()
-  thread.forEach((m, i) => {
-    if (m?.direction !== 'inbound') return
-    const body = String(m.body || '')
-    const prevOut = [...thread.slice(0, i)].reverse().find((x) => x?.direction === 'outbound')
-    const answersRentQuestion = prevOut ? asksRentOrIncome(prevOut.body) : false
-    // clause by clause: "Rent is 900 a month and I want 85000 for it" → 900 (rent), never 85000 (price)
-    for (const clause of body.split(/[.;!?\n]+|,|\band\b|\bbut\b|\by\b|\bpero\b/i)) {
-      const nums = (clause.match(/\$?\s*[0-9][0-9,]*(?:\.[0-9]+)?\s*k?\b/gi) || []).map(toAmount).filter((n) => n > 0)
-      if (!nums.length || SELLER_PRICE_CUE_RE.test(clause)) continue
-      const bareAnswer = answersRentQuestion && /^\s*(?:about|around|like|maybe|unos|como)?\s*\$?\s*[0-9][0-9,]*(?:\.[0-9]+)?\s*k?\s*(?:a\s+month|per\s+month|\/\s*mo|monthly|total|altogether|al\s+mes|por\s+mes)?\s*$/i.test(clause)
-      if (!(RENT_CUE_RE.test(clause) || bareAnswer)) continue
-      for (const n of nums) if (n <= MONTHLY_RENT_BAND_MAX) out.add(n)
-    }
-  })
-  return out
-}
 function sentenceAmounts(sentence) {
   return [...new Set(moneyMentions(sentence).map((m) => Math.round(Number(m.amount) || 0)).filter((n) => n > 0)
     .concat((sentence.match(/\$\s?[0-9][0-9,]*(?:\.[0-9]+)?|\b[0-9]{1,3}(?:,[0-9]{3})+\b|\b[0-9]{2,3}\s?k\b|\b[0-9]{4,7}\b/gi) || []).map(toAmount)).filter((n) => n > 0))]
-}
-// Re-review 2026-12-20: an echo is one of a WHITELIST of CONFIRMATION shapes only — anything else with a figure (a
-// "Would $900 a month work?", "How about $900 a month on terms?", "Could you do $900 a month?") is a PROPOSAL and needs a
-// permit. EN: "Is that $X a month (for both units / in total)?", "So $X a month (in total / altogether / combined)(, right)?",
-// "That's $X a month?"; ES: "¿Eso es $X al mes (en total)?", "¿Entonces $X al mes (en total)?", "¿Son $X al mes (en total)?".
-const ECHO_AMOUNT = String.raw`(?:about\s+|around\s+|unos\s+|como\s+)?\$?\s*[0-9][0-9,]*(?:\.[0-9]{1,2})?\s*k?`
-const ECHO_MONTH = String.raw`(?:a|per|each)\s+month|\/\s*mo(?:nth)?|monthly`
-const ECHO_MONTH_ES = String.raw`al\s+mes|por\s+mes|mensuales?`
-const ECHO_TAIL = String.raw`(?:\s+(?:in\s+total|total|altogether|all\s+together|combined|in\s+rent|of\s+rent|for\s+(?:both|all|the)\s+(?:\w+\s+)?(?:units?|doors|apartments|sides)))*`
-const ECHO_TAIL_ES = String.raw`(?:\s+(?:en\s+total|de\s+renta|por\s+(?:las|los)\s+(?:dos|tres|cuatro)\s+(?:unidades|apartamentos)))*`
-const LEAD_IN = String.raw`^\s*(?:(?:ok(?:ay)?|got\s+it|thanks|thank\s+you|great|perfect|understood|gracias|perfecto|entendido)[^.?!]{0,20}?[,.!]?\s+)?`
-const ECHO_SHAPES = [
-  new RegExp(`${LEAD_IN}is\\s+that\\s+${ECHO_AMOUNT}\\s+(?:${ECHO_MONTH})${ECHO_TAIL}\\s*\\?\\s*$`, 'i'),
-  new RegExp(`${LEAD_IN}so\\s+${ECHO_AMOUNT}\\s+(?:${ECHO_MONTH})${ECHO_TAIL}(?:\\s*,?\\s*right)?\\s*\\?\\s*$`, 'i'),
-  new RegExp(`${LEAD_IN}that'?s\\s+${ECHO_AMOUNT}\\s+(?:${ECHO_MONTH})${ECHO_TAIL}(?:\\s*,?\\s*right)?\\s*\\?\\s*$`, 'i'),
-  new RegExp(`${LEAD_IN}¿?\\s*(?:eso\\s+es|entonces|son|serían|serian)\\s+${ECHO_AMOUNT}\\s+(?:${ECHO_MONTH_ES})${ECHO_TAIL_ES}(?:\\s*,?\\s*(?:verdad|correcto|cierto))?\\s*\\?\\s*$`, 'iu'),
-]
-export const isConfirmationEchoShape = (sentence) => ECHO_SHAPES.some((re) => re.test(String(sentence || '')))
-/** The text without the CONFIRMATION questions that only echo the seller's own rent / income figures (monthly band). */
-export function withoutSellerFigureEchoes(t, thread) {
-  const theirs = rentFiguresOf(thread)
-  if (!theirs.size) return t
-  return t.split(/(?<=[.?!])\s+/).filter((sentence) => {
-    const amounts = sentenceAmounts(sentence)
-    const echo = isConfirmationEchoShape(sentence) && amounts.length > 0 && amounts.every((n) => n <= MONTHLY_RENT_BAND_MAX && theirs.has(n))
-      && !NOT_RENT_RE.test(sentence) && !OURS_TO_PAY_RE.test(sentence) && !isOfferTermsSentence(sentence)
-    return !echo
-  }).join(' ')
 }
 
 // MINTED TERMS (founder 2026-12-20 standing offer authority): a permit minted under the owner's standing negotiation
@@ -417,8 +364,6 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
   const textLanguage = t ? replyLanguageOf({ inboundText: t }) : null
   if (textLanguage && textLanguage !== 'unknown' && !languages.includes(textLanguage)) add('language:text_language_not_enabled')
 
-  let priceTextMemo = null
-  const priceTextOf = () => (priceTextMemo ??= withoutSellerFigureEchoes(t, thread))
   // the shared outbound validator over the ledger (its writer-playbook style preferences are filtered out)
   const previousOutbound = [...thread].reverse().find((m) => m.direction === 'outbound')?.body || null
   const knownNumbers = [...new Set([...thread.map((m) => m.body), clean(property?.property_address), clean(property?.property_address_full), clean(property?.property_address_zip)].flatMap((b) => String(b || '').match(/[0-9]{3,}/g) || []))]
@@ -445,9 +390,8 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
     if (r === 'identity:automation_statement_not_asked' && AUTOMATION_DISCLOSURE_RE.test(t) && !v.reasons.includes('persona:denies_automation')) continue
     // the configured company, named truthfully, is not an unasked company claim
     if (r === 'identity:company_statement_not_asked' && companyNamed) continue
-    // founder 2026-12-20: a question that only echoes the seller's own rent / income figure is qualification, not an
-    // offer question; under a minted decision the offer question IS authorized (its exact terms are checked below)
-    if (r === 'ledger:offer_question_is_human' && (minted || (priceTextOf() !== t && !/[0-9]/.test(priceTextOf())))) continue
+    // under a minted decision the offer question IS authorized (its exact amount and terms are checked below)
+    if (r === 'ledger:offer_question_is_human' && minted) continue
     // under a minted decision its own terms (earnest money, closing days, closing costs, the structure) are authorized
     // and checked exactly below; a guarantee, a promise, a binding / signed contract, escrow or a lawyer never are
     if (r === 'content:legal_claim_or_commitment' && minted && !MINTED_STILL_COMMITMENT_RE.test(t)) continue
@@ -465,9 +409,8 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
   // fact). Questions, conditionals and statements about houses in general are untouched.
   for (const r of conditionGroundingReasons(t, { thread, evidence: conditionEvidence, moneyAuthority })) add(r)
 
-  // money: one amount, permitted by a live negotiation send authorization of this lead (≤ its ceiling). The seller's own
-  // rent / income figures echoed back in a qualification sentence are not ours (withoutSellerFigureEchoes).
-  const priceText = priceTextOf()
+  // money: one amount, permitted by a live negotiation send authorization of this lead (≤ its ceiling); any figure counts
+  const priceText = t
   const amounts = [...new Set(moneyMentions(priceText).map((m) => Math.round(Number(m.amount) || 0)).filter((n) => n > 0))]
   const priced = amounts.length > 0 || /\$\s?[0-9]|\b[0-9]{2,3}\s?k\b|\b[0-9]{1,3}(?:,[0-9]{3})+\b/i.test(priceText)
   let moneyRefused = false
