@@ -267,7 +267,13 @@ export const campaignCapabilities = [
         audit: ap ? { source: 'campaign_autopilot_policy', authority: 'auto_approved', approval_id: ctx.approval_id, policy_id: ap.authority?.policy_id || null } : { source: 'agent_approval', approval_id: ctx.approval_id },
         ...(ap ? { authority: ap.authority, audience_guard: ap.audienceGuard } : {}) })
       const back = await loadCampaign(ctx.services, change.campaign_id)
-      return { ok: r?.ok !== false, code: r?.ok === false ? clean(r?.error) || 'launch_refused' : null, state: clean(r?.state) || null, mode: r?.mode || change.start.mode, scheduled_for: r?.scheduled_for || null, eligible: n(r?.eligible), inserted: n(r?.inserted), idempotent: Boolean(r?.idempotent), readback: { status: lower(back?.campaign?.status) || null } }
+      // a refusal records WHY (lc-drift-1221): the audience guard's own code (audience_outside_policy → e.g.
+      // TARGET_MARKET_NOT_ALLOWED) and the readiness blocker codes of launch_blocked, not only the Composer's error
+      const refusedWhy = r?.ok === false ? {
+        ...(clean(r?.code) ? { guard_code: clean(r.code).slice(0, 80) } : {}),
+        ...(Array.isArray(r?.readiness?.blocker_codes) && r.readiness.blocker_codes.length ? { blocker_codes: r.readiness.blocker_codes.slice(0, 10).map((x) => clean(x).slice(0, 60)) } : {}),
+      } : {}
+      return { ok: r?.ok !== false, code: r?.ok === false ? clean(r?.error) || 'launch_refused' : null, ...refusedWhy, state: clean(r?.state) || null, mode: r?.mode || change.start.mode, scheduled_for: r?.scheduled_for || null, eligible: n(r?.eligible), inserted: n(r?.inserted), idempotent: Boolean(r?.idempotent), readback: { status: lower(back?.campaign?.status) || null } }
     },
     audit: (input) => ({ campaign_id: input.campaign_id, start: input.start }),
   },

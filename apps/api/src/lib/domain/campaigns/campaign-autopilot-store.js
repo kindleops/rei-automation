@@ -102,19 +102,40 @@ export async function sendingFacts(db, campaignId, { now = Date.now() } = {}) {
   return { auto_send_enabled: c.data[0].auto_send_enabled === true, queued, sent_24h: sent24 }
 }
 
+/** PostgREST caps every response at max-rows (1,000 by default): campaign targets are read in pages no larger. */
+export const TARGET_PAGE_SIZE = 1000
+
 /**
  * The target facts that may stand as audience evidence: { total, markets, null_market, min_score, null_score }.
  * The market is the PROPERTY's (public.properties.market), never campaign_targets.market: that column falls back to the
  * campaign's own market and is not evidence of where the seller is. The score is the build's priority_score (the
- * property's final_acquisition_score at build). More rows than TARGET_EVIDENCE_LIMIT, or a property that cannot be
- * read ⇒ { incomplete: true } (not evidence; fail closed).
+ * property's final_acquisition_score at build).
+ * Read in pages of TARGET_PAGE_SIZE ordered by id (lc-drift-1221, 2026-12-21 apr_f00cc5c5: one .range(0, 4999) read came
+ * back capped at 1,000 rows of 1,387, was taken as "incomplete" and refused every launch of a campaign above 1,000 targets).
+ * Fail closed: a page error throws READ_FAILED; more targets than TARGET_EVIDENCE_LIMIT ⇒ { incomplete, reason:
+ * TARGETS_EXCEED_EVIDENCE_LIMIT } (an explicit bound, rows not read); fewer rows than counted (changing under the read)
+ * ⇒ { incomplete, reason: TARGETS_READ_INCOMPLETE }. A property that cannot be read is an unknown market.
  */
-export async function targetFacts(db, campaignId) {
-  const r = await db.from('campaign_targets').select('property_id,priority_score', { count: 'exact' }).eq('campaign_id', campaignId).range(0, TARGET_EVIDENCE_LIMIT - 1)
-  if (r?.error) throw fail('campaign_targets', r.error)
-  const rows = r?.data || []
-  const total = Number.isFinite(r?.count) ? r.count : rows.length
-  if (total > rows.length) return { total, incomplete: true, markets: [], null_market: 1, min_score: null, null_score: 1 }
+export async function targetFacts(db, campaignId, { pageSize = TARGET_PAGE_SIZE, limit = TARGET_EVIDENCE_LIMIT } = {}) {
+  const size = Math.max(1, Math.min(Number(pageSize) || TARGET_PAGE_SIZE, TARGET_PAGE_SIZE))
+  const page = async (from, withCount) => {
+    const r = await db.from('campaign_targets').select('id,property_id,priority_score', withCount ? { count: 'exact' } : undefined)
+      .eq('campaign_id', campaignId).order('id', { ascending: true }).range(from, from + size - 1)
+    if (r?.error) throw fail('campaign_targets', r.error)
+    return r
+  }
+  const first = await page(0, true)
+  const rows = [...(first?.data || [])]
+  const total = Number.isFinite(first?.count) ? first.count : null
+  if (total === null) return { total: rows.length, incomplete: true, reason: 'TARGETS_COUNT_UNREADABLE', markets: [], null_market: 1, min_score: null, null_score: 1 }
+  if (total > limit) return { total, incomplete: true, reason: 'TARGETS_EXCEED_EVIDENCE_LIMIT', limit, markets: [], null_market: 1, min_score: null, null_score: 1 }
+  let last = rows.length
+  while (rows.length < total && last > 0) {
+    const r = await page(rows.length, false)
+    last = (r?.data || []).length
+    rows.push(...(r?.data || []))
+  }
+  if (rows.length < total) return { total, incomplete: true, reason: 'TARGETS_READ_INCOMPLETE', read: rows.length, markets: [], null_market: 1, min_score: null, null_score: 1 }
   const ids = [...new Set(rows.map((t) => String(t.property_id ?? '').trim()).filter(Boolean))]
   const marketOf = new Map()
   for (let i = 0; i < ids.length; i += 500) {
@@ -126,9 +147,9 @@ export async function targetFacts(db, campaignId) {
   for (const t of rows) {
     const m = marketOf.get(String(t.property_id ?? '').trim()) || ''
     if (m) markets.add(m); else nullMarket += 1
-    const s = t.priority_score === null || t.priority_score === undefined || t.priority_score === '' ? null : Number(t.priority_score)
-    if (s === null || !Number.isFinite(s)) nullScore += 1
-    else if (min === null || s < min) min = s
+    const sc = t.priority_score === null || t.priority_score === undefined || t.priority_score === '' ? null : Number(t.priority_score)
+    if (sc === null || !Number.isFinite(sc)) nullScore += 1
+    else if (min === null || sc < min) min = sc
   }
   return { total, markets: [...markets], null_market: nullMarket, min_score: min, null_score: nullScore }
 }

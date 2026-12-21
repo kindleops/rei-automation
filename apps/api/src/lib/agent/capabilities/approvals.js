@@ -310,7 +310,7 @@ function cancelDetail(d) {
 /** Execution results are stored and shown: ids, codes, counts, states only (the DB CHECK re-verifies). */
 export function sanitizeResult(r) {
   const out = {}
-  const allow = /^(ok|status|code|reason|state|campaign_id|opportunity_id|queue_id|queue_row_id|message_event_id|provider_attempted|provider_accepted|provider_status|delivery_status|eligible|inserted|mode|scheduled_for|from_stage|to_stage|readback|stage|event|job_id|exists|active|blocked|hard_block|idempotent|error|authority|policy_id|clamped|daily_cap|send_interval_seconds|ready|before_daily_cap|grantor|decided_via|campaign_size|total_cap)$/
+  const allow = /^(ok|status|code|reason|state|campaign_id|opportunity_id|queue_id|queue_row_id|message_event_id|provider_attempted|provider_accepted|provider_status|delivery_status|eligible|inserted|mode|scheduled_for|from_stage|to_stage|readback|stage|event|job_id|exists|active|blocked|hard_block|idempotent|error|authority|policy_id|clamped|daily_cap|send_interval_seconds|ready|before_daily_cap|grantor|decided_via|campaign_size|total_cap|guard_code|blocker_codes)$/
   const walk = (v, depth) => {
     if (depth > 3 || v == null) return v ?? null
     if (Array.isArray(v)) return v.slice(0, 10).map((x) => walk(x, depth + 1))

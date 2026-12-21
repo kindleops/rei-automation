@@ -1118,3 +1118,85 @@ test('a request that ENDED never blocks its retry (apr_25550384 failed, every id
   }
   assert.ok(OUTCOMES_SQL.includes("if ic ? 'retry_of_approval_id' and not exists ("), 'the writer verifies the link')
 })
+
+// ── lc-drift-1221 #7: apr_f00cc5c5 failed audience_outside_policy: the target read was capped at 1,000 rows ─────────
+/** A Supabase-shaped client that behaves like PostgREST with max-rows 1,000: every response is capped at 1,000 rows. */
+function cappedClient({ targets = [], properties = [], failPageAt = null, maxRows = 1000 } = {}) {
+  const calls = []
+  const tables = { campaign_targets: targets, properties }
+  const from = (table) => {
+    const q = { table, filters: [], range: null, count: false, order: null }
+    const b = {
+      select: (_cols, opts) => { q.count = opts?.count === 'exact'; return b },
+      eq: (k, v) => { q.filters.push((r) => r[k] === v); return b },
+      in: (k, vs) => { q.filters.push((r) => vs.includes(r[k])); return b },
+      order: (k) => { q.order = k; return b },
+      range: (a, z) => { q.range = [a, z]; return b },
+      then: (res, rej) => {
+        calls.push({ table, range: q.range })
+        if (table === 'campaign_targets' && failPageAt !== null && q.range && q.range[0] >= failPageAt) return Promise.resolve({ data: null, error: { message: 'page failed' } }).then(res, rej)
+        let rows = tables[table].filter((r) => q.filters.every((f) => f(r)))
+        if (q.order) rows = [...rows].sort((x, y) => String(x[q.order]).localeCompare(String(y[q.order])))
+        const count = rows.length
+        if (q.range) rows = rows.slice(q.range[0], q.range[1] + 1)
+        rows = rows.slice(0, maxRows) // the PostgREST cap
+        return Promise.resolve({ data: rows, error: null, count: q.count ? count : null }).then(res, rej)
+      },
+    }
+    return b
+  }
+  return { from, calls }
+}
+const mkTargets = (cid, n, { market = 'Dallas, TX', score = 80 } = {}) => {
+  const targets = []; const properties = []
+  for (let i = 0; i < n; i += 1) {
+    const pid = `p${String(i).padStart(6, '0')}`
+    targets.push({ id: `t${String(i).padStart(6, '0')}`, campaign_id: cid, property_id: pid, priority_score: score - (i % 3) })
+    properties.push({ property_id: pid, market: i === n - 1 && market === 'mixed' ? 'Atlanta, GA' : market === 'mixed' ? 'Dallas, TX' : market })
+  }
+  return { targets, properties }
+}
+
+test('target evidence is read in pages ≤ 1,000 (PostgREST max-rows): 1,387 targets are complete evidence, not TARGETS_UNREADABLE; the evidence limit has its own code; a page error fails closed', async () => {
+  const { targetFacts, TARGET_EVIDENCE_LIMIT } = await import('../../src/lib/domain/campaigns/campaign-autopilot-store.js')
+  const HOT = 'b8134925-0000-4000-8000-000000000001'
+  const db = cappedClient(mkTargets(HOT, 1387))
+  const f = await targetFacts(db, HOT)
+  assert.deepEqual([f.total, f.incomplete, f.markets, f.null_market, f.min_score, f.null_score], [1387, undefined, ['Dallas, TX'], 0, 78, 0])
+  assert.deepEqual(db.calls.filter((c) => c.table === 'campaign_targets').map((c) => c.range), [[0, 999], [1000, 1999]], 'two pages, none above 1,000')
+  // the incident: the old single read came back with 1,000 of 1,387 ⇒ incomplete ⇒ TARGETS_UNREADABLE; now inside
+  assert.deepEqual(targetsInsidePolicy(policyRow({ allowed_markets: ['*'], min_acquisition_score: null }), f), { ok: true, code: null })
+  assert.equal(targetsInsidePolicy(policyRow(), f).ok, true, 'Dallas, score ≥ 60')
+  // the last target is in Atlanta: found on the SECOND page
+  const mixed = await targetFacts(cappedClient(mkTargets(HOT, 1387, { market: 'mixed' })), HOT)
+  assert.equal(targetsInsidePolicy(policyRow(), mixed).code, 'TARGET_MARKET_NOT_ALLOWED')
+  // above the explicit bound: its own code (never "unreadable"); a policy that needs no evidence only needs targets
+  const big = await targetFacts(cappedClient(mkTargets(HOT, TARGET_EVIDENCE_LIMIT + 1)), HOT)
+  assert.deepEqual([big.incomplete, big.reason, big.total], [true, 'TARGETS_EXCEED_EVIDENCE_LIMIT', TARGET_EVIDENCE_LIMIT + 1])
+  assert.equal(targetsInsidePolicy(policyRow(), big).code, 'TARGETS_EXCEED_EVIDENCE_LIMIT')
+  assert.equal(targetsInsidePolicy(policyRow({ allowed_markets: ['*'], min_acquisition_score: null }), big).ok, true)
+  assert.equal(targetsInsidePolicy(policyRow({ allowed_markets: ['*'], min_acquisition_score: null }), { total: 0, markets: [] }).code, 'NO_TARGETS')
+  // a page that errors: the read fails (READ_FAILED), nothing is taken as evidence
+  await assert.rejects(targetFacts(cappedClient({ ...mkTargets(HOT, 1387), failPageAt: 1000 }), HOT), (e) => e.code === 'READ_FAILED')
+  // rows vanishing under the read: incomplete with its reason
+  const shrinking = cappedClient(mkTargets(HOT, 1387))
+  const realFrom = shrinking.from
+  let n = 0
+  shrinking.from = (t) => { const b = realFrom(t); if (t !== 'campaign_targets') return b; n += 1; if (n > 1) { const then = b.then; b.then = (res, rej) => then((r) => res({ ...r, data: [] }), rej) } return b }
+  assert.equal((await targetFacts(shrinking, HOT)).reason, 'TARGETS_READ_INCOMPLETE')
+})
+
+test('a refused policy launch records WHY: the audience guard\'s code (audience_outside_policy) and the readiness blocker codes (launch_blocked)', async () => {
+  const w = world({ targets: { [DRAFT]: { total: 300, markets: ['Atlanta, GA'], null_market: 0, min_score: 75, null_score: 0 } } })
+  // the composition guarantees Dallas, the freshly built targets are in Atlanta: the guard refuses inside the launch
+  const a = await w.agentFiles('request_campaign_launch', launchInput)
+  await w.run()
+  const r = await w.capStore.getApproval(ORG, a.approval_id)
+  assert.deepEqual([r.state, r.execution_result.code, r.execution_result.guard_code], ['failed', 'audience_outside_policy', 'TARGET_MARKET_NOT_ALLOWED'])
+  assert.equal(w.audit.find((x) => x.approval_id === a.approval_id).checks.execution.guard_code, 'TARGET_MARKET_NOT_ALLOWED')
+  const b = world({ targets: DALLAS_TARGETS, launch: () => ({ ok: false, error: 'launch_blocked', readiness: { state: 'blocked', blocker_codes: ['sender_coverage_missing', 'template_not_ready'] } }) })
+  const l = await b.agentFiles('request_campaign_launch', launchInput)
+  await b.run()
+  const lr = await b.capStore.getApproval(ORG, l.approval_id)
+  assert.deepEqual([lr.execution_result.code, lr.execution_result.blocker_codes], ['launch_blocked', ['sender_coverage_missing', 'template_not_ready']])
+})

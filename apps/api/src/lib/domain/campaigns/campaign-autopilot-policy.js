@@ -260,7 +260,12 @@ export function evaluateCampaign(policy, campaign, { targets = null, useTargets 
  * every target's score at or above the minimum. Empty / incomplete / unknown ⇒ outside. { ok, code, detail }.
  */
 export function targetsInsidePolicy(policy, facts) {
-  if (!facts || facts.incomplete) return { ok: false, code: 'TARGETS_UNREADABLE' }
+  if (!facts) return { ok: false, code: 'TARGETS_UNREADABLE' }
+  // a policy with every market allowed and no minimum score needs no per-target evidence: only that targets exist
+  // (lc-drift-1221: a capped read must never refuse what nothing could put outside the policy)
+  const min0 = num(policy?.min_acquisition_score)
+  if (anyMarket(policy) && !(min0 !== null && min0 > 0)) return facts.total > 0 ? { ok: true, code: null } : { ok: false, code: facts.incomplete ? 'TARGETS_UNREADABLE' : 'NO_TARGETS' }
+  if (facts.incomplete) return { ok: false, code: facts.reason === 'TARGETS_EXCEED_EVIDENCE_LIMIT' ? 'TARGETS_EXCEED_EVIDENCE_LIMIT' : 'TARGETS_UNREADABLE', detail: { total: facts.total ?? null, reason: facts.reason || null } }
   if (!(facts.total > 0)) return { ok: false, code: 'NO_TARGETS' }
   if (!anyMarket(policy)) {
     if (facts.null_market) return { ok: false, code: 'TARGET_MARKET_UNKNOWN', detail: { null_market: facts.null_market } }
