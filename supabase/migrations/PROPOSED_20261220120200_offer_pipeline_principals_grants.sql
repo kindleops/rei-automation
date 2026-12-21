@@ -28,7 +28,7 @@ set local lock_timeout = '5s';
 
 do $$
 declare
-  v_key text := '<AURELIUS_ED25519_PUBLIC_KEY>';   -- ← REPLACE with Aurelius's registered public key (same format as the other delegates' assertion_key)
+  v_key text := 'yiu5xSPnrKo86qHHViqfN-FXt9g_JkzG2cK7nZ7539M';   -- ← REPLACE with Aurelius's registered public key (same format as the other delegates' assertion_key)
   r action_gateway.agent_principals%rowtype;
   v_owner uuid;
   v_cap text;
