@@ -63,7 +63,7 @@ export const LEAD_ASSIGNMENT_READ_SPEC = Object.freeze({
 })
 export const EVENTS_READ_SPEC = Object.freeze({
   name: 'events_since', title: 'Lead events since a cursor', capability: 'events.read', tier: TIERS.T1, scope: null, resource: 'system',
-  description: 'The ordered feed of lead events after `cursor` (0 = from the start): inbound_message (a seller wrote), opt_out, lead_state_changed (temperature / status / stage changed through LeadCommand\'s registry), delivery_changed (what happened to a message an agent asked for). Pass back next_cursor to continue; delivery is at least once (dedupe by event_id). Events carry thread ids and codes, never a phone number or message text: read the conversation with read_conversation_context.',
+  description: 'The ordered feed of lead events after `cursor` (0 = from the start): inbound_message (a seller wrote), opt_out, lead_state_changed (temperature / status / stage changed through LeadCommand\'s registry), delivery_changed (what happened to a message an agent asked for), manual_send (a person sent a manual text on a thread you hold: queue_row_id, priced, stated_amounts — read the conversation before you speak again). Pass back next_cursor to continue; delivery is at least once (dedupe by event_id). Events carry thread ids and codes, never a phone number or message text: read the conversation with read_conversation_context.',
   input: obj({ cursor: int(0, 9007199254740991), limit: int(1, 500) }, []),
   limits: { per_min: 60 },
   wraps: { service: 'public.action_gateway_events_since (link #32): action_gateway.lead_events, settled rows only' },

@@ -17,6 +17,8 @@ import { OHG_ACTIONS, OHG_READS, OHG_NAMES } from './actions/ohg/index.js'
 import { RECORD_ACTIONS, RECORD_READS, RECORD_NAMES } from './actions/record-sync/index.js'
 import { AGENT_MESSAGE_FAMILY_ACTIONS, AGENT_MESSAGE_FAMILY_READS } from './actions/agent-message/index.js'
 import { CAMPAIGN_ACTIONS, CAMPAIGN_READS, CAMPAIGN_NAMES } from './actions/campaigns/index.js'
+// founder 2026-12-20 (offer pipeline automation): the standing-policy send permit (T4)
+import { NEGOTIATION_ACTIONS, NEGOTIATION_NAMES } from './actions/negotiation/mint.js'
 
 const CLIENT_KEY = str(80, { minLength: 8, pattern: '^[A-Za-z0-9_.:-]{8,80}$' })
 const PROPERTY_ID = str(64, { minLength: 1, pattern: '^[A-Za-z0-9_-]{1,64}$' })
@@ -180,7 +182,7 @@ function freezeSpec(spec) {
   return Object.freeze({ version: 1, implemented: true, ...spec })
 }
 
-export const ACTIONS = Object.freeze([...IMPLEMENTED, ...T2_SPECS, ...T34_ACTIONS, ...WF_ACTIONS, ...OHG_ACTIONS, ...RECORD_ACTIONS, ...AGENT_MESSAGE_FAMILY_ACTIONS, ...CAMPAIGN_ACTIONS, ...STUBS.filter((x) => !T2_NAMES.has(x.name) && !T34_NAMES.includes(x.name))].map(freezeSpec))
+export const ACTIONS = Object.freeze([...IMPLEMENTED, ...T2_SPECS, ...T34_ACTIONS, ...WF_ACTIONS, ...OHG_ACTIONS, ...RECORD_ACTIONS, ...AGENT_MESSAGE_FAMILY_ACTIONS, ...CAMPAIGN_ACTIONS, ...NEGOTIATION_ACTIONS, ...STUBS.filter((x) => !T2_NAMES.has(x.name) && !T34_NAMES.includes(x.name))].map(freezeSpec))
 /** The Workforce tools (T1, internal only): MCP names leadcommand_<name>. */
 export const WORKFORCE_TOOLS = WF_NAMES
 /** Operation Hidden Gold: the acquisition-operations family (link #29). */
@@ -211,3 +213,4 @@ export function createActionCatalog(actions = ACTIONS, reads = READS) {
 export const RECORD_TOOLS = RECORD_NAMES
 /** Campaign drafts (draft only, never launched or sent through the gateway) + the campaign read-back. */
 export const CAMPAIGN_TOOLS = CAMPAIGN_NAMES
+export const NEGOTIATION_TOOLS = NEGOTIATION_NAMES

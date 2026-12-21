@@ -952,6 +952,16 @@ export function extractSellerFacts({
 
   const rents = extractRents(text, base);
   if (rents) result.facts.rents = rents;
+  // 2026-12-20 (Ronald): a bare amount answering OUR rent / income question
+  // (factual-commitment.js rent_answer) is the seller's monthly gross rent. Only
+  // when the message itself named no rent figure: what the seller wrote wins.
+  else if (price?.rent_answer?.monthly_amount > 0) {
+    const monthly = Number(price.rent_answer.monthly_amount);
+    result.facts.rents = fact(
+      { monthly_gross_rent: monthly, rent_basis: "total", answered_question: "rent_or_income" },
+      { ...base, confidence: 0.8, evidence: { text, index: 0 } }
+    );
+  }
 
   const listing = extractListingStatus(text, base);
   if (listing) result.facts.listing_status = listing;

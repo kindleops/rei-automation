@@ -5,8 +5,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { RELATIONS, RPCS, T2_RPCS, T34_RPCS, OHG_RPCS, WF_RPCS, AGENT_MESSAGE_RPCS, RECORD_RPCS, SERVICE_RPCS, AUTOPILOT_RPCS } from '../src/data/inventory.mjs'
-import { ACTIONS, READS, REQUESTED_TOOLS, NEVER_EXPOSED, WORKFORCE_TOOLS, OHG_TOOLS, AGENT_MESSAGE_TOOLS, RECORD_TOOLS, CAMPAIGN_TOOLS } from '@/lib/domain/action-gateway/catalog.js'
+import { RELATIONS, RPCS, T2_RPCS, T34_RPCS, OHG_RPCS, WF_RPCS, AGENT_MESSAGE_RPCS, RECORD_RPCS, SERVICE_RPCS, AUTOPILOT_RPCS, NEGOTIATION_RPCS } from '../src/data/inventory.mjs'
+import { ACTIONS, READS, REQUESTED_TOOLS, NEVER_EXPOSED, WORKFORCE_TOOLS, OHG_TOOLS, AGENT_MESSAGE_TOOLS, RECORD_TOOLS, CAMPAIGN_TOOLS, NEGOTIATION_TOOLS } from '@/lib/domain/action-gateway/catalog.js'
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
 const SQL = fs.readFileSync(path.join(REPO, 'supabase/migrations/PROPOSED_20261019160000_action_gateway.sql'), 'utf8')
@@ -18,6 +18,7 @@ const AM_SQL = fs.readFileSync(path.join(REPO, 'supabase/migrations/PROPOSED_202
 const RS_SQL = fs.readFileSync(path.join(REPO, 'supabase/migrations/PROPOSED_20261101120000_record_sync.sql'), 'utf8')
 const SP_SQL = fs.readFileSync(path.join(REPO, 'supabase/migrations/PROPOSED_20261105120000_action_gateway_service_principals.sql'), 'utf8')
 const AP_SQL = fs.readFileSync(path.join(REPO, 'supabase/migrations/PROPOSED_20261219120000_campaign_autopilot.sql'), 'utf8')
+const NP_SQL = fs.readFileSync(path.join(REPO, 'supabase/migrations/PROPOSED_20261220120000_negotiation_standing_policy.sql'), 'utf8')
 
 test('read relations = action_gateway.read_inventory()', () => {
   const m = /-- lc-action-inventory:relations\n\s*select array\[([^\]]+)\]/.exec(SQL)
@@ -65,14 +66,18 @@ test('RPC allowlist = the public functions granted to lc_action_gateway (+ the h
   // the grant sync, the run lease and the request-origin read are service_role only: never in the gateway's allowlist
   assert.match(AP_SQL, /grant execute on function public\.campaign_autopilot_sync_grants\(uuid\), public\.campaign_autopilot_try_lease\(text, integer\), public\.campaign_autopilot_release_lease\(text\),\n  public\.campaign_autopilot_request_origin\(text\) to service_role;/)
   for (const f of ['campaign_autopilot_sync_grants', 'campaign_autopilot_try_lease', 'campaign_autopilot_release_lease', 'campaign_autopilot_request_origin']) assert.ok(!RPCS.includes(f), f)
-  assert.deepEqual([...RPCS].filter((r) => r !== 'automation_hold_for').sort(), [...new Set([...created, ...t2, ...t34, ...ohg, ...wf, ...am, ...rs, ...sp, ...ap])].sort())
+  // the standing negotiation policy: exactly the two public functions that migration creates and grants to lc_action_gateway
+  const np = [...NP_SQL.matchAll(/create function public\.(action_gateway_[a-z_]+)\(/g)].map((x) => x[1])
+  assert.deepEqual([...NEGOTIATION_RPCS].sort(), [...new Set(np)].sort(), 'standing negotiation policy RPCs')
+  assert.ok(NP_SQL.includes('grant execute on function public.action_gateway_negotiation_standing_policy(), public.action_gateway_dw_negotiation_mint(uuid, uuid) to lc_action_gateway;'))
+  assert.deepEqual([...RPCS].filter((r) => r !== 'automation_hold_for').sort(), [...new Set([...created, ...t2, ...t34, ...ohg, ...wf, ...am, ...rs, ...sp, ...ap, ...np])].sort())
   assert.ok(RPCS.includes('automation_hold_for'))
 })
 
 test('catalog: every requested tool is registered exactly once (prepare_acquisition_offer as a scoped read); nothing never-exposed is; T3 / T4 tools never run on a standing grant alone', () => {
   const names = ACTIONS.map((a) => a.name)
   assert.equal(new Set(names).size, names.length)
-  const FAMILY = [...WORKFORCE_TOOLS, ...OHG_TOOLS, ...AGENT_MESSAGE_TOOLS, ...RECORD_TOOLS, ...CAMPAIGN_TOOLS]
+  const FAMILY = [...WORKFORCE_TOOLS, ...OHG_TOOLS, ...AGENT_MESSAGE_TOOLS, ...RECORD_TOOLS, ...CAMPAIGN_TOOLS, ...NEGOTIATION_TOOLS]
   assert.deepEqual([...names, ...READS.filter((r) => r.name === 'prepare_acquisition_offer' || FAMILY.includes(r.name)).map((r) => r.name)].sort(), [...REQUESTED_TOOLS, ...FAMILY].sort())
   // the campaign draft is a T1 domain write of its ONE writer, registered as such; the read-back is a T1 read; nothing launches
   const draft = ACTIONS.find((a) => a.name === 'create_campaign_draft')

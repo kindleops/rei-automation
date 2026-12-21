@@ -281,6 +281,8 @@ export function makeInboundRealPathSupabase({
     /** Sorted `table.operator` pairs the run actually exercised. */
     operatorAudit: () => [...usedOperators].sort(),
     rpc: async (name) => {
+      // the lead-holder read (link #32, offer pipeline 2026-12-20): these threads are held by no AGNTEI agent
+      if (name === "lc_agent_lead_holder") return { data: null, error: null };
       unsupportedCalls.push({ table: "(rpc)", op: "rpc", detail: name });
       throw new Error(`inbound-real-path-supabase: unsupported rpc("${name}")`);
     },

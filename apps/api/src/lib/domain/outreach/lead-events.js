@@ -10,7 +10,8 @@
 // is at-least-once from LeadCommand's choke points, never a gate on them).
 const clean = (v) => String(v ?? '').trim()
 
-export const LEAD_EVENT_KINDS = Object.freeze(['inbound_message', 'lead_state_changed', 'delivery_changed', 'opt_out', 'lead_transferred'])
+// manual_send (founder F5 2026-12-21): a person's Inbox manual send on an agent-held thread (PROPOSED_20261221090000)
+export const LEAD_EVENT_KINDS = Object.freeze(['inbound_message', 'lead_state_changed', 'delivery_changed', 'opt_out', 'lead_transferred', 'manual_send'])
 
 export async function appendLeadEvent(supabase, { kind, eventKey, threadKey = null, threadId = null, payload = {}, occurredAt = null } = {}) {
   try {
