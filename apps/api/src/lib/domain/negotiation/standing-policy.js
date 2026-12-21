@@ -58,9 +58,13 @@ export function normalizeStandingPolicy(row) {
   return { enabled: true, policy_id: String(row.policy_id), version: num(row.version), policy: p }
 }
 
-/** Which term class a deal is under: residential (SFR, 2–4, small MF) unless the property or the structure is commercial / larger. */
-export function termClassOf({ property = null, structure = 'cash' } = {}) {
-  if (['development', 'portfolio'].includes(structure)) return 'commercial'
+/**
+ * Which term class a deal is under, from LeadCommand's OWN records only (independent review 2026-12-20: a caller's
+ * structure label never unlocks commercial terms): commercial when the property record is commercial, 5+ units or land
+ * (development), or the deal is a portfolio of ≥ 2 RECORDED properties; residential otherwise.
+ */
+export function termClassOf({ property = null, portfolioCount = 0 } = {}) {
+  if (Number(portfolioCount) >= 2) return 'commercial'
   const g = property ? canonicalPropertyGroupOf(property) : null
   if (!g || g === 'residential' || g === 'unknown') return 'residential'
   if (g === 'multifamily_5_plus') return 'commercial'
@@ -79,7 +83,7 @@ export function maxEarnestMoney(policy, price) {
  * @param {{ standing: ReturnType<typeof normalizeStandingPolicy>, decision: object, property?: object|null, engineMao?: number|null, now?: number }} a
  * @returns {{ ok: boolean, code: string|null, reasons: string[], term_class?: string, envelope?: object, permit?: object }}
  */
-export function evaluateMint({ standing, decision = {}, property = null, engineMao = null, now = Date.now() } = {}) {
+export function evaluateMint({ standing, decision = {}, property = null, portfolioCount = 0, engineMao = null, now = Date.now() } = {}) {
   if (!standing?.enabled) return { ok: false, code: 'STANDING_POLICY_OFF', reasons: ['policy:off'] }
   const p = standing.policy
   const r = []
@@ -94,7 +98,7 @@ export function evaluateMint({ standing, decision = {}, property = null, engineM
   if (!(arr(p.offer_kinds) || []).includes(kind)) r.push('kind:outside_policy')
   if (!(arr(p.structures) || []).includes(structure)) r.push('structure:outside_policy')
   if (num(p.max_contract_price) != null && max > num(p.max_contract_price)) r.push('price:above_policy_max')
-  const termClass = termClassOf({ property, structure })
+  const termClass = termClassOf({ property, portfolioCount })
   const assetGroup = property ? canonicalPropertyGroupOf(property) : null
   if (arr(p.asset_classes) && !(arr(p.asset_classes).includes(termClass) || (assetGroup && arr(p.asset_classes).includes(assetGroup)))) r.push('asset_class:outside_policy')
   // margin: the decision's projected NET assignment profit and its basis (AGNTEI's underwriting)

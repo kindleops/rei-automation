@@ -90,7 +90,7 @@ import {
 } from "@/lib/domain/seller-flow/auto-reply-mode.js";
 import { patchUniversalLeadState } from "@/lib/domain/lead-state/patch-universal-lead-state.js";
 import { questionOfOutbound } from "@/lib/domain/classification/build-conversation-context.js";
-import { readAgentHolder, splitAgentOwnedStatePatch, engineInferenceEvents } from "@/lib/domain/lead-state/agent-owned-thread.js";
+import { readAgentHolder, splitAgentOwnedStatePatch, engineInferenceEvents, mustKeepHumanReview } from "@/lib/domain/lead-state/agent-owned-thread.js";
 import { resolveValuationSpendability } from "@/lib/domain/seller-flow/valuation-offer-authority.js";
 import { buildInboundSuppressionEvidence } from "@/lib/domain/lead-state/suppression-evidence.js";
 import {
@@ -2519,9 +2519,11 @@ export async function processSellerInboundMessage({
     if (supabase?.rpc) {
       try {
         const holder = await runtimeDeps.readAgentHolder(supabase, threadKey || inboundFrom);
-        if (holder?.held) {
+        // only a KNOWN holding agent; never for hostile / legal, stop-like or suppression-candidate inbounds (review 2026-12-20)
+        const keepReview = mustKeepHumanReview({ intent: classification?.primary_intent || contract?.normalized_intent || null, automation_decision: execution?.automation_decision || canonical_decision || null });
+        if (holder?.held && holder.agent_id && !keepReview) {
           const { write, inference } = splitAgentOwnedStatePatch(patch);
-          agent_owned = { agent_id: holder.agent_id || null, unreadable: holder.unreadable === true, withheld_fields: Object.keys(inference) };
+          agent_owned = { agent_id: holder.agent_id, withheld_fields: Object.keys(inference) };
           for (const k of Object.keys(patch)) delete patch[k];
           Object.assign(patch, write);
           if (Object.keys(inference).length && !writes_suppressed) {

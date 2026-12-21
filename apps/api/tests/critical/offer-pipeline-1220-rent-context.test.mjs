@@ -139,3 +139,59 @@ test("agent_text use_case metadata: the declared question binds; offer / counter
   assert.equal(mapMessageTypeToUseCase("ownership_check"), "ownership_check");
   assert.equal(mapMessageTypeToUseCase("mf_rents"), "rent_check");
 });
+
+// ── independent review 2026-12-20 (REQUEST CHANGES) ──────────────────────────────────────────────────────────────
+import { questionOfOutbound } from "@/lib/domain/classification/build-conversation-context.js";
+
+test("review: rent binds only when rent / income is the ONLY question; a price + rent question keeps the price reading", async () => {
+  const combined = [
+    "Do you have a price in mind? And what does it rent for each month?",
+    "What would you take for it, and what does it rent for?",
+    "What's your asking price and the monthly rent?",
+  ];
+  for (const q of combined) {
+    assert.notEqual(describeLastQuestion(q).kind, LAST_QUESTION_KIND.RENT_OR_INCOME, q);
+    for (const reply of ["75000", "95k", "about 60k"]) {
+      const s = resolveCanonicalAskingPrice(reply, { lastOutboundBody: q });
+      assert.equal(s.rent_answer, undefined, `${q} -> ${reply}`);
+      assert.notEqual(s.commitment_reason, "number_answers_a_rent_question", `${q} -> ${reply}`);
+    }
+    const ctx = await contextFor(agentRow(q));
+    if (ctx) {
+      const r = await classify("75000", null, { conversation_context: ctx, heuristicOnly: true });
+      assert.ok(!r.matched_rule_ids.includes("ctx_bare_amount_answers_rent_question"), q);
+    }
+  }
+});
+
+test("review: terms / note / carry / payment / walk-away wording is not a rent question", () => {
+  for (const q of ["What would you need per month if we did terms?", "How much would you need monthly to carry the note?", "What monthly payment would work for you?",
+    "What's your walk-away number each month?", "How much do you pay on the mortgage each month?", "¿Cuánto necesitaría al mes si hacemos financiamiento?"]) {
+    assert.notEqual(describeLastQuestion(q).kind, LAST_QUESTION_KIND.RENT_OR_INCOME, q);
+    assert.notEqual(deriveUseCaseFromBody(q), "rent_check", q);
+  }
+});
+
+test("review: the bare-rent band is a month's rent (≤ $25k, k-shorthand included)", () => {
+  for (const [m, n] of [["95k", null], ["about 60k", null], ["75000", null], ["25,000", 25000], ["4k", 4000], ["3700", 3700]]) assert.equal(bareRentAnswerAmount(m), n, m);
+  for (const reply of ["95k", "about 60k", "75000"]) assert.equal(resolveCanonicalAskingPrice(reply, { lastOutboundBody: RONALD_Q }).rent_answer, undefined, reply);
+});
+
+test("review: ownership and asking-price questions stay ahead of rent", () => {
+  assert.equal(deriveUseCaseFromBody("Do you still own 123 Main St? Are the tenants paying on time?"), "ownership_check");
+  assert.equal(deriveUseCaseFromBody("Do you have a price in mind? What does it bring in each month?"), "asking_price");
+});
+
+test("review: a declared offer / counter text never binds the seller's number as rent (the 90k counter)", async () => {
+  const offer = agentRow("We could do $85,000 cash. What does it bring in each month?", { agent_text: { use_case: "offer" } });
+  assert.notEqual(questionOfOutbound(offer).kind, LAST_QUESTION_KIND.RENT_OR_INCOME);
+  const s = resolveCanonicalAskingPrice("90k", { lastQuestion: questionOfOutbound(offer) });
+  assert.equal(s.rent_answer, undefined);
+  assert.equal(await contextFor(offer), null);
+  const r = await classify("90k", null, { heuristicOnly: true });
+  assert.notEqual(r.primary_intent, "condition_disclosed");
+  // any other declared question likewise never becomes rent; a declared rent_check always does
+  assert.notEqual(questionOfOutbound(agentRow(RONALD_Q, { agent_text: { use_case: "occupancy_check" } })).kind, LAST_QUESTION_KIND.RENT_OR_INCOME);
+  assert.equal(questionOfOutbound(agentRow("Got it.", { agent_text: { use_case: "rent_check" } })).kind, LAST_QUESTION_KIND.RENT_OR_INCOME);
+  assert.equal(questionOfOutbound(agentRow(RONALD_Q, { agent_text: { use_case: "qualification" } })).kind, LAST_QUESTION_KIND.RENT_OR_INCOME);
+});

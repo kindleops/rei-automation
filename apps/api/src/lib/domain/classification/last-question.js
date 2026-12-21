@@ -34,9 +34,20 @@ const RENT_CADENCE_HINT_RE = /\b(?:each|per|a|every|al|por|cada)\s+(?:month|mes)
 function questionSentences(body) {
   return clean(body).split(/(?<=[.?!])\s+/).filter((s) => /\?\s*$/.test(s));
 }
-/** Does our message ASK about the property's rent / income? */
+// Not a rent question even with a monthly word (independent review 2026-12-20): terms / note / carry / payments /
+// walk-away wording ("What would you need per month if we did terms?", "…monthly to carry the note…"), the mortgage,
+// taxes, insurance — and any price / ownership / offer wording in the same sentence.
+const NOT_RENT_RE = /\b(?:terms|note|carry|carrying|carried|payments?|walk[-\s]?away|financ\w*|seller\s+financ\w*|owner\s+financ\w*|mortgage|loan|hipoteca|taxes|impuestos|insurance|seguro|pay\s+you|we\s+pay|need\s+(?:per|a|each)\s+month|necesita(?:r[ií]a)?\s+al\s+mes)\b/i
+const OTHER_QUESTION_RE = /\b(?:price|asking|number\s+in\s+mind|want\s+for|take\s+for|sell(?:ing)?\s+(?:it|for)|offer|owe|own(?:er)?|still\s+own|precio|due[ñn]o|vender|oferta)\b/i
+/** Is this question sentence about the property's rent / income (and nothing else)? */
+function isRentQuestion(s) {
+  if (NOT_RENT_RE.test(s) || OTHER_QUESTION_RE.test(s)) return false
+  return RENT_OR_INCOME_QUESTION_RE.test(s) || (/\b(?:what|how\s+much|cu[aá]nto)\b/i.test(s) && RENT_CADENCE_HINT_RE.test(s))
+}
+/** Does our message ask about the property's rent / income — and ONLY that (independent review 2026-12-20)? */
 export function asksRentOrIncome(outboundBody) {
-  return questionSentences(outboundBody).some((s) => RENT_OR_INCOME_QUESTION_RE.test(s) || (/\b(?:what|how\s+much|cu[aá]nto)\b/i.test(s) && RENT_CADENCE_HINT_RE.test(s) && !/\b(?:pay(?:ment)?s?\s+(?:on|for)\s+(?:the\s+)?(?:mortgage|loan|note)|mortgage|loan|hipoteca|taxes|impuestos|insurance|seguro)\b/i.test(s)));
+  const qs = questionSentences(outboundBody)
+  return qs.length > 0 && qs.every(isRentQuestion)
 }
 
 // A question that names a price in thousands shorthand ("$240k", "240K").

@@ -25,6 +25,11 @@ const RONALD = [
   { id: 'o2', direction: 'outbound', body: 'Thanks Ronald. What does it bring in altogether each month?', at: ago(3) },
   { id: 'i2', direction: 'inbound', body: '3700', at: ago(2) },
 ]
+// independent review 2026-12-20: the seller's rent AND price in one message
+const MIXED = [
+  { id: 'o1', direction: 'outbound', body: 'Hi Dana, this is Sloane. Do you still own the duplex on Oak St?', at: ago(80) },
+  { id: 'i1', direction: 'inbound', body: 'Rent is 900 a month and I want 85000 for it', at: ago(2) },
+]
 const ES = [
   { id: 'o1', direction: 'outbound', body: 'Hola Marta, soy Sloane. ¿Todavía es dueña de la casa en la calle Pino?', at: ago(80) },
   { id: 'i1', direction: 'inbound', body: 'Sí, es mía. Está rentada.', at: ago(2) },
@@ -64,15 +69,23 @@ test('item 4, EN + ES: qualification wording passes the offer / terms reading', 
 test('item 4 on the real validator: Ronald\'s follow-up qualification texts pass; an offer without authority is refused', () => {
   for (const body of [
     'Thanks Ronald. Is that $3,700 a month in total for both units?',
-    'Thanks Ronald, so about 3,700 a month altogether. Are both units rented right now?',
     'Thanks Ronald. Can you share the property taxes so I can finish the numbers?',
   ]) {
     const r = v(body, { purpose: 'qualification', messages: RONALD })
     assert.deepEqual([r.ok, r.reasons], [true, []], `${body}: ${JSON.stringify(r.reasons)}`)
   }
+  const mixedRent = v('Thanks Dana. Is that $900 a month for both units?', { purpose: 'qualification', messages: MIXED })
+  assert.deepEqual([mixedRent.ok, mixedRent.reasons], [true, []], JSON.stringify(mixedRent.reasons))
   const es = v('Gracias Marta. ¿Cuánto le deja la renta al mes en total?', { purpose: 'qualification', messages: ES })
   assert.deepEqual([es.ok, es.reasons], [true, []], JSON.stringify(es.reasons))
   for (const [body, msgs, reason] of [
+    // independent review 2026-12-20: an echo is a QUESTION only — a statement restating the rent is priced
+    ['Thanks Ronald, so about 3,700 a month altogether. Are both units rented right now?', RONALD, 'money:no_negotiation_authority_for_this_lead'],
+    // …and a seller PRICE figure is never an echo, beside a rent figure or not
+    ['Got it, $85,000 works with $900 a month rent coming in.', MIXED, 'money:no_negotiation_authority_for_this_lead'],
+    ['Would 85,000 work for you with the rent at $900 a month?', MIXED, 'money:no_negotiation_authority_for_this_lead'],
+    ['So $85,000 and the tenant pays $900 a month, right?', MIXED, 'money:no_negotiation_authority_for_this_lead'],
+    ['So you want $85,000 for it?', MIXED, 'money:no_negotiation_authority_for_this_lead'],
     ['Thanks Ronald. We could pay $3,700 a month on a lease option. Would that work?', RONALD, 'money:no_negotiation_authority_for_this_lead'],
     ['Thanks Ronald. We could do $310,000 for it. Would that work?', RONALD, 'money:no_negotiation_authority_for_this_lead'],
     ['Thanks Ronald. Can I send you our offer once I finish the numbers?', RONALD, 'commitment:offer_price_or_terms_without_authority'],

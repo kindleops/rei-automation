@@ -73,6 +73,48 @@ begin
 end
 $function$;
 
+-- #28's negotiation_send_authorization_consume EXACTLY (live definition 2026-12-20, md5 99580da0440e3322761b88a99575f4ea)
+CREATE OR REPLACE FUNCTION public.negotiation_send_authorization_consume(p_send_authorization_id uuid, p_use_key text, p_amount numeric)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog'
+AS $function$
+declare
+  a public.negotiation_send_authorizations%rowtype;
+  e public.negotiation_envelopes%rowtype;
+  u public.negotiation_send_authorization_uses%rowtype;
+  v_used integer;
+begin
+  if p_use_key is null or p_use_key !~ '^[A-Za-z0-9_.:-]{8,120}$' then return jsonb_build_object('ok', false, 'reason', 'use_key_invalid'); end if;
+  if p_amount is null or not (p_amount > 0 and p_amount < 1000000000) then return jsonb_build_object('ok', false, 'reason', 'amount_invalid'); end if;
+  -- the authorization row is the lock: concurrent senders on one authorization serialize HERE
+  select * into a from public.negotiation_send_authorizations where send_authorization_id = p_send_authorization_id for update;
+  if a.send_authorization_id is null then return jsonb_build_object('ok', false, 'reason', 'no_send_authorization'); end if;
+  -- a retried send replays its OWN use (same key) instead of taking another
+  select * into u from public.negotiation_send_authorization_uses where use_key = p_use_key;
+  if u.use_id is not null then
+    if u.send_authorization_id <> a.send_authorization_id then return jsonb_build_object('ok', false, 'reason', 'use_key_bound_to_another_authorization'); end if;
+    return jsonb_build_object('ok', true, 'replayed', true, 'use_no', u.use_no, 'amount', u.amount);
+  end if;
+  if exists (select 1 from public.negotiation_send_authorization_revocations r where r.send_authorization_id = a.send_authorization_id) then return jsonb_build_object('ok', false, 'reason', 'revoked'); end if;
+  if clock_timestamp() < a.valid_from then return jsonb_build_object('ok', false, 'reason', 'not_yet_valid'); end if;
+  if clock_timestamp() >= a.expires_at then return jsonb_build_object('ok', false, 'reason', 'expired'); end if;
+  select * into e from public.negotiation_envelopes where envelope_id = a.envelope_id;
+  if e.envelope_id is null or e.version <> a.envelope_version then return jsonb_build_object('ok', false, 'reason', 'envelope_mismatch'); end if;
+  if exists (select 1 from public.negotiation_envelope_revocations r where r.envelope_id = e.envelope_id) then return jsonb_build_object('ok', false, 'reason', 'envelope_not_live:revoked'); end if;
+  if exists (select 1 from public.negotiation_envelopes n where n.scope_key = e.scope_key and n.version > e.version) then return jsonb_build_object('ok', false, 'reason', 'envelope_not_live:superseded'); end if;
+  if clock_timestamp() < e.valid_from or clock_timestamp() >= e.expires_at then return jsonb_build_object('ok', false, 'reason', 'envelope_not_live:expired'); end if;
+  if p_amount > a.ceiling then return jsonb_build_object('ok', false, 'reason', 'amount_above_send_ceiling'); end if;
+  if p_amount > e.max_price then return jsonb_build_object('ok', false, 'reason', 'amount_above_envelope_max'); end if;
+  select count(*) into v_used from public.negotiation_send_authorization_uses where send_authorization_id = a.send_authorization_id;
+  if v_used >= a.max_sends then return jsonb_build_object('ok', false, 'reason', 'send_budget_exhausted', 'used', v_used, 'max_sends', a.max_sends); end if;
+  insert into public.negotiation_send_authorization_uses (send_authorization_id, use_no, use_key, amount)
+  values (a.send_authorization_id, v_used + 1, p_use_key, p_amount) returning * into u;
+  return jsonb_build_object('ok', true, 'replayed', false, 'use_no', u.use_no, 'remaining', a.max_sends - u.use_no);
+end
+$function$;
+
 delete from action_gateway.extensions where link = 'PROPOSED_20261220120000_negotiation_standing_policy';
 drop function public.action_gateway_dw_negotiation_mint(uuid, uuid);
 drop function public.action_gateway_negotiation_standing_policy();

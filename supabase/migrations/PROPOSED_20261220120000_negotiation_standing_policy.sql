@@ -50,6 +50,9 @@ set local statement_timeout = '120s';
 do $$
 declare t text;
 begin
+  if md5(pg_get_functiondef('public.negotiation_send_authorization_consume(uuid,text,numeric)'::regprocedure)) <> '99580da0440e3322761b88a99575f4ea' then
+    raise exception 'precondition: negotiation_send_authorization_consume is not #28''s body of 2026-12-20 (re-derive this link)';
+  end if;
   foreach t in array array['action_gateway.dw_begin(uuid,uuid,text[])', 'action_gateway.finish_intent(uuid,text,text,jsonb)', 'action_gateway.envelope_ref_refusal(uuid,text)',
                            'action_gateway.envelope_actions()', 'action_gateway.decode_property_ref(text)', 'action_gateway.scope_key_of(text,text)', 'action_gateway.thread_ref_of(text)',
                            'action_gateway.request_org()', 'action_gateway.self_check(name)', 'public.action_gateway_authorize_envelope(uuid,text,jsonb)'] loop
@@ -103,7 +106,7 @@ begin
 end $fn$;
 create trigger aa_negotiation_standing_policy_guard before insert or update or delete on public.negotiation_standing_policy for each row execute function public.negotiation_standing_policy_guard();
 create trigger aa_no_truncate before truncate on public.negotiation_standing_policy for each statement execute function action_gateway.append_only_guard();
-revoke all on public.negotiation_standing_policy from public, anon, authenticated;
+revoke all on public.negotiation_standing_policy from public, anon, authenticated, service_role;
 alter table public.negotiation_standing_policy enable row level security;
 
 -- ───────────────────────────────────────────── 3. the mint record (every mint audited) ──
@@ -127,6 +130,10 @@ create table public.negotiation_standing_mints (
   terms                   jsonb not null check (jsonb_typeof(terms) = 'object' and octet_length(terms::text) <= 2000),
   projected_net_profit    numeric(14,2) not null check (projected_net_profit >= 0),
   profit_basis            jsonb not null check (jsonb_typeof(profit_basis) = 'object' and octet_length(profit_basis::text) <= 2000),
+  disposition_value       numeric(14,2),
+  disposition_source      text not null check (disposition_source in ('buyer_comps', 'dispo_valuation', 'buyer_offer', 'arv_comps', 'income_approach', 'portfolio_model', 'other')),
+  disposition_ref         text not null check (length(disposition_ref) between 1 and 160),
+  portfolio_property_ids  text[],
   envelope_id             uuid not null references public.negotiation_envelopes(envelope_id),
   envelope_version        integer not null,
   send_authorization_id   uuid not null unique references public.negotiation_send_authorizations(send_authorization_id),
@@ -137,7 +144,9 @@ create table public.negotiation_standing_mints (
 comment on table public.negotiation_standing_mints is 'Every send permit minted under the standing negotiation policy: the AGNTEI decision, the policy version, the envelope + single-use send authorization it created.';
 create trigger negotiation_standing_mints_immutable before update or delete on public.negotiation_standing_mints for each row execute function public.negotiation_immutable_guard();
 create trigger aa_no_truncate before truncate on public.negotiation_standing_mints for each statement execute function action_gateway.append_only_guard();
-revoke all on public.negotiation_standing_mints from public, anon, authenticated;
+revoke all on public.negotiation_standing_mints from public, anon, authenticated, service_role;
+-- the Inbox composer's read-only agent context reads mints with the service client (founder F5); it never writes them
+grant select on public.negotiation_standing_mints to service_role;
 alter table public.negotiation_standing_mints enable row level security;
 create index negotiation_standing_mints_scope_idx on public.negotiation_standing_mints (scope_key, created_at desc);
 
@@ -160,7 +169,7 @@ returns text language plpgsql stable security definer set search_path = pg_catal
 declare
   i action_gateway.action_intents%rowtype; p public.negotiation_standing_policy%rowtype; pol jsonb; d jsonb; t jsonb; c jsonb; b jsonb;
   v_amount numeric; v_max numeric; v_profit numeric; v_dispo numeric; v_days integer; v_insp integer; v_emd numeric; v_emd_max numeric; v_tier jsonb;
-  v_class text; v_tk text; v_pid text; v_units numeric; v_type text; v_hours integer;
+  v_class text; v_tk text; v_pid text; v_units numeric; v_type text; v_hours integer; v_pf_total integer; v_pf_found integer;
 begin
   select * into i from action_gateway.action_intents where intent_id = p_intent_id;
   if i.intent_id is null then return 'INTENT_NOT_FOUND'; end if;
@@ -190,7 +199,13 @@ begin
   -- term class: the params' class, never looser than the property record says (commercial terms need a commercial / 5+ / land
   -- record or a development / portfolio structure)
   select pr.units_count::numeric, lower(coalesce(pr.property_type, '')) into v_units, v_type from public.properties pr where pr.property_id = v_pid;
-  v_class := case when d ->> 'structure' in ('development', 'portfolio') or coalesce(v_units, 0) >= 5
+  -- LeadCommand's OWN records decide (independent review 2026-12-20): the property record (commercial / 5+ units / land)
+  -- or a portfolio of >= 2 RECORDED properties; a caller's structure label never does
+  select count(*), count(pr.property_id) into v_pf_total, v_pf_found
+    from jsonb_array_elements_text(coalesce(i.params -> 'portfolio_property_refs', '[]'::jsonb)) x(ref)
+    left join public.properties pr on pr.property_id = action_gateway.decode_property_ref(x.ref);
+  if v_pf_total <> v_pf_found then return 'PORTFOLIO_PROPERTY_NOT_FOUND'; end if;
+  v_class := case when coalesce(v_units, 0) >= 5 or v_pf_found >= 1
                        or v_type ~ '(commercial|office|retail|industrial|storage|hotel|motel|mobile home park|apartment|land|vacant|lot|mixed)' then 'commercial' else 'residential' end;
   if coalesce(i.params ->> 'term_class', 'residential') = 'commercial' and v_class = 'residential' then return 'TERMS_OUTSIDE_POLICY'; end if;
   v_class := coalesce(i.params ->> 'term_class', 'residential');
@@ -355,9 +370,13 @@ begin
             encode(sha256(convert_to('negotiation.send_authorization.v1|' || v_scope || '|' || v_env.envelope_id::text || '|' || v_amount::text || '|' || v_terms::text || '|' || v_sa_exp::text, 'UTF8')), 'hex'))
     returning * into v_sa;
     insert into public.negotiation_standing_mints (org_id, intent_id, agent_id, via_service_id, policy_id, policy_version, decision_id, scope_key, thread_ref, property_id, kind, structure,
-                                                   term_class, amount, max_price, terms, projected_net_profit, profit_basis, envelope_id, envelope_version, send_authorization_id, expires_at)
+                                                   term_class, amount, max_price, terms, projected_net_profit, profit_basis, disposition_value, disposition_source, disposition_ref,
+                                                   portfolio_property_ids, envelope_id, envelope_version, send_authorization_id, expires_at)
     values (i.org_id, i.intent_id, i.agent_id, v_auth.via_service_id, v_policy.policy_id, v_policy.version, d ->> 'decision_id', v_scope, v_tref, v_pid, d ->> 'kind', d ->> 'structure',
-            v_class, v_amount, v_max, v_terms, (d ->> 'projected_net_profit')::numeric, d -> 'profit_basis', v_env.envelope_id, v_env.version, v_sa.send_authorization_id, v_sa_exp)
+            v_class, v_amount, v_max, v_terms, (d ->> 'projected_net_profit')::numeric, d -> 'profit_basis',
+            (d #>> '{profit_basis,disposition_value}')::numeric, d #>> '{profit_basis,source}', d #>> '{profit_basis,ref}',
+            (select array_agg(action_gateway.decode_property_ref(x)) from jsonb_array_elements_text(i.params -> 'portfolio_property_refs') x),
+            v_env.envelope_id, v_env.version, v_sa.send_authorization_id, v_sa_exp)
     returning * into v_m;
     return action_gateway.finish_intent(i.intent_id, 'succeeded', 'SEND_PERMIT_MINTED', jsonb_build_object('send_permit_id', v_sa.send_authorization_id, 'envelope_id', v_env.envelope_id,
       'envelope_version', v_env.version, 'supersedes_version', v_prev.version, 'expires_at', v_sa_exp, 'amount', v_amount, 'decision_id', d ->> 'decision_id', 'policy_version', v_policy.version,
@@ -367,6 +386,55 @@ begin
   end;
 end $fn$;
 comment on function public.action_gateway_dw_negotiation_mint(uuid, uuid) is 'Action Gateway: the ONE lease-bound writer of mint_negotiation_send_authorization: re-judges the standing policy, then writes one envelope version, one single-use send authorization and the mint record. Never sends.';
+
+
+-- ───────────────────────────────────────────── 7b. exact amount at consume for minted permits ──
+-- #28's body EXACTLY (live definition 2026-12-20), plus ONE branch: a permit whose terms carry offer_amount (minted under
+-- the standing policy) is consumed only for exactly that amount (the JS validator's equality, enforced in the database).
+CREATE OR REPLACE FUNCTION public.negotiation_send_authorization_consume(p_send_authorization_id uuid, p_use_key text, p_amount numeric)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog'
+AS $function$
+declare
+  a public.negotiation_send_authorizations%rowtype;
+  e public.negotiation_envelopes%rowtype;
+  u public.negotiation_send_authorization_uses%rowtype;
+  v_used integer;
+begin
+  if p_use_key is null or p_use_key !~ '^[A-Za-z0-9_.:-]{8,120}$' then return jsonb_build_object('ok', false, 'reason', 'use_key_invalid'); end if;
+  if p_amount is null or not (p_amount > 0 and p_amount < 1000000000) then return jsonb_build_object('ok', false, 'reason', 'amount_invalid'); end if;
+  -- the authorization row is the lock: concurrent senders on one authorization serialize HERE
+  select * into a from public.negotiation_send_authorizations where send_authorization_id = p_send_authorization_id for update;
+  if a.send_authorization_id is null then return jsonb_build_object('ok', false, 'reason', 'no_send_authorization'); end if;
+  -- a retried send replays its OWN use (same key) instead of taking another
+  select * into u from public.negotiation_send_authorization_uses where use_key = p_use_key;
+  if u.use_id is not null then
+    if u.send_authorization_id <> a.send_authorization_id then return jsonb_build_object('ok', false, 'reason', 'use_key_bound_to_another_authorization'); end if;
+    return jsonb_build_object('ok', true, 'replayed', true, 'use_no', u.use_no, 'amount', u.amount);
+  end if;
+  if exists (select 1 from public.negotiation_send_authorization_revocations r where r.send_authorization_id = a.send_authorization_id) then return jsonb_build_object('ok', false, 'reason', 'revoked'); end if;
+  if clock_timestamp() < a.valid_from then return jsonb_build_object('ok', false, 'reason', 'not_yet_valid'); end if;
+  if clock_timestamp() >= a.expires_at then return jsonb_build_object('ok', false, 'reason', 'expired'); end if;
+  select * into e from public.negotiation_envelopes where envelope_id = a.envelope_id;
+  if e.envelope_id is null or e.version <> a.envelope_version then return jsonb_build_object('ok', false, 'reason', 'envelope_mismatch'); end if;
+  if exists (select 1 from public.negotiation_envelope_revocations r where r.envelope_id = e.envelope_id) then return jsonb_build_object('ok', false, 'reason', 'envelope_not_live:revoked'); end if;
+  if exists (select 1 from public.negotiation_envelopes n where n.scope_key = e.scope_key and n.version > e.version) then return jsonb_build_object('ok', false, 'reason', 'envelope_not_live:superseded'); end if;
+  if clock_timestamp() < e.valid_from or clock_timestamp() >= e.expires_at then return jsonb_build_object('ok', false, 'reason', 'envelope_not_live:expired'); end if;
+  -- independent review 2026-12-20: a permit MINTED under the standing policy authorizes EXACTLY its decision's amount
+  if a.terms ? 'offer_amount' and p_amount <> (a.terms ->> 'offer_amount')::numeric then
+    return jsonb_build_object('ok', false, 'reason', 'amount_not_the_minted_amount');
+  end if;
+  if p_amount > a.ceiling then return jsonb_build_object('ok', false, 'reason', 'amount_above_send_ceiling'); end if;
+  if p_amount > e.max_price then return jsonb_build_object('ok', false, 'reason', 'amount_above_envelope_max'); end if;
+  select count(*) into v_used from public.negotiation_send_authorization_uses where send_authorization_id = a.send_authorization_id;
+  if v_used >= a.max_sends then return jsonb_build_object('ok', false, 'reason', 'send_budget_exhausted', 'used', v_used, 'max_sends', a.max_sends); end if;
+  insert into public.negotiation_send_authorization_uses (send_authorization_id, use_no, use_key, amount)
+  values (a.send_authorization_id, v_used + 1, p_use_key, p_amount) returning * into u;
+  return jsonb_build_object('ok', true, 'replayed', false, 'use_no', u.use_no, 'remaining', a.max_sends - u.use_no);
+end
+$function$;
 
 -- ───────────────────────────────────────────── 8. privileges + registration ──
 revoke all on function public.negotiation_standing_policy_guard(), action_gateway.standing_mint_refusal(uuid, uuid) from public;
@@ -388,6 +456,14 @@ begin
     raise exception 'postcondition: the gateway role can read the policy / mint tables directly';
   end if;
   if exists (select 1 from public.negotiation_standing_policy) then raise exception 'postcondition: the policy must be born empty (OFF)'; end if;
+  if has_table_privilege('service_role', 'public.negotiation_standing_policy', 'INSERT') or has_table_privilege('service_role', 'public.negotiation_standing_policy', 'UPDATE')
+     or has_table_privilege('service_role', 'public.negotiation_standing_policy', 'DELETE') or has_table_privilege('service_role', 'public.negotiation_standing_mints', 'INSERT')
+     or has_table_privilege('service_role', 'public.negotiation_standing_mints', 'UPDATE') or has_table_privilege('service_role', 'public.negotiation_standing_mints', 'DELETE') then
+    raise exception 'postcondition: service_role can write the policy or the mint ledger';
+  end if;
+  if pg_get_functiondef('public.negotiation_send_authorization_consume(uuid,text,numeric)'::regprocedure) !~ 'amount_not_the_minted_amount' then
+    raise exception 'postcondition: consume lost the minted-amount equality';
+  end if;
   if pg_get_functiondef('action_gateway.envelope_ref_refusal(uuid,text)'::regprocedure) !~ 'ENVELOPE_SEND_AUTHORIZATION_APPROVAL_INVALID'
      or pg_get_functiondef('action_gateway.envelope_ref_refusal(uuid,text)'::regprocedure) !~ 'standing_mint_refusal' then
     raise exception 'postcondition: envelope_ref_refusal lost a branch';

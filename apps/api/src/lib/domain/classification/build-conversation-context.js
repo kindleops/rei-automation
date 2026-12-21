@@ -68,9 +68,16 @@ export function agentTextUseCaseOf(metadata) {
 /** What our outbound asked about a bare number: its body, or the rent question an agent text declared. */
 export function questionOfOutbound(outbound) {
   const described = describeLastQuestion(outbound?.message_body);
-  const declared = String(outbound?.message_type ?? "").trim().toLowerCase() === "agent_text" ? agentTextUseCaseOf(outbound?.metadata) : null;
-  if (declared === "rent_check" && described.kind !== "rent_or_income" && described.kind !== "non_price_quantity") {
-    return { kind: "rent_or_income", k_amount: null };
+  const isAgentText = String(outbound?.message_type ?? "").trim().toLowerCase() === "agent_text";
+  const declared = isAgentText ? agentTextUseCaseOf(outbound?.metadata) : null;
+  if (declared === "rent_check") {
+    return described.kind === "non_price_quantity" ? described : { kind: "rent_or_income", k_amount: null };
+  }
+  // independent review 2026-12-20: a DECLARED offer / counter (or any other declared question) never binds a bare number
+  // as rent, whatever its words; the price readings (our $240k scale) still apply
+  const raw = isAgentText ? String(outbound?.metadata?.agent_text?.use_case ?? outbound?.metadata?.use_case ?? "").trim().toLowerCase() : "";
+  if (described.kind === "rent_or_income" && raw && raw !== "qualification" && raw !== "rent_check") {
+    return { kind: "other", k_amount: null };
   }
   return described;
 }
@@ -202,12 +209,12 @@ export function deriveUseCaseFromBody(body) {
   const text = String(body ?? "").trim();
   if (!text) return null;
   for (const [re, useCase] of BODY_QUESTION_PATTERNS) {
-    // the contact-permission patterns carry no other question: they stay first
-    if (useCase !== "contact_permission" && asksRentOrIncome(text)) return "rent_check";
     if (re.test(text)) return useCase;
   }
   // a rent / income question the patterns above do not word ("What does it
-  // bring in altogether each month?", "¿Cuánto le deja al mes?")
+  // bring in altogether each month?", "¿Cuánto le deja al mes?"): only after
+  // every existing pattern (ownership and price stay ahead of it), and only
+  // when rent / income is the message's ONLY question (asksRentOrIncome)
   if (asksRentOrIncome(text)) return "rent_check";
   return null;
 }

@@ -6157,8 +6157,9 @@ export async function upsertInboxThreadState(payload, deps = {}) {
   // next action, automation state, disposition): the agent's record (apply_record_change) and the decision spine are
   // the writers there. A suppression (is_suppressed true) keeps the full projection: contact protections always land.
   if (prior && !(payload.__fragment_safe || payload.__decision_fields_deferred) && insert_payload.is_suppressed !== true && payload.disposition !== "wrong_number" && payload.disposition !== "wrong_person") {
-    const holder = await (deps.readAgentHolder || readAgentHolder)(supabase, thread_key).catch(() => ({ held: true, unreadable: true }));
-    if (holder?.held) {
+    const holder = await (deps.readAgentHolder || readAgentHolder)(supabase, thread_key).catch(() => ({ held: false, unreadable: true }));
+    // only a KNOWN holding agent (an unreadable read changes nothing: review 2026-12-20)
+    if (holder?.held && holder.agent_id) {
       for (const k of AGENT_OWNED_DEFERRED_COLUMNS) delete insert_payload[k];
       if (prior.is_suppressed === true) insert_payload.is_suppressed = true;
       else if (insert_payload.is_suppressed === false) delete insert_payload.is_suppressed;

@@ -109,3 +109,36 @@ test('the composer context: the holder, the last agent action, the open pricing 
     [true, 'agt_sloane', 'rent_check', 185000, 195000, 'open', 22000, true])
   assert.deepEqual(await loadAgentThreadContext(rpcClient(null).client, { threadKey: TK }), { held: false, agent_id: null })
 })
+
+// ── independent review 2026-12-20 (REQUEST CHANGES) ──────────────────────────────────────────────────────────────
+import { mustKeepHumanReview } from '../../src/lib/domain/lead-state/agent-owned-thread.js'
+
+test('review: an unreadable holder (no known agent) never silences review and never withholds thread state', async () => {
+  const f = { human_review_required: true, needs_human_review: true, auto_reply_status: 'shadow_only', automation_decision: { next_action: 'mark_human_review' } }
+  assert.deepEqual(agentOwnedReviewFields(f, { agent_id: null }), f)
+  const s = fakeSupabase(PRIOR)
+  await upsertInboxThreadState({ thread_key: TK, seller_phone: TK, our_number: '+16125550199', stage: '', status: 'active', next_action: '', automation_state: 'running', disposition: null, increment_direction: 'outbound' },
+    { supabase: s.client, readAgentHolder: async () => ({ held: true, agent_id: null, unreadable: true }) })
+  assert.ok('disposition' in s.upserts[0] && 'stage' in s.upserts[0], 'an outage changes nothing')
+  const thrown = fakeSupabase(PRIOR)
+  await upsertInboxThreadState({ thread_key: TK, seller_phone: TK, our_number: '+16125550199', stage: '', status: 'active', disposition: null, increment_direction: 'outbound' },
+    { supabase: thrown.client, readAgentHolder: async () => { throw new Error('down') } })
+  assert.ok('disposition' in thrown.upserts[0])
+})
+
+test('review: hostile / legal, stop-like and suppression-candidate inbounds keep their human review on an agent-held thread', () => {
+  const base = { human_review_required: true, needs_human_review: true, auto_reply_status: 'shadow_only' }
+  for (const [fields, intent] of [
+    [{ ...base, automation_decision: { next_action: 'mark_human_review', audit_reason: 'unclear_low_confidence' } }, 'hostile_or_legal'],
+    [{ ...base, automation_decision: { next_action: 'mark_human_review', audit_reason: 'unclear_low_confidence' } }, 'opt_out'],
+    [{ ...base, automation_decision: { next_action: 'mark_human_review', suppression_action: 'suppress_candidate' } }, 'unclear'],
+    [{ ...base, automation_decision: { next_action: 'mark_human_review', audit_reason: 'possible_stop_language' } }, 'unclear'],
+    [{ ...base, automation_decision: { next_action: 'mark_human_review', audit_reason: 'attorney_mentioned' } }, 'unclear'],
+    [{ ...base, automation_decision: { next_action: 'mark_human_review', canonical_intent: 'wrong_number' } }, null],
+  ]) {
+    assert.deepEqual(agentOwnedReviewFields(fields, { agent_id: 'agt_sloane', intent }), fields, JSON.stringify([intent, fields.automation_decision]))
+  }
+  assert.equal(mustKeepHumanReview({ intent: 'asking_price_provided', automation_decision: { audit_reason: 'unclear_low_confidence', suppression_action: 'none' } }), false)
+  // an ordinary low-confidence reply on a known agent's thread is the agent's to answer
+  assert.equal(agentOwnedReviewFields({ ...base, automation_decision: { next_action: 'mark_human_review', audit_reason: 'unclear_low_confidence', suppression_action: 'none' } }, { agent_id: 'agt_sloane', intent: 'unclear' }).human_review_required, false)
+})

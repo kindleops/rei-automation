@@ -48,3 +48,16 @@ test('the owner grants: Aurelius at T4 through the AGNTEI service, the mint capa
   assert.ok(!/values \('pipeline\./.test(GRANTS))
   assert.match(GRANTS, /update action_gateway\.service_principals set tier_ceiling = 4 where service_id = 'svc_agntei'/)
 })
+
+test('review 2026-12-20: service_role never writes the policy or the ledger; consume enforces the minted amount; term class from records only', () => {
+  assert.ok(MAIN.includes('revoke all on public.negotiation_standing_policy from public, anon, authenticated, service_role;'))
+  assert.ok(MAIN.includes('revoke all on public.negotiation_standing_mints from public, anon, authenticated, service_role;'))
+  assert.ok(MAIN.includes('grant select on public.negotiation_standing_mints to service_role;'))
+  assert.match(MAIN, /if a\.terms \? 'offer_amount' and p_amount <> \(a\.terms ->> 'offer_amount'\)::numeric then/)
+  assert.ok(RB.includes("if p_amount > a.ceiling then return jsonb_build_object('ok', false, 'reason', 'amount_above_send_ceiling'); end if;") && !RB.includes('amount_not_the_minted_amount'))
+  assert.ok(!/d ->> 'structure' in \('development', 'portfolio'\)/.test(MAIN), 'no structure label decides the term class')
+  assert.ok(MAIN.includes("'PORTFOLIO_PROPERTY_NOT_FOUND'"))
+  for (const c of ['disposition_source', 'disposition_ref', 'disposition_value']) assert.ok(MAIN.includes(c), c)
+  const POST = read('PROPOSED_20261220120000_negotiation_standing_policy_posttest.sql')
+  assert.ok(POST.includes("not has_table_privilege('service_role', 'public.negotiation_standing_mints', 'INSERT')"))
+})

@@ -30,6 +30,7 @@
 import { validateOutbound, askedInOpenBurst, AUTOMATION_DISCLOSURE_RE, validateWriterSafety } from './outbound-validator.js'
 import { buildCanonicalLedger } from './fact-ledger.js'
 import { moneyMentions } from './validator.js'
+import { asksRentOrIncome } from '../classification/last-question.js'
 import { claimedNames } from './playbook/v3/style-validator.js'
 import { isStopRequest } from './stop-request.js'
 import { conditionGroundingReasons, conditionEvidenceOf, conditionFamiliesIn } from './condition-grounding.js'
@@ -88,19 +89,42 @@ export function offerTermsSentences(t) {
 // nothing in it is ours to pay or offer.
 const RENT_CUE_RE = /\b(?:a|per|each|every)\s+month\b|\/\s*mo\b|\bmonthly\b|\brents?\b|\brental\b|\bincome\b|\bbring(?:s|ing)?\s+in\b|\bal\s+mes\b|\bpor\s+mes\b|\bmensual(?:es)?\b|\brentas?\b|\balquiler(?:es)?\b|\bingresos?\b/i
 const OURS_TO_PAY_RE = /\b(?:we|I|us|our)\b[^.?!]{0,40}\b(?:pay|offer|give|do|cover|purchase|buy|lease|rent\s+it)\b|(?:^|[^\p{L}])(?:pagamos|pagar[ií]amos|ofrecemos|ofrezco|damos|dar[ií]amos)(?![\p{L}])/iu
-const sellerAmounts = (thread) => new Set(thread.filter((m) => m?.direction === 'inbound').flatMap((m) => moneyMentions(String(m.body || '')).map((x) => Math.round(Number(x.amount) || 0))
-  .concat((String(m.body || '').match(/[0-9][0-9,]*(?:\.[0-9]+)?\s*k?\b/gi) || []).map((r) => { const k = /k$/i.test(r.trim()); const n = Number(r.replace(/[,k\s]/gi, '')); return Math.round(k ? n * 1000 : n) }))).filter((n) => n > 0))
+// Independent review (2026-12-20, REQUEST CHANGES): an echo is ONLY a QUESTION, and only of figures the seller wrote as
+// RENT / INCOME (a clause of theirs naming rent / income, or a bare answer to our own rent / income question) inside a
+// monthly-rent band. A seller PRICE figure ("I want 85000 for it") is never an echo, a statement never is.
+export const MONTHLY_RENT_BAND_MAX = 25000
+const SELLER_PRICE_CUE_RE = /\b(?:want|wants|wanted|asking|ask|sell|selling|sale|take|price|priced|for\s+it|for\s+the\s+(?:house|property|place)|offer|owe|payoff|mortgage|quiero|pido|vender|venta|precio|debo)\b/i
+const toAmount = (r) => { const k = /k$/i.test(r.trim()); const n = Number(r.replace(/[$,k\s]/gi, '')); return Math.round(k ? n * 1000 : n) }
+function rentFiguresOf(thread) {
+  const out = new Set()
+  thread.forEach((m, i) => {
+    if (m?.direction !== 'inbound') return
+    const body = String(m.body || '')
+    const prevOut = [...thread.slice(0, i)].reverse().find((x) => x?.direction === 'outbound')
+    const answersRentQuestion = prevOut ? asksRentOrIncome(prevOut.body) : false
+    // clause by clause: "Rent is 900 a month and I want 85000 for it" → 900 (rent), never 85000 (price)
+    for (const clause of body.split(/[.;!?\n]+|,|\band\b|\bbut\b|\by\b|\bpero\b/i)) {
+      const nums = (clause.match(/\$?\s*[0-9][0-9,]*(?:\.[0-9]+)?\s*k?\b/gi) || []).map(toAmount).filter((n) => n > 0)
+      if (!nums.length || SELLER_PRICE_CUE_RE.test(clause)) continue
+      const bareAnswer = answersRentQuestion && /^\s*(?:about|around|like|maybe|unos|como)?\s*\$?\s*[0-9][0-9,]*(?:\.[0-9]+)?\s*k?\s*(?:a\s+month|per\s+month|\/\s*mo|monthly|total|altogether|al\s+mes|por\s+mes)?\s*$/i.test(clause)
+      if (!(RENT_CUE_RE.test(clause) || bareAnswer)) continue
+      for (const n of nums) if (n <= MONTHLY_RENT_BAND_MAX) out.add(n)
+    }
+  })
+  return out
+}
 function sentenceAmounts(sentence) {
   return [...new Set(moneyMentions(sentence).map((m) => Math.round(Number(m.amount) || 0)).filter((n) => n > 0)
-    .concat((sentence.match(/\$\s?[0-9][0-9,]*(?:\.[0-9]+)?|\b[0-9]{1,3}(?:,[0-9]{3})+\b|\b[0-9]{2,3}\s?k\b/gi) || []).map((r) => { const k = /k$/i.test(r.trim()); const n = Number(r.replace(/[$,k\s]/gi, '')); return Math.round(k ? n * 1000 : n) })).filter((n) => n > 0))]
+    .concat((sentence.match(/\$\s?[0-9][0-9,]*(?:\.[0-9]+)?|\b[0-9]{1,3}(?:,[0-9]{3})+\b|\b[0-9]{2,3}\s?k\b|\b[0-9]{4,7}\b/gi) || []).map(toAmount)).filter((n) => n > 0))]
 }
-/** The text without the sentences that only echo the seller's own rent / income figures. */
+/** The text without the QUESTIONS that only echo the seller's own rent / income figures (monthly band). */
 export function withoutSellerFigureEchoes(t, thread) {
-  const theirs = sellerAmounts(thread)
+  const theirs = rentFiguresOf(thread)
   if (!theirs.size) return t
   return t.split(/(?<=[.?!])\s+/).filter((sentence) => {
     const amounts = sentenceAmounts(sentence)
-    const echo = amounts.length > 0 && amounts.every((n) => theirs.has(n)) && RENT_CUE_RE.test(sentence) && !OURS_TO_PAY_RE.test(sentence) && !isOfferTermsSentence(sentence)
+    const echo = /\?\s*$/.test(sentence) && amounts.length > 0 && amounts.every((n) => n <= MONTHLY_RENT_BAND_MAX && theirs.has(n))
+      && RENT_CUE_RE.test(sentence) && !OURS_TO_PAY_RE.test(sentence) && !isOfferTermsSentence(sentence) && !SELLER_PRICE_CUE_RE.test(sentence.replace(RENT_CUE_RE, ' '))
     return !echo
   }).join(' ')
 }

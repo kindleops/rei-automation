@@ -28,7 +28,12 @@ test('the founder policy: OFF without a row; EMD tiers; term classes', () => {
   assert.equal(normalizeStandingPolicy({ ...ROW, policy: { ...FOUNDER_POLICY_1220, contract: 'x' } }).enabled, false)
   assert.equal(STANDING.policy.contract, STANDING_POLICY_CONTRACT)
   assert.deepEqual([maxEarnestMoney(FOUNDER_POLICY_1220, 250000), maxEarnestMoney(FOUNDER_POLICY_1220, 250001), maxEarnestMoney(FOUNDER_POLICY_1220, 1000000), maxEarnestMoney(FOUNDER_POLICY_1220, 4500000)], [1000, 2500, 2500, 5000])
-  assert.deepEqual([termClassOf({ property: SFR }), termClassOf({ property: MF }), termClassOf({ property: SFR, structure: 'portfolio' }), termClassOf({ property: null })], ['residential', 'commercial', 'commercial', 'residential'])
+  // independent review 2026-12-20: LeadCommand's own record decides; a structure label never does
+  assert.deepEqual([termClassOf({ property: SFR }), termClassOf({ property: MF }), termClassOf({ property: SFR, structure: 'portfolio' }), termClassOf({ property: SFR, portfolioCount: 2 }), termClassOf({ property: null })],
+    ['residential', 'commercial', 'residential', 'commercial', 'residential'])
+  const labelOnly = evaluateMint({ standing: STANDING, property: SFR, decision: with_({ structure: 'development', amount: 185000 }, { closing_days: 120, extended_due_diligence: true }) })
+  assert.equal(labelOnly.ok, false, 'a development / portfolio LABEL on an SFR record never unlocks commercial terms')
+  assert.equal(labelOnly.term_class, 'residential')
   assert.equal(evaluateMint({ standing: { enabled: false }, decision: BASE }).code, 'STANDING_POLICY_OFF')
 })
 
@@ -145,4 +150,11 @@ test('gateway: refused — policy off, below the margin, a pricing hold, no gran
   w = world({ ceiling: 3 })
   r = await w.gateway.call({ credential: w.token, ...MINT() })
   assert.equal(r.error?.code, 'TIER_ABOVE_CEILING')
+})
+
+test('review: commercial terms for a portfolio only when every property is RECORDED; a missing one refuses', async () => {
+  const w = world()
+  // an SFR + a portfolio id LeadCommand does not record → refused
+  let r = await w.gateway.call({ credential: w.token, ...MINT({ client_request_id: 'mint-0000002', structure: 'portfolio', portfolio_property_ids: ['999999'] }) })
+  assert.deepEqual([r.ok, r.code], [false, 'PORTFOLIO_PROPERTY_NOT_FOUND'], JSON.stringify(r))
 })

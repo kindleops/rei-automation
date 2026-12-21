@@ -2960,8 +2960,9 @@ async function handleTextgridInboundWebhookCore(payload = {}, opts = {}) {
         const base_intelligence_patch = buildIntelligenceMessageEventPatch(
           seller_stage_reply?.intelligence_snapshot || intelligence_snapshot
         );
-        const intelligence_patch = agent_owned_thread
-          ? agentOwnedReviewFields({ ...base_intelligence_patch, automation_decision: base_intelligence_patch.automation_decision || automation_decision }, { agent_id: agent_owned_thread.agent_id })
+        const intelligence_patch = agent_owned_thread?.agent_id
+          ? agentOwnedReviewFields({ ...base_intelligence_patch, automation_decision: base_intelligence_patch.automation_decision || automation_decision },
+              { agent_id: agent_owned_thread.agent_id, intent: base_intelligence_patch.detected_intent || classification?.primary_intent || null })
           : base_intelligence_patch;
         const authoritative_intent =
           intelligence_patch.detected_intent ||

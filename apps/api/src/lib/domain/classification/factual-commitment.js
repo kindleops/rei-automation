@@ -56,8 +56,9 @@ export function bareRentAnswerAmount(message) {
   if (!m) return null;
   let n = Number(String(m[1]).replace(/,/g, "") + (m[2] ? `.${m[2]}` : ""));
   if (m[3]) n *= 1000;
-  // monthly residential / small-multifamily rent band (extract-seller-facts.js)
-  return Number.isFinite(n) && n >= 100 && n <= 100000 ? Math.round(n) : null;
+  // the monthly-rent band (independent review 2026-12-20: ≤ $25,000, k-shorthand included — "95k" / "about 60k" after a
+  // rent question are not a month's rent: the price reading stands)
+  return Number.isFinite(n) && n >= 100 && n <= 25000 ? Math.round(n) : null;
 }
 
 function demote(price_signal, { commitment, reason, candidate }) {

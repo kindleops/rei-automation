@@ -6,6 +6,7 @@ union all select 'not yet applied', to_regclass('public.negotiation_standing_pol
 union all select 'envelope_actions is #28 (execute_authorized_offer only)', action_gateway.envelope_actions() = array['execute_authorized_offer']::text[]
 union all select 'envelope_ref_refusal is #28''s body', pg_get_functiondef('action_gateway.envelope_ref_refusal(uuid,text)'::regprocedure) ~ 'ENVELOPE_SEND_AUTHORIZATION_APPROVAL_INVALID'
                                                        and pg_get_functiondef('action_gateway.envelope_ref_refusal(uuid,text)'::regprocedure) !~ 'standing'
+union all select 'consume is #28''s body (md5 of 2026-12-20)', md5(pg_get_functiondef('public.negotiation_send_authorization_consume(uuid,text,numeric)'::regprocedure)) = '99580da0440e3322761b88a99575f4ea'
 union all select 'exactly one org owner (the policy setter)', (select count(*) from agent.operator_membership where role = 'owner') = 1
 union all select 'baseline: no envelopes / send authorizations yet (informational)', true;
 select (select count(*) from public.negotiation_envelopes) as envelopes, (select count(*) from public.negotiation_send_authorizations) as send_authorizations;

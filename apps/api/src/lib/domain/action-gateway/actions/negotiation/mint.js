@@ -14,7 +14,7 @@
 // re-verifies the policy row, its version and every rule (action_gateway.envelope_ref_refusal → standing_mint_refusal)
 // and the domain write (public.action_gateway_dw_negotiation_mint) re-checks again in the transaction that writes the
 // envelope, the send authorization and the mint record (the audit of every mint).
-import { UUID, obj, str, int, bool, enumOf } from '../../../../agent/capabilities/defs/_schema.js'
+import { UUID, obj, str, int, bool, enumOf, list } from '../../../../agent/capabilities/defs/_schema.js'
 import { evaluateMint, normalizeStandingPolicy, termClassOf, STRUCTURES, OFFER_KINDS, CLOSING_COST_PAYERS, PROFIT_BASIS_SOURCES, TABLE_BOUNDS } from '../../../negotiation/standing-policy.js'
 import { gwErr } from '../../errors.js'
 import { TIERS } from '../../constants.js'
@@ -46,6 +46,8 @@ export const MINT_SPEC = Object.freeze({
     projected_net_profit: int(0, TABLE_BOUNDS.price_max),
     profit_basis: obj({ disposition_value: MONEY, source: enumOf([...PROFIT_BASIS_SOURCES]), ref: REF }, ['disposition_value', 'source', 'ref']),
     expires_in_hours: int(1, TABLE_BOUNDS.send_hours_max),
+    // a portfolio: the OTHER recorded properties in the deal (commercial terms need ≥ 2 recorded properties in all)
+    portfolio_property_ids: list(PROPERTY_ID, 50),
   }, ['client_request_id', 'thread_id', 'property_id', 'decision_id', 'kind', 'amount', 'structure', 'terms', 'projected_net_profit', 'profit_basis']),
   executor: { kind: 'domain_write', fn: MINT_DOMAIN_WRITE },
   recovery: 'reexecute',
@@ -57,6 +59,15 @@ export const MINT_SPEC = Object.freeze({
 const deny = (code, evidence = {}) => ({ decision: 'deny', code, evidence })
 const decisionOf = (input) => ({ decision_id: input.decision_id, kind: input.kind, amount: input.amount, max_price: input.max_price ?? input.amount, structure: input.structure, terms: input.terms,
   projected_net_profit: input.projected_net_profit, profit_basis: input.profit_basis, expires_in_hours: input.expires_in_hours })
+
+/** The portfolio's properties as LeadCommand RECORDS them: the deal's own property + the other ids, each one found. */
+async function recordedPortfolio(reads, input) {
+  const others = [...new Set((input.portfolio_property_ids || []).map(String).filter((x) => x !== String(input.property_id)))]
+  if (!others.length) return { count: 0, refs: [], missing: 0 }
+  let missing = 0
+  for (const id of others) { let p = null; try { p = await reads.property(id) } catch { p = null } if (!p) missing += 1 }
+  return { count: missing ? 0 : others.length + 1, refs: others.map((id) => pref(id)), missing }
+}
 
 async function standingOf(store) {
   if (typeof store.standingPolicy !== 'function') return { enabled: false }
@@ -82,8 +93,10 @@ export const MINT_LOGIC = Object.freeze({
     // the term class from LeadCommand's own property record (the database re-derives it and never accepts a looser one)
     let property = null
     try { property = await reads.property(input.property_id) } catch { property = null }
+    const portfolio = await recordedPortfolio(reads, input)
     return { thread_id: resource.id, property_ref: pref(input.property_id), scope_hash: state.scope_hash, thread_ref: state.thread_ref,
-      policy_id: s.policy_id, policy_version: s.version, term_class: termClassOf({ property, structure: input.structure }), decision: d }
+      policy_id: s.policy_id, policy_version: s.version, term_class: termClassOf({ property, portfolioCount: portfolio.count }),
+      ...(portfolio.refs.length ? { portfolio_property_refs: portfolio.refs } : {}), decision: d }
   },
   async policy({ input, resource, params, reads, store, services, now }) {
     let s
@@ -100,7 +113,9 @@ export const MINT_LOGIC = Object.freeze({
       property = a?.property || null
       engineMao = a?.plan?.available ? num(a.plan.mao?.amount) : null
     } catch { return deny('UNDERWRITING_UNREADABLE') }
-    const v = evaluateMint({ standing: s, decision: decisionOf(input), property, engineMao, now: now() })
+    const portfolio = await recordedPortfolio(reads, input)
+    if (portfolio.missing) return deny('PORTFOLIO_PROPERTY_NOT_FOUND', { missing: portfolio.missing })
+    const v = evaluateMint({ standing: s, decision: decisionOf(input), property, portfolioCount: portfolio.count, engineMao, now: now() })
     if (!v.ok) return deny(v.code, { reasons: v.reasons.slice(0, 16), term_class: v.term_class || null })
     return { decision: 'allow', envelope_ref: `standing_policy:${s.policy_id}`,
       evidence: { policy_version: s.version, term_class: v.term_class, amount: input.amount, kind: input.kind, structure: input.structure, projected_net_profit: input.projected_net_profit, engine_mao: engineMao } }
