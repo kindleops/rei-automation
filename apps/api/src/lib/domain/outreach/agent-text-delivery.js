@@ -1,0 +1,209 @@
+// AGENT-TEXT DELIVERY RECOVERY (founder directive 2026-12-22; incident 2026-12-22 22:23Z).
+// One mechanism for every seller reply an agent asked for and LeadCommand did not (provably) send:
+//   * the delivery-state taxonomy LeadCommand reports to AGNTEI per intent;
+//   * the allowance release for a reply that DEFINITIVELY never reached a provider (public.lc_agent_text_release_unsent);
+//   * the automatic post-brake recovery: a brake-held agent-reply row is closed as not_sent (never reactivated as-is: the
+//     P0 principle stands), its allowance released, and the reply re-offered to the agent as `recoverable` on the feed;
+//   * the stale-allowance self-heal a NEW submission performs, and the refusal of a draft that was already not_sent;
+//   * the uncertain-row reconcile against TextGrid (never a release).
+// CAMPAIGN rows are NOT recovered here: a brake-held campaign row stays in paused_operator_review (P0) until an operator
+// requeues/cancels it; the campaign feeder then re-feeds the target as a new row (its own dedupe + gates). Only rows
+// with metadata.agent_text_intent_id (agent texts) are ever closed or released by this module.
+// Nothing in this module sends, and nothing deletes.
+import { rowProviderEvidence, attemptBlockers } from '@/lib/domain/queue/processing-lease-recovery.js'
+import { loadQueueRowAttemptEvidence } from '@/lib/domain/communications/queue-row-attempt-evidence.js'
+import { appendLeadEvent } from '@/lib/domain/outreach/lead-events.js'
+
+export const AGENT_TEXT_DELIVERY_VERSION = 'lc.agent-text-delivery.v1'
+/** The per-intent delivery taxonomy (the contract AGNTEI codes against). */
+export const AGENT_TEXT_DELIVERY_STATES = Object.freeze(['not_sent', 'queued', 'provider_accepted', 'delivered', 'failed', 'cancelled', 'uncertain'])
+/** Reason of a row closed by the brake recovery (prefix `send_brake` marks a RECOVERABLE not_sent). */
+export const BRAKE_RECOVERY_REASON = 'send_brake_cleared'
+/** A recovery intent's queue priority: below a fresh reply (5; the runner sends higher first), never above. */
+export const RECOVERY_SEND_PRIORITY = 3
+
+const clean = (v) => String(v ?? '').trim()
+const lower = (v) => clean(v).toLowerCase()
+const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {})
+const WAITING = new Set(['queued', 'scheduled', 'pending', 'ready', 'approved', 'retry'])
+const REVIEW = new Set(['paused_operator_review', 'held', 'paused', 'quarantine'])
+const TERMINAL_UNSENT = new Set(['cancelled', 'canceled', 'expired', 'failed', 'failed_transport', 'blocked'])
+
+export function isAgentTextRow(row = {}) {
+  const m = obj(row.metadata)
+  if (!clean(m.agent_text_intent_id)) return false
+  return lower(row.message_type || m.action_type) === 'agent_text' || clean(row.message_origin || m.message_origin) === 'ai_generated'
+}
+export const intentIdOfRow = (row = {}) => clean(obj(row.metadata).agent_text_intent_id) || clean(row.queue_key).replace(/^agent_text:/, '') || null
+
+function ambiguousFlags(m) {
+  const pe = obj(m.provider_error)
+  return Boolean(m.no_sid_ambiguous_send || m.ambiguous_send || m.delivery_possibility === 'possible' || pe.failure_class === 'provider_ambiguous_accept' || m.failure_bucket === 'provider_no_sid')
+}
+
+/**
+ * The delivery state of ONE agent-text queue row. Pure. `attempts` are the row's §11 attempts; `carrier` =
+ * { delivered?, undelivered? } from the ledger lifecycle. Unreadable evidence is never "unsent": it is `uncertain`.
+ */
+export function classifyAgentTextDelivery({ row = null, attempts = [], attempts_readable = true, carrier = {} } = {}) {
+  if (!row) return { delivery_state: 'not_sent', provider_attempted: false, definitively_unsent: true, reason: 'no_queue_row', blockers: [] }
+  const m = obj(row.metadata)
+  const status = lower(row.queue_status)
+  const evidence = rowProviderEvidence(row)
+  const attemptB = (attempts || []).flatMap((a) => attemptBlockers(a))
+  if (status === 'delivered' || row.delivered_at || carrier.delivered) return { delivery_state: 'delivered', provider_attempted: true, definitively_unsent: false, reason: 'delivered', blockers: evidence }
+  if (evidence.length && (['failed', 'failed_transport'].includes(status) || carrier.undelivered)) return { delivery_state: 'failed', provider_attempted: true, definitively_unsent: false, reason: 'provider_attempt_failed', blockers: evidence }
+  if (evidence.length) return { delivery_state: 'provider_accepted', provider_attempted: true, definitively_unsent: false, reason: 'provider_accepted', blockers: evidence }
+  if (ambiguousFlags(m) || ['processing', 'sending'].includes(status)) return { delivery_state: 'uncertain', provider_attempted: true, definitively_unsent: false, reason: ['processing', 'sending'].includes(status) ? 'in_flight' : 'ambiguous_provider_outcome', blockers: ['ambiguous'] }
+  if (!attempts_readable) return { delivery_state: 'uncertain', provider_attempted: false, definitively_unsent: false, reason: 'attempt_ledger_unreadable', blockers: ['attempt_ledger_unreadable'] }
+  if (attemptB.length) return { delivery_state: 'uncertain', provider_attempted: true, definitively_unsent: false, reason: 'attempt_evidence', blockers: [...new Set(attemptB)] }
+  if (WAITING.has(status)) return { delivery_state: 'queued', provider_attempted: false, definitively_unsent: false, reason: 'queued', blockers: [] }
+  if (status === 'cancelled' || status === 'canceled') return { delivery_state: 'cancelled', provider_attempted: false, definitively_unsent: true, reason: 'cancelled_before_provider', blockers: [] }
+  return { delivery_state: 'not_sent', provider_attempted: false, definitively_unsent: true, reason: REVIEW.has(status) ? `held_${status}` : `terminal_${status || 'unknown'}`, blockers: [] }
+}
+
+async function loadAttempts(supabase, rowId) {
+  const ev = await loadQueueRowAttemptEvidence(supabase, [String(rowId)])
+  return { attempts_readable: ev.ok, attempts: ev.byRow.get(String(rowId)) || [] }
+}
+
+/** Publish the delivery state on the agents' feed (never blocks; ids and codes only). */
+export async function publishAgentTextDelivery(supabase, { intentId, state, row = null, reason = null, allowanceReleased = false, recoverable = false, providerAttempted = false, threadKey = null } = {}) {
+  if (!AGENT_TEXT_DELIVERY_STATES.includes(state) || !clean(intentId)) return { ok: false, reason: 'not_published' }
+  const m = obj(row?.metadata)
+  return appendLeadEvent(supabase, {
+    kind: 'delivery_changed', eventKey: `${clean(intentId)}:ds_${state}${recoverable ? '_recoverable' : ''}`, threadKey: threadKey || clean(row?.thread_key) || null,
+    payload: { action: 'queue_agent_text', intent_id: clean(intentId), delivery_state: state, provider_attempted: Boolean(providerAttempted), allowance_released: Boolean(allowanceReleased), recoverable: Boolean(recoverable),
+      reason: clean(reason).replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 60) || null, queue_row_id: clean(row?.id) || null, agent_id: clean(m.agent_id) || null, purpose: clean(obj(m.agent_text).purpose) || null,
+      source: 'delivery_recovery', contract: AGENT_TEXT_DELIVERY_VERSION },
+  })
+}
+
+/**
+ * Release the allowance of ONE agent text that DEFINITIVELY never reached a provider. Reads the row and its §11 attempts
+ * FRESH, classifies, and only then calls the DB writer (which re-checks every fact and refuses on any evidence).
+ * `closeRow` (brake recovery only) lets the writer close a held/paused row as cancelled; otherwise a live row is refused.
+ */
+export async function releaseUnsentAgentText(supabase, { intentId, reason, closeRow = false, row: given = null, publish = true } = {}) {
+  const id = clean(intentId)
+  if (!id || !clean(reason)) return { ok: false, code: 'INVALID_INPUT', allowance_released: false }
+  let row = given
+  try {
+    if (!row || !clean(row.id)) {
+      const r = await supabase.from('send_queue').select('*').eq('queue_key', `agent_text:${id}`).limit(1)
+      if (r?.error) return { ok: false, code: 'QUEUE_UNREADABLE', delivery_state: 'uncertain', allowance_released: false }
+      row = (Array.isArray(r?.data) ? r.data[0] : r?.data) || null
+    }
+    let verdict
+    if (!row) verdict = classifyAgentTextDelivery({ row: null })
+    else {
+      const a = await loadAttempts(supabase, row.id)
+      verdict = classifyAgentTextDelivery({ row, ...a })
+      const status = lower(row.queue_status)
+      if (verdict.definitively_unsent && !TERMINAL_UNSENT.has(status) && !(closeRow && (WAITING.has(status) || REVIEW.has(status)))) verdict = { ...verdict, definitively_unsent: false, delivery_state: 'queued', reason: 'row_still_live' }
+    }
+    if (!verdict.definitively_unsent) return { ok: false, code: 'NOT_DEFINITIVELY_UNSENT', delivery_state: verdict.delivery_state, provider_attempted: verdict.provider_attempted, reason: verdict.reason, allowance_released: false }
+    const r = await supabase.rpc('lc_agent_text_release_unsent', { p_intent_id: id, p_reason: clean(reason), p_close_row: Boolean(closeRow) })
+    if (r?.error || r?.data?.ok !== true) return { ok: false, code: r?.data?.code || 'RELEASE_FAILED', delivery_state: r?.data?.delivery_state || 'uncertain', provider_attempted: Boolean(r?.data?.provider_attempted), allowance_released: false }
+    const recoverable = clean(reason).startsWith('send_brake')
+    if (publish) await publishAgentTextDelivery(supabase, { intentId: id, state: r.data.delivery_state, row, reason, allowanceReleased: true, recoverable })
+    return { ok: true, delivery_state: r.data.delivery_state, allowance_released: true, recoverable, provider_attempted: false, superseded: r.data.superseded === true, queue_row_id: r.data.queue_row_id || null }
+  } catch {
+    return { ok: false, code: 'RELEASE_THREW', delivery_state: 'uncertain', allowance_released: false }
+  }
+}
+
+/**
+ * Self-heal of a stale reservation: a NEW submission for an inbound found the reply allowance held by ANOTHER intent. If
+ * that intent's text is definitively unsent its allowance is released and the caller may retry. A holder that is live,
+ * in progress, attempted or uncertain is never touched.
+ */
+export async function healStaleInboundAllowance(supabase, { inboundId, intentId } = {}) {
+  try {
+    const r = await supabase.from('idempotency_ledger').select('status,claim_token').eq('scope', 'inbound_reply').eq('key', clean(inboundId)).limit(1)
+    if (r?.error) return { healed: false, code: 'LEDGER_UNREADABLE', holder_intent_id: null }
+    const hold = (Array.isArray(r?.data) ? r.data[0] : r?.data) || null
+    if (!hold) return { healed: true, code: 'NO_HOLDER', holder_intent_id: null }
+    const holder = clean(hold.claim_token)
+    if (holder === clean(intentId)) return { healed: false, code: 'HELD_BY_THIS_INTENT', holder_intent_id: holder }
+    const q = await supabase.from('send_queue').select('*').eq('queue_key', `agent_text:${holder}`).limit(1)
+    if (q?.error) return { healed: false, code: 'QUEUE_UNREADABLE', holder_intent_id: holder }
+    const row = (Array.isArray(q?.data) ? q.data[0] : q?.data) || null
+    // a 'processing' reservation with no queue row yet may be a live executor between reserve and insert: never touched
+    if (!row && lower(hold.status) === 'processing') return { healed: false, code: 'HOLDER_IN_PROGRESS', holder_intent_id: holder }
+    if (!row && lower(hold.status) === 'failed') return { healed: true, code: 'ALREADY_RELEASED', holder_intent_id: holder }
+    const rel = await releaseUnsentAgentText(supabase, { intentId: holder, reason: 'stale_reservation_unsent', row })
+    if (rel.ok) return { healed: true, code: 'RELEASED', holder_intent_id: holder, delivery_state: rel.delivery_state }
+    return { healed: false, code: rel.code === 'NOT_DEFINITIVELY_UNSENT' ? (rel.delivery_state === 'uncertain' ? 'HOLDER_UNCERTAIN' : 'HOLDER_ANSWERED') : rel.code, holder_intent_id: holder, delivery_state: rel.delivery_state }
+  } catch {
+    return { healed: false, code: 'HEAL_THREW', holder_intent_id: null }
+  }
+}
+
+/** sha256 hex of the body of every SUPERSEDED (not_sent) agent draft for an inbound. */
+export async function supersededDraftHashes(supabase, inboundId) {
+  try {
+    const m = await supabase.from('ai_generated_messages').select('id,body_sha256').eq('inbound_message_id', clean(inboundId)).eq('record_kind', 'agent_text')
+    if (m?.error) return { ok: false, hashes: [] }
+    const ids = (m.data || []).map((x) => x.id)
+    if (!ids.length) return { ok: true, hashes: [] }
+    const s = await supabase.from('ai_generated_message_supersessions').select('ai_message_id').in('ai_message_id', ids)
+    if (s?.error) return { ok: false, hashes: [] }
+    const sup = new Set((s.data || []).map((x) => x.ai_message_id))
+    return { ok: true, hashes: (m.data || []).filter((x) => sup.has(x.id)).map((x) => clean(x.body_sha256)) }
+  } catch { return { ok: false, hashes: [] } }
+}
+
+/** A not_sent draft is never re-submitted as-is: recovery is a FRESH composition. Pure. */
+export function recoveryTextVerdict({ bodySha256, priorHashes = [], hashesReadable = true } = {}) {
+  if (!hashesReadable) return { ok: false, code: 'RECOVERY_HISTORY_UNREADABLE' }
+  if (priorHashes.length && priorHashes.includes(clean(bodySha256))) return { ok: false, code: 'RECOVERY_TEXT_UNCHANGED' }
+  return { ok: true, is_recovery: priorHashes.length > 0, send_priority: priorHashes.length ? RECOVERY_SEND_PRIORITY : null }
+}
+
+/**
+ * POST-BRAKE RECOVERY: called when the send brake / emergency stop is clear. Every agent-text row the brake held is
+ * closed as not_sent (reason send_brake_cleared), its allowance released, the row preserved, and the reply published as
+ * recoverable for the agent to re-compose FRESH. A row with provider evidence or uncertainty is left exactly as it is.
+ * Never re-queues the old row. Campaign rows are never selected.
+ */
+export async function recoverBrakeHeldAgentTextRows(supabase, { rows = null, limit = 100, brakeActive = false } = {}) {
+  const out = { scanned: 0, recovered: [], left_for_review: [] }
+  if (brakeActive) return { ...out, skipped: 'brake_active' }
+  try {
+    let candidates = rows
+    if (!candidates) {
+      const r = await supabase.from('send_queue').select('*').eq('message_type', 'agent_text').eq('message_origin', 'ai_generated').in('queue_status', ['paused_operator_review', 'queued', 'scheduled', 'pending', 'ready', 'approved', 'retry']).limit(limit)
+      if (r?.error) return { ...out, skipped: 'queue_unreadable' }
+      candidates = r.data || []
+    }
+    for (const row of candidates) {
+      if (!isAgentTextRow(row)) continue
+      const m = obj(row.metadata)
+      const brakeHeld = Boolean(m.held_through_send_brake) || m.send_brake_hold === true || obj(m.reauthorization_required).trigger === 'send_brake_cleared'
+      if (!brakeHeld) continue
+      out.scanned += 1
+      const id = intentIdOfRow(row)
+      const rel = await releaseUnsentAgentText(supabase, { intentId: id, reason: BRAKE_RECOVERY_REASON, closeRow: true, row })
+      if (rel.ok) out.recovered.push({ intent_id: id, delivery_state: rel.delivery_state })
+      else out.left_for_review.push({ intent_id: id, code: rel.code, delivery_state: rel.delivery_state || null })
+    }
+  } catch { out.skipped = 'recovery_threw' }
+  return out
+}
+
+/**
+ * UNCERTAIN rows: reconcile with TextGrid by the row's SID before anything else. Never releases an allowance and never
+ * retries. `lookup(sid)` defaults to the production TextGrid status lookup. A row with no SID stays uncertain.
+ */
+export async function reconcileUncertainAgentText(supabase, { row, lookup = null } = {}) {
+  const sid = clean(row?.provider_message_id || row?.textgrid_message_id || obj(row?.metadata).provider_message_sid)
+  if (!sid) return { delivery_state: 'uncertain', provider_status: null, reconciled: false, reason: 'no_sid_needs_operator_review' }
+  const look = lookup || (async (s) => (await import('@/lib/domain/delivery/delivery-polling-fallback.js')).lookupTextgridMessageStatus(s))
+  let r
+  try { r = await look(sid) } catch { r = { ok: false } }
+  if (!r?.ok) return { delivery_state: 'uncertain', provider_status: null, reconciled: false, reason: clean(r?.reason) || 'provider_lookup_failed' }
+  const st = lower(r.status)
+  const state = st === 'delivered' ? 'delivered' : ['failed', 'undelivered', 'canceled', 'cancelled'].includes(st) ? 'failed' : ['queued', 'accepted', 'sending', 'sent', 'receiving', 'received'].includes(st) ? 'provider_accepted' : 'uncertain'
+  return { delivery_state: state, provider_status: st || null, reconciled: state !== 'uncertain', provider_attempted: true }
+}

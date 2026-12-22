@@ -28,6 +28,7 @@
 import { runtimeGate } from '@/lib/agent/runtime/runtime-service.js'
 import { getSystemValueFresh } from '@/lib/system-control.js'
 import { isStopRequest } from '@/lib/domain/conversation-ai/stop-request.js'
+import { healStaleInboundAllowance, releaseUnsentAgentText, publishAgentTextDelivery, supersededDraftHashes, recoveryTextVerdict } from '@/lib/domain/outreach/agent-text-delivery.js'
 
 export const ACTION_EXECUTION_VERSION = 'lc.action-gateway-execution.v1'
 export const ACTION_GATEWAY_EXECUTE_KIND = 'action_gateway.execute'
@@ -263,7 +264,13 @@ export function createGatewayExecution({ supabase, env = process.env, provider =
     const inReplyTo = clean(intent.params?.in_reply_to_message_id) || null
     const queueKey = `agent_text:${id}`
     const settle = (outcome) => rpc(supabase, 'lc_agent_text_settle', { p_intent_id: id, p_outcome: outcome }).catch(() => null)
-    const refuse = async (state, c, detail = {}, { release = true } = {}) => { if (release) await settle('released'); await record(id, job_id, state, c, detail); return { code: c } }
+    let feedPhone = null
+    // delivery taxonomy (2026-12-22): anything refused / held before a queue row existed is NOT SENT (no provider attempt is possible)
+    const refuse = async (state, c, detail = {}, { release = true } = {}) => {
+      if (release) await settle('released'); await record(id, job_id, state, c, detail)
+      await publishAgentTextDelivery(supabase, { intentId: id, state: 'not_sent', reason: code(c, 60), allowanceReleased: release, threadKey: feedPhone }).catch(() => null)
+      return { code: c }
+    }
     // a retry after the row was written: the row IS the outcome (never a second row)
     const [existing] = await rows(supabase.from('send_queue').select('id,metadata').eq('queue_key', queueKey).limit(1))
     if (existing?.id) {
@@ -278,6 +285,7 @@ export function createGatewayExecution({ supabase, env = process.env, provider =
     // 2. the lead, its ONE holder (the sending agent), the agent's exact text + attribution
     const lead = await rpc(supabase, 'lc_agent_text_load', { p_intent_id: id }).catch(() => null)
     if (!lead?.phone) return refuse('failed', 'LEAD_NOT_FOUND')
+    feedPhone = lead.phone
     if (clean(lead.owner_agent_id) !== clean(lead.agent_id)) return refuse('refused', 'NOT_LEAD_OWNER')
     const sub = lead.submission
     if (!sub?.body || !clean(sub?.attribution?.employee)) return refuse('refused', 'TEXT_NOT_SUBMITTED')
@@ -329,7 +337,21 @@ export function createGatewayExecution({ supabase, env = process.env, provider =
     if (!v.ok) return refuse('refused', v.code, { reasons: v.reasons.slice(0, 12).map((x) => code(x, 60)), ...(v.non_owner?.non_owner ? { ownership: v.non_owner.ownership } : {}) })
     if (intent.params?.money_amount != null && Number(intent.params.money_amount) !== v.money.amount) return refuse('refused', 'MONEY_NOT_AUTHORIZED', { reason: 'amount_not_the_authorized_one' })
     // 5. the day caps (+ the inbound's ONE reply for an answer): reserved now, completed with the row or released
-    const cap = await rpc(supabase, 'lc_agent_text_reserve', { p_intent_id: id }).catch(() => null)
+    // a not_sent draft is never re-submitted as-is (recovery is a FRESH composition after the agent re-read the thread)
+    const { sha256Hex: bodyHash } = await import('@/lib/domain/messages/ai-generated-message.js')
+    let recoveryOf = false
+    if (inReplyTo) {
+      const prior = await supersededDraftHashes(supabase, inReplyTo)
+      const rv = recoveryTextVerdict({ bodySha256: bodyHash(String(sub.body ?? '')), priorHashes: prior.hashes, hashesReadable: prior.ok })
+      if (!rv.ok) return refuse('refused', rv.code, { rule: 'a draft that was not sent is never re-submitted as-is; compose a fresh reply' })
+      recoveryOf = rv.is_recovery
+    }
+    let cap = await rpc(supabase, 'lc_agent_text_reserve', { p_intent_id: id }).catch(() => null)
+    // the inbound's allowance held by an intent whose text DEFINITIVELY never reached a provider is released (never a live / attempted / uncertain one)
+    if (!cap?.ok && cap?.code === 'INBOUND_ALREADY_ANSWERED' && inReplyTo) {
+      const healed = await healStaleInboundAllowance(supabase, { inboundId: inReplyTo, intentId: id })
+      if (healed.healed) { recoveryOf = true; cap = await rpc(supabase, 'lc_agent_text_reserve', { p_intent_id: id }).catch(() => null) }
+    }
     if (!cap?.ok) return refuse('refused', code(cap?.code || 'CAP_RESERVATION_UNAVAILABLE', 60), { cap: cap?.cap ?? null }, { release: false })
     // 6. the sender: the thread's established (sticky) number; a first touch gets the market pool's routing
     let sender = clean(thread?.our_number) || null
@@ -352,7 +374,18 @@ export function createGatewayExecution({ supabase, env = process.env, provider =
         authorizationScope: { policy_key: 'ai_agent_text_policy', policy_version: policy.policy_version || null, scope_match: 'agent_text', agent_text_switch: 'ai_agent_text_enabled' },
         auditRefs: { action_intent_id: id, agent_id: intent.agent_id, purpose, in_reply_to_message_id: inReplyTo, text_hash: clean(sub.text_hash), reservations: { lead_slot: cap.lead_slot ?? null, initiated_slot: cap.initiated_slot ?? null, global_slot: cap.global_slot ?? null, day: cap.day },
           ...(v.non_owner ? { ownership_reading: v.non_owner.ownership } : {}), ...(intent.params?.money_amount != null ? { money_amount: Number(intent.params.money_amount), send_permit_id: clean(intent.params.send_permit_id) } : {}) } })
-      const ins = await insertAiGeneratedMessage(supabase, aiRecord)
+      let ins = await insertAiGeneratedMessage(supabase, aiRecord)
+      if (!ins.ok && ins.reason === 'ai_generated_record_exists' && inReplyTo) {
+        // a prior record for this inbound whose text never reached a provider is superseded (kept), then ONE retry
+        const old = await supabase.from('ai_generated_messages').select('queue_key').eq('inbound_message_id', inReplyTo).eq('record_kind', 'agent_text').neq('queue_key', queueKey).limit(10)
+        let freed = !old?.error
+        for (const o of (old?.data || [])) {
+          const rel = await releaseUnsentAgentText(supabase, { intentId: String(o.queue_key).replace(/^agent_text:/, ''), reason: 'stale_record_unsent' })
+          if (!rel.ok && rel.code !== 'NOT_DEFINITIVELY_UNSENT') freed = false
+          if (!rel.ok && rel.code === 'NOT_DEFINITIVELY_UNSENT' && rel.delivery_state !== 'queued') freed = false
+        }
+        if (freed) { recoveryOf = true; ins = await insertAiGeneratedMessage(supabase, aiRecord) }
+      }
       if (!ins.ok) {
         const again = await lookupAiGeneratedMessageByQueueKey(supabase, queueKey)
         if (!again.record) return refuse('refused', ins.reason === 'ai_generated_record_exists' ? 'INBOUND_ALREADY_ANSWERED' : 'AI_RECORD_INSERT_FAILED')
@@ -365,7 +398,7 @@ export function createGatewayExecution({ supabase, env = process.env, provider =
     const firstName = clean(target?.metadata?.candidate_snapshot?.seller_first_name) || clean(prospect?.first_name) || null
     const payload = {
       queue_key: queueKey, queue_id: queueKey, dedupe_key: queueKey, queue_status: 'queued', scheduled_for: at, scheduled_for_utc: at, scheduled_for_local: at,
-      timezone: (g.timing?.zones || []).length === 1 ? g.timing.zones[0] : null, send_priority: 5, retry_count: 0, max_retries: 1,
+      timezone: (g.timing?.zones || []).length === 1 ? g.timing.zones[0] : null, send_priority: recoveryOf ? 3 : 5, retry_count: 0, max_retries: 1, // a recovery never jumps ahead of a fresh reply (RECOVERY_SEND_PRIORITY)
       message_body: rec.message_body, message_text: rec.message_body, seller_first_name: firstName, to_phone_number: lead.phone, from_phone_number: sender, agent_name: alias.persona || null, // the seller-facing alias shown (founder 2026-12-17); the internal author stays in the ai_generated record
       master_owner_id: lead.master_owner_id || null, prospect_id: lead.prospect_id || null, property_id: lead.property_id || null, property_address: clean(target?.property_address) || clean(property?.property_address) || null,
       message_origin: 'ai_generated', template_id: null, selected_template_id: null, template_source: 'ai_generated',
@@ -379,6 +412,7 @@ export function createGatewayExecution({ supabase, env = process.env, provider =
         ...(answered
           ? { type: 'reply', send_kind: 'agent_text_answer', inbound_message_event_id: clean(answered.id), inbound_received_at: answered.at || null }
           : { is_first_touch: purpose === 'first_touch', type: purpose === 'first_touch' ? 'campaign' : 'followup', send_kind: `agent_text_${purpose}`, ...(target?.id ? { campaign_target_id: target.id } : {}) }),
+        ...(recoveryOf ? { delivery_recovery: { is_recovery: true, rule: 'fresh_submission_after_not_sent' } } : {}),
         recipient_zones: g.timing?.zones || [], no_direct_provider_send: true },
     }
     let res
@@ -387,6 +421,7 @@ export function createGatewayExecution({ supabase, env = process.env, provider =
     if (!res?.ok || !qid) { await recordAiGeneratedMessageEvent(supabase, { aiMessageId: rec.id, eventType: 'held', detail: { reason: 'queue_insert_failed' } }).catch(() => null); return refuse('held', `QUEUE_INSERT_REFUSED:${code(res?.reason, 40)}`) }
     await recordAiGeneratedMessageEvent(supabase, { aiMessageId: rec.id, eventType: 'queued', queueRowId: qid, detail: { queue_key: queueKey } }).catch(() => null)
     await settle('completed')
+    await publishAgentTextDelivery(supabase, { intentId: id, state: 'queued', row: { id: qid, thread_key: lead.phone, metadata: { agent_id: intent.agent_id, agent_text: { purpose } } }, reason: 'enqueued' }).catch(() => null)
     await record(id, job_id, 'enqueued', 'AGENT_TEXT_ENQUEUED', { origin: 'agent_composed', purpose, author: code(author, 40) }, qid)
     return { code: 'AGENT_TEXT_ENQUEUED', queue_row_id: qid, origin: 'agent_composed' }
   }
@@ -411,6 +446,16 @@ export function createGatewayExecution({ supabase, env = process.env, provider =
       else if (st.startsWith('paused') || st.startsWith('blocked') || st === 'held' || st === 'deferred') next = ['held', `QUEUE_${code(st, 40).toUpperCase()}`]
       if (!next) continue
       await record(r.intent_id, r.job_id, next[0], next[1], { queue_status: code(st, 40) }, r.queue_row_id)
+      // delivery taxonomy: a terminal row with no provider evidence is NOT SENT / cancelled and releases its allowance (verified fresh by the writer);
+      // an ambiguous accept is `uncertain` (never released, never retried); a provider-evidenced outcome is published as it is
+      if (next[0] === 'failed' || next[0] === 'sent' || next[0] === 'outcome_unknown') {
+        if (next[0] === 'outcome_unknown') await publishAgentTextDelivery(supabase, { intentId: r.intent_id, state: 'uncertain', row: q, reason: 'provider_accept_ambiguous', providerAttempted: true }).catch(() => null)
+        else if (next[0] === 'sent') await publishAgentTextDelivery(supabase, { intentId: r.intent_id, state: st === 'delivered' ? 'delivered' : 'provider_accepted', row: q, reason: next[1], providerAttempted: true }).catch(() => null)
+        else if (q && ['failed', 'cancelled', 'canceled', 'expired'].includes(st)) {
+          const rel = await releaseUnsentAgentText(supabase, { intentId: r.intent_id, reason: `queue_${code(st, 30)}`, row: q })
+          if (!rel.ok && rel.code === 'NOT_DEFINITIVELY_UNSENT') await publishAgentTextDelivery(supabase, { intentId: r.intent_id, state: rel.delivery_state, row: q, reason: rel.reason, providerAttempted: rel.provider_attempted }).catch(() => null)
+        }
+      }
       out.push({ intent_id: r.intent_id, state: next[0], code: next[1] })
     }
     return { scanned: open.length, recorded: out }

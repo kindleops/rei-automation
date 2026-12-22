@@ -60,7 +60,7 @@ export function rowProviderEvidence(row = {}) {
 }
 
 /** Is this attempt row compatible with "no provider call happened for this row"? Pure. */
-function attemptBlockers(a = {}) {
+export function attemptBlockers(a = {}) {
   const b = []
   if (clean(a.provider_message_id)) b.push('attempt_provider_message_id')
   if (a.provider_request_started_at && !(a.completed_at && clean(a.delivery_possibility) === 'definitely_not_sent')) b.push('attempt_provider_request_started')

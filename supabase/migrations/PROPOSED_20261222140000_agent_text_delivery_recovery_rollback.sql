@@ -5,6 +5,7 @@ do $$ begin
   if exists (select 1 from public.ai_generated_message_supersessions) then raise exception 'rollback refused: superseded records exist (history is kept)'; end if;
   if exists (select 1 from public.ai_generated_messages where inbound_message_id is not null group by inbound_message_id having count(*) > 1) then raise exception 'rollback refused: duplicate inbound records exist'; end if;
 end $$;
+drop function if exists public.agntei_agent_text_recovery_scan(timestamptz, int);
 drop view if exists public.v_agent_text_delivery;
 drop function if exists public.lc_agent_text_release_unsent(uuid, text, boolean);
 drop trigger if exists ai_generated_messages_one_live_answer on public.ai_generated_messages;

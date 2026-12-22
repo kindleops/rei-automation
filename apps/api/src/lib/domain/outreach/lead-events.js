@@ -44,6 +44,11 @@ export async function recordAgentDeliveryVerdict(supabase, row = {}, { delivered
     if (clean(m.ai_message_id) && typeof supabase?.from === 'function') {
       await supabase.from('ai_generated_message_events').insert({ ai_message_id: clean(m.ai_message_id), event_type: state, queue_row_id: row.id, delivery_state: state, detail: { source: 'carrier_receipt' } })
     }
+    // delivery taxonomy (2026-12-22): the carrier's word, in AGNTEI's contract (delivered | failed), with the provider-attempt fact
+    try {
+      const { publishAgentTextDelivery } = await import('@/lib/domain/outreach/agent-text-delivery.js')
+      await publishAgentTextDelivery(supabase, { intentId: clean(m.agent_text_intent_id), state: delivered ? 'delivered' : 'failed', row, reason: clean(code) || state, providerAttempted: true })
+    } catch { /* the feed is at-least-once, never a gate */ }
     return r?.error ? { ok: false, reason: 'append_failed' } : { ok: true, appended: r?.data?.appended === true, state }
   } catch {
     return { ok: false, reason: 'append_threw' }

@@ -87,20 +87,20 @@ as $fn$
 declare
   v_reason text := left(regexp_replace(coalesce(p_reason, ''), '[^A-Za-z0-9_.:-]', '_', 'g'), 60);
   v_key text := 'agent_text:' || p_intent_id::text;
-  q public.send_queue%rowtype; v_row_found boolean := false; v_status text; v_md jsonb;
+  qr public.send_queue%rowtype; v_row_found boolean := false; v_status text; v_md jsonb;
   v_ai uuid; v_n int := 0; v_state text; v_super boolean := false;
   v_terminal text[] := array['cancelled', 'canceled', 'expired', 'failed', 'failed_transport', 'blocked'];
   v_closable text[] := array['queued', 'scheduled', 'pending', 'ready', 'approved', 'retry', 'paused_operator_review', 'held'];
 begin
   if v_reason = '' then return jsonb_build_object('ok', false, 'code', 'REASON_REQUIRED'); end if;
   perform pg_advisory_xact_lock(hashtext('lc_agent_text_release:' || p_intent_id::text));
-  select * into q from public.send_queue where queue_key = v_key limit 1;
-  v_row_found := q.id is not null;
+  select * into qr from public.send_queue where queue_key = v_key limit 1;
+  v_row_found := qr.id is not null;
   if v_row_found then
-    v_status := lower(coalesce(q.queue_status, ''));
-    v_md := coalesce(q.metadata, '{}'::jsonb);
-    if nullif(btrim(coalesce(q.provider_message_id, '')), '') is not null or nullif(btrim(coalesce(q.textgrid_message_id, '')), '') is not null
-       or q.sent_at is not null or q.delivered_at is not null
+    v_status := lower(coalesce(qr.queue_status, ''));
+    v_md := coalesce(qr.metadata, '{}'::jsonb);
+    if nullif(btrim(coalesce(qr.provider_message_id, '')), '') is not null or nullif(btrim(coalesce(qr.textgrid_message_id, '')), '') is not null
+       or qr.sent_at is not null or qr.delivered_at is not null
        or exists (select 1 from jsonb_each_text(v_md) e where e.key in ('provider_message_sid', 'provider_message_id', 'textgrid_message_id', 'provider_sid', 'sid') and nullif(btrim(e.value), '') is not null) then
       return jsonb_build_object('ok', false, 'code', 'PROVIDER_EVIDENCE', 'delivery_state', 'provider_accepted', 'provider_attempted', true, 'allowance_released', false);
     end if;
@@ -112,7 +112,7 @@ begin
       return jsonb_build_object('ok', false, 'code', 'UNCERTAIN_DELIVERY', 'delivery_state', 'uncertain', 'provider_attempted', true, 'allowance_released', false);
     end if;
     if exists (select 1 from public.seller_communication_attempts a
-                where a.queue_row_id = q.id::text
+                where a.queue_row_id = qr.id::text
                   and not (a.completed_at is not null and coalesce(a.delivery_possibility, '') = 'definitely_not_sent'
                            and nullif(btrim(coalesce(a.provider_message_id, '')), '') is null)) then
       return jsonb_build_object('ok', false, 'code', 'PROVIDER_ATTEMPT_EVIDENCE', 'delivery_state', 'uncertain', 'provider_attempted', true, 'allowance_released', false);
@@ -122,14 +122,14 @@ begin
     end if;
     v_state := case when v_status in ('cancelled', 'canceled') then 'cancelled' else 'not_sent' end;
     update public.send_queue
-       set queue_status = case when v_status = any (v_closable) then 'cancelled' else q.queue_status end,
-           paused_reason = case when v_status = any (v_closable) then 'not_sent_' || v_reason else q.paused_reason end,
+       set queue_status = case when v_status = any (v_closable) then 'cancelled' else qr.queue_status end,
+           paused_reason = case when v_status = any (v_closable) then 'not_sent_' || v_reason else qr.paused_reason end,
            is_locked = false, lock_token = null, locked_at = null,
            metadata = v_md || jsonb_build_object('delivery_state', v_state,
                       'delivery_recovery', jsonb_build_object('delivery_state', v_state, 'reason', v_reason, 'at', clock_timestamp(), 'previous_status', v_status,
                                                               'provider_attempted', false, 'allowance_released', true, 'row_preserved', true)),
            updated_at = now()
-     where id = q.id;
+     where id = qr.id;
   else
     v_state := 'not_sent';
   end if;
@@ -139,15 +139,15 @@ begin
   select id into v_ai from public.ai_generated_messages where queue_key = v_key and record_kind = 'agent_text' limit 1;
   if v_ai is not null then
     insert into public.ai_generated_message_supersessions (ai_message_id, intent_id, queue_row_id, reason, prior_state)
-    values (v_ai, p_intent_id, case when v_row_found then q.id end, v_reason, v_status) on conflict (ai_message_id) do nothing;
+    values (v_ai, p_intent_id, case when v_row_found then qr.id end, v_reason, v_status) on conflict (ai_message_id) do nothing;
     v_super := true;
     insert into public.ai_generated_message_events (ai_message_id, queue_row_id, event_type, delivery_state, detail)
-    select v_ai, case when v_row_found then q.id end, ev, v_state, jsonb_build_object('reason', v_reason, 'provider_attempted', false, 'allowance_released', true)
+    select v_ai, case when v_row_found then qr.id end, ev, v_state, jsonb_build_object('reason', v_reason, 'provider_attempted', false, 'allowance_released', true)
       from unnest(array['not_sent', 'superseded']) ev
      where not exists (select 1 from public.ai_generated_message_events x where x.ai_message_id = v_ai and x.event_type = ev);
   end if;
   return jsonb_build_object('ok', true, 'delivery_state', v_state, 'provider_attempted', false, 'allowance_released', true, 'ledger_rows_released', v_n,
-                            'superseded', v_super, 'ai_message_id', v_ai, 'queue_row_id', case when v_row_found then q.id end, 'reason', v_reason);
+                            'superseded', v_super, 'ai_message_id', v_ai, 'queue_row_id', case when v_row_found then qr.id end, 'reason', v_reason);
 end
 $fn$;
 comment on function public.lc_agent_text_release_unsent(uuid, text, boolean) is 'LeadCommand worker (service_role): release the reply allowance of an agent text that DEFINITIVELY never reached a provider (no provider id, no attempt evidence): reservation + cap slots failed, ai record superseded (kept), a brake-held row closed as cancelled (p_close_row). Refuses on any provider evidence or uncertainty.';
@@ -186,8 +186,80 @@ comment on view public.v_agent_text_delivery is 'Derived delivery state of every
 revoke all on public.v_agent_text_delivery from public, anon, authenticated;
 grant select on public.v_agent_text_delivery to service_role;
 
+-- 6. the AGNTEI sweep read (read-only): consumed-but-unsent allowances, stuck brake-held / review rows, rows a provider attempt
+--    touched with no definitive outcome, and the not_sent replies that are RECOVERABLE (to re-compose as a FRESH intent).
+--    Granted to the existing AGNTEI supervisor role only (lc_agntei_supervisor); never an API role. Returns ids, hashes and
+--    states, never message text. thread_key is what agntei_supervisor_recent_outbound already returns.
+create or replace function public.agntei_agent_text_recovery_scan(since_at timestamptz default null, max_rows int default 500)
+returns table (
+  category                  text,   -- recoverable_not_sent | consumed_unsent_allowance | stuck_held_row | uncertain_attempted
+  intent_id                 uuid,
+  ai_message_id             uuid,
+  inbound_message_id        text,
+  thread_key                text,
+  queue_row_id              uuid,
+  queue_status              text,
+  delivery_state            text,   -- the taxonomy
+  provider_attempted        boolean,
+  provider_message_id       text,   -- the SID, for the TextGrid reconcile
+  reason                    text,
+  draft_text_hash           text,   -- sha256 of the not_sent draft: a re-submission with this hash is refused RECOVERY_TEXT_UNCHANGED
+  newer_inbound             boolean,
+  carrier_reached_after_inbound boolean,
+  recoverable               boolean,-- not_sent/cancelled by a brake, allowance released, no newer inbound, nothing reached the carrier since
+  at                        timestamptz
+)
+language sql
+stable
+security definer
+set search_path = pg_catalog, public
+as $fn$
+  with bounds as (select greatest(coalesce($1, now() - interval '3 days'), now() - interval '14 days') as since, least(greatest(coalesce($2, 500), 1), 2000) as lim),
+  base as (
+    select d.*, m.body_sha256, q.thread_key as q_thread_key, q.provider_message_id as sid, q.updated_at as q_at, m.created_at as m_at,
+           (select e.created_at from public.message_events e where e.id::text = d.inbound_message_id limit 1) as inbound_at
+      from public.v_agent_text_delivery d
+      join public.ai_generated_messages m on m.id = d.ai_message_id
+      left join public.send_queue q on q.id = d.queue_row_id
+     where m.created_at >= (select since from bounds)
+  ),
+  flagged as (
+    select b.*,
+           exists (select 1 from public.message_events e where e.thread_key = b.q_thread_key and e.direction = 'inbound' and e.created_at > b.inbound_at) as newer_in,
+           exists (select 1 from public.send_queue o where o.thread_key = b.q_thread_key and lower(o.queue_status) in ('sent', 'delivered') and o.sent_at > b.inbound_at and o.id is distinct from b.queue_row_id) as reached
+      from base b
+  ),
+  scan as (
+    select case
+             when f.delivery_state in ('not_sent', 'cancelled') and f.superseded and coalesce(f.delivery_recovery ->> 'reason', '') ~ '^send_brake' then 'recoverable_not_sent'
+             when f.delivery_state in ('uncertain', 'provider_accepted') then 'uncertain_attempted'
+             when f.queue_status in ('paused_operator_review', 'held') then 'stuck_held_row'
+             when f.delivery_state in ('not_sent', 'cancelled') and not f.superseded
+                  and exists (select 1 from public.idempotency_ledger l where l.scope = 'inbound_reply' and l.key = f.inbound_message_id and l.claim_token = f.intent_id and l.status in ('processing', 'completed')) then 'consumed_unsent_allowance'
+           end as category, f.*
+      from flagged f
+  )
+  select s.category, s.intent_id, s.ai_message_id, s.inbound_message_id, s.q_thread_key, s.queue_row_id, s.queue_status, s.delivery_state, s.provider_attempted, s.sid,
+         coalesce(s.delivery_recovery ->> 'reason', s.superseded_reason), s.body_sha256, s.newer_in, s.reached,
+         (s.category = 'recoverable_not_sent' and not s.newer_in and not s.reached
+            and not exists (select 1 from public.ai_generated_messages m2 where m2.inbound_message_id = s.inbound_message_id and m2.id <> s.ai_message_id
+                              and not exists (select 1 from public.ai_generated_message_supersessions x where x.ai_message_id = m2.id))),
+         coalesce(s.q_at, s.m_at)
+    from scan s where s.category is not null
+   order by coalesce(s.q_at, s.m_at) asc
+   limit (select lim from bounds);
+$fn$;
+comment on function public.agntei_agent_text_recovery_scan(timestamptz, int) is 'AGNTEI recurring sweep (read only): recoverable_not_sent | consumed_unsent_allowance | stuck_held_row | uncertain_attempted agent texts with their delivery state, SID, draft hash and recoverability. No message text, no write.';
+revoke all on function public.agntei_agent_text_recovery_scan(timestamptz, int) from public, anon, authenticated, service_role;
+do $$ begin
+  if exists (select 1 from pg_roles where rolname = 'lc_agntei_supervisor') then
+    execute 'grant execute on function public.agntei_agent_text_recovery_scan(timestamptz, int) to lc_agntei_supervisor';
+  end if;
+end $$;
+
 -- post-conditions
 do $$ begin
   if exists (select 1 from pg_constraint where conrelid = 'public.ai_generated_messages'::regclass and conname = 'ai_generated_messages_inbound_message_id_key') then raise exception 'postcondition: the blocking unique constraint is still present'; end if;
   if to_regprocedure('public.lc_agent_text_release_unsent(uuid,text,boolean)') is null then raise exception 'postcondition: release writer missing'; end if;
+  if exists (select 1 from pg_constraint where conrelid = 'public.ai_generated_message_events'::regclass and contype = 'c' and pg_get_constraintdef(oid) like '%event_type%' and pg_get_constraintdef(oid) not like '%not_sent%') then raise exception 'postcondition: an older event_type check still refuses not_sent'; end if;
 end $$;

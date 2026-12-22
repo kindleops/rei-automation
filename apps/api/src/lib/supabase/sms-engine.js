@@ -3457,6 +3457,20 @@ export async function reconcileCanonicalQueueLifecycle(options = {}) {
     }
   }
 
+  // AGENT-TEXT RECOVERY (founder 2026-12-22): once the brake is clear, an agent reply the brake held does not wait in
+  // paused_operator_review forever. The P0 hold above is applied first (a stale row is never reactivated as-is); then
+  // each such row WITH NO provider evidence is closed as not_sent, its allowance released and the reply published as
+  // recoverable, so the agent re-composes it FRESH (every gate re-runs; a newer inbound refuses the old one).
+  let agent_text_brake_recovery = null;
+  if (!dry_run && !brakeState.send_blocked) {
+    try {
+      const { recoverBrakeHeldAgentTextRows } = await import("@/lib/domain/outreach/agent-text-delivery.js");
+      agent_text_brake_recovery = await recoverBrakeHeldAgentTextRows(supabase, { brakeActive: false });
+    } catch {
+      agent_text_brake_recovery = { skipped: "recovery_threw" };
+    }
+  }
+
   return {
     ok: true,
     now,
@@ -3464,6 +3478,7 @@ export async function reconcileCanonicalQueueLifecycle(options = {}) {
     stale_minutes,
     lease_minutes,
     lifecycle_version: QUEUE_RECONCILE_LIFECYCLE_VERSION,
+    agent_text_brake_recovery,
     scanned_active_rows: rows.length,
     stale_rows: stale_rows.length,
     past_due_scheduled_rows: past_due_scheduled.length,
