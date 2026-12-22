@@ -55,6 +55,8 @@ export function classifyAgentTextDelivery({ row = null, attempts = [], attempts_
   if (evidence.length && (['failed', 'failed_transport'].includes(status) || carrier.undelivered)) return { delivery_state: 'failed', provider_attempted: true, definitively_unsent: false, reason: 'provider_attempt_failed', blockers: evidence }
   if (evidence.length) return { delivery_state: 'provider_accepted', provider_attempted: true, definitively_unsent: false, reason: 'provider_accepted', blockers: evidence }
   if (ambiguousFlags(m) || ['processing', 'sending'].includes(status)) return { delivery_state: 'uncertain', provider_attempted: true, definitively_unsent: false, reason: ['processing', 'sending'].includes(status) ? 'in_flight' : 'ambiguous_provider_outcome', blockers: ['ambiguous'] }
+  if (row.is_locked || clean(row.lock_token)) return { delivery_state: 'uncertain', provider_attempted: false, definitively_unsent: false, reason: 'row_claimed', blockers: ['row_claimed'] }
+  if (obj(m.lease_recovery).operator_review_required === true) return { delivery_state: 'uncertain', provider_attempted: false, definitively_unsent: false, reason: 'operator_review_required', blockers: ['operator_review_required'] }
   if (!attempts_readable) return { delivery_state: 'uncertain', provider_attempted: false, definitively_unsent: false, reason: 'attempt_ledger_unreadable', blockers: ['attempt_ledger_unreadable'] }
   if (attemptB.length) return { delivery_state: 'uncertain', provider_attempted: true, definitively_unsent: false, reason: 'attempt_evidence', blockers: [...new Set(attemptB)] }
   if (WAITING.has(status)) return { delivery_state: 'queued', provider_attempted: false, definitively_unsent: false, reason: 'queued', blockers: [] }
@@ -65,6 +67,22 @@ export function classifyAgentTextDelivery({ row = null, attempts = [], attempts_
 async function loadAttempts(supabase, rowId) {
   const ev = await loadQueueRowAttemptEvidence(supabase, [String(rowId)])
   return { attempts_readable: ev.ok, attempts: ev.byRow.get(String(rowId)) || [] }
+}
+
+/**
+ * Is this intent PROVABLY an agent text? (an agent_text queue row, an ai record of kind agent_text, or a queue_agent_text
+ * action intent). inbound_reply / the day caps are SHARED with the template engine, R3 and the seller-reply executor:
+ * anything not provably an agent text is never released or healed here.
+ */
+export async function isProvableAgentText(supabase, { intentId, row = null } = {}) {
+  const id = clean(intentId)
+  if (row && isAgentTextRow(row) && intentIdOfRow(row) === id) return true
+  try {
+    const m = await supabase.from('ai_generated_messages').select('id').eq('queue_key', `agent_text:${id}`).eq('record_kind', 'agent_text').limit(1)
+    if (!m?.error && (m?.data || []).length) return true
+    const l = await supabase.rpc('lc_seller_action_load', { p_intent_id: id })
+    return !l?.error && clean(l?.data?.intent?.action) === 'queue_agent_text'
+  } catch { return false }
 }
 
 /** Publish the delivery state on the agents' feed (never blocks; ids and codes only). */
@@ -94,6 +112,7 @@ export async function releaseUnsentAgentText(supabase, { intentId, reason, close
       if (r?.error) return { ok: false, code: 'QUEUE_UNREADABLE', delivery_state: 'uncertain', allowance_released: false }
       row = (Array.isArray(r?.data) ? r.data[0] : r?.data) || null
     }
+    if (!(await isProvableAgentText(supabase, { intentId: id, row }))) return { ok: false, code: 'NOT_AGENT_TEXT', delivery_state: 'uncertain', allowance_released: false }
     let verdict
     if (!row) verdict = classifyAgentTextDelivery({ row: null })
     else {
@@ -132,6 +151,8 @@ export async function healStaleInboundAllowance(supabase, { inboundId, intentId 
     // a 'processing' reservation with no queue row yet may be a live executor between reserve and insert: never touched
     if (!row && lower(hold.status) === 'processing') return { healed: false, code: 'HOLDER_IN_PROGRESS', holder_intent_id: holder }
     if (!row && lower(hold.status) === 'failed') return { healed: true, code: 'ALREADY_RELEASED', holder_intent_id: holder }
+    // the reservation is shared with the template engine / R3 / seller reply: a holder that is not provably an agent text is never touched
+    if (!(await isProvableAgentText(supabase, { intentId: holder, row }))) return { healed: false, code: 'HOLDER_NOT_AGENT_TEXT', holder_intent_id: holder }
     const rel = await releaseUnsentAgentText(supabase, { intentId: holder, reason: 'stale_reservation_unsent', row })
     if (rel.ok) return { healed: true, code: 'RELEASED', holder_intent_id: holder, delivery_state: rel.delivery_state }
     return { healed: false, code: rel.code === 'NOT_DEFINITIVELY_UNSENT' ? (rel.delivery_state === 'uncertain' ? 'HOLDER_UNCERTAIN' : 'HOLDER_ANSWERED') : rel.code, holder_intent_id: holder, delivery_state: rel.delivery_state }
@@ -140,25 +161,31 @@ export async function healStaleInboundAllowance(supabase, { inboundId, intentId 
   }
 }
 
-/** sha256 hex of the body of every SUPERSEDED (not_sent) agent draft for an inbound. */
+/** Lower case, punctuation stripped, whitespace collapsed: two drafts that differ only in that are the same draft. */
+export const normalizeDraft = (t) => String(t ?? '').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim()
+
+/** sha256 hex AND body of every SUPERSEDED (not_sent) agent draft for an inbound. */
 export async function supersededDraftHashes(supabase, inboundId) {
   try {
-    const m = await supabase.from('ai_generated_messages').select('id,body_sha256').eq('inbound_message_id', clean(inboundId)).eq('record_kind', 'agent_text')
+    const m = await supabase.from('ai_generated_messages').select('id,body_sha256,message_body').eq('inbound_message_id', clean(inboundId)).eq('record_kind', 'agent_text')
     if (m?.error) return { ok: false, hashes: [] }
     const ids = (m.data || []).map((x) => x.id)
     if (!ids.length) return { ok: true, hashes: [] }
     const s = await supabase.from('ai_generated_message_supersessions').select('ai_message_id').in('ai_message_id', ids)
     if (s?.error) return { ok: false, hashes: [] }
     const sup = new Set((s.data || []).map((x) => x.ai_message_id))
-    return { ok: true, hashes: (m.data || []).filter((x) => sup.has(x.id)).map((x) => clean(x.body_sha256)) }
+    const dead = (m.data || []).filter((x) => sup.has(x.id))
+    return { ok: true, hashes: dead.map((x) => clean(x.body_sha256)), bodies: dead.map((x) => String(x.message_body ?? '')) }
   } catch { return { ok: false, hashes: [] } }
 }
 
 /** A not_sent draft is never re-submitted as-is: recovery is a FRESH composition. Pure. */
-export function recoveryTextVerdict({ bodySha256, priorHashes = [], hashesReadable = true } = {}) {
+export function recoveryTextVerdict({ bodySha256, body = null, priorHashes = [], priorBodies = [], hashesReadable = true } = {}) {
   if (!hashesReadable) return { ok: false, code: 'RECOVERY_HISTORY_UNREADABLE' }
-  if (priorHashes.length && priorHashes.includes(clean(bodySha256))) return { ok: false, code: 'RECOVERY_TEXT_UNCHANGED' }
-  return { ok: true, is_recovery: priorHashes.length > 0, send_priority: priorHashes.length ? RECOVERY_SEND_PRIORITY : null }
+  const norm = body == null ? null : normalizeDraft(body)
+  if ((priorHashes.length && priorHashes.includes(clean(bodySha256))) || (norm && priorBodies.some((b) => normalizeDraft(b) === norm))) return { ok: false, code: 'RECOVERY_TEXT_UNCHANGED' }
+  const recovery = priorHashes.length > 0 || priorBodies.length > 0
+  return { ok: true, is_recovery: recovery, send_priority: recovery ? RECOVERY_SEND_PRIORITY : null }
 }
 
 /**

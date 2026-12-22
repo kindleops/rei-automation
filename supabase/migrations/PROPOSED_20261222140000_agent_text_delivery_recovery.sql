@@ -16,6 +16,8 @@
 -- Nothing is deleted or rewritten: the ai_generated_messages record, the send_queue row (its status is only moved
 -- to 'cancelled' for a brake-held row, with the evidence merged into metadata), the receipts and every feed event stay.
 --
+-- PART 1 of 2 (additive; no DROP). PART 2 (PROPOSED_20261222140100_agent_text_delivery_recovery_drop_constraints.sql) drops the
+-- blocking unique constraint and widens the event check: the founder applies it from the SQL editor AFTER this file.
 -- APPLY IN ONE TRANSACTION (no BEGIN/COMMIT here):
 --   psql "$DB" --single-transaction -v ON_ERROR_STOP=1 -f PROPOSED_20261222140000_agent_text_delivery_recovery.sql
 -- Rollback: PROPOSED_20261222140000_agent_text_delivery_recovery_rollback.sql
@@ -26,11 +28,6 @@ do $$ begin
   if to_regprocedure('public.lc_agent_text_settle(uuid,text)') is null then raise exception 'precondition: link #32 (lc_agent_text_settle) is not applied'; end if;
   if to_regclass('public.ai_generated_message_supersessions') is not null then raise exception 'precondition: this migration is already applied'; end if;
 end $$;
-
--- 1. the lifecycle events an unsent reply appends (append-only table; only the allowed event list grows)
-alter table public.ai_generated_message_events drop constraint if exists ai_generated_message_events_event_type_check;
-alter table public.ai_generated_message_events add constraint ai_generated_message_events_event_type_check
-  check (event_type in ('queued', 'provider_accepted', 'provider_failed', 'delivered', 'undelivered', 'cancelled', 'held', 'not_sent', 'superseded', 'uncertain'));
 
 -- 2. the supersession record: this ai_generated_messages record never reached a provider and no longer holds its inbound
 create table public.ai_generated_message_supersessions (
@@ -57,11 +54,9 @@ create trigger ai_generated_message_supersessions_only_agent_text before insert 
   for each row execute function public.ai_generated_message_supersessions_guard();
 alter table public.ai_generated_message_supersessions enable row level security;
 alter table public.ai_generated_message_supersessions force row level security;
-revoke all on public.ai_generated_message_supersessions from public, anon, authenticated;
+revoke all on public.ai_generated_message_supersessions from public, anon, authenticated, service_role;  -- only the definer release writer inserts
 
 -- 3. ONE LIVE answer per inbound (was: UNIQUE (inbound_message_id), which could never exclude a superseded record)
-alter table public.ai_generated_messages drop constraint if exists ai_generated_messages_inbound_message_id_key;
-create index if not exists ai_generated_messages_inbound_message_id_idx on public.ai_generated_messages (inbound_message_id) where inbound_message_id is not null;
 create or replace function public.ai_generated_messages_one_live_answer() returns trigger language plpgsql set search_path = pg_catalog, public as $$
 begin
   if new.inbound_message_id is null then return new; end if;
@@ -94,11 +89,17 @@ declare
 begin
   if v_reason = '' then return jsonb_build_object('ok', false, 'code', 'REASON_REQUIRED'); end if;
   perform pg_advisory_xact_lock(hashtext('lc_agent_text_release:' || p_intent_id::text));
-  select * into qr from public.send_queue where queue_key = v_key limit 1;
+  select * into qr from public.send_queue where queue_key = v_key limit 1 for update;
   v_row_found := qr.id is not null;
   if v_row_found then
     v_status := lower(coalesce(qr.queue_status, ''));
     v_md := coalesce(qr.metadata, '{}'::jsonb);
+    if coalesce(qr.is_locked, false) or qr.lock_token is not null then
+      return jsonb_build_object('ok', false, 'code', 'ROW_CLAIMED', 'delivery_state', 'uncertain', 'provider_attempted', false, 'allowance_released', false);
+    end if;
+    if coalesce(v_md #>> '{lease_recovery,operator_review_required}', '') = 'true' then
+      return jsonb_build_object('ok', false, 'code', 'OPERATOR_REVIEW_REQUIRED', 'delivery_state', 'uncertain', 'provider_attempted', false, 'allowance_released', false);
+    end if;
     if nullif(btrim(coalesce(qr.provider_message_id, '')), '') is not null or nullif(btrim(coalesce(qr.textgrid_message_id, '')), '') is not null
        or qr.sent_at is not null or qr.delivered_at is not null
        or exists (select 1 from jsonb_each_text(v_md) e where e.key in ('provider_message_sid', 'provider_message_id', 'textgrid_message_id', 'provider_sid', 'sid') and nullif(btrim(e.value), '') is not null) then
@@ -129,12 +130,24 @@ begin
                       'delivery_recovery', jsonb_build_object('delivery_state', v_state, 'reason', v_reason, 'at', clock_timestamp(), 'previous_status', v_status,
                                                               'provider_attempted', false, 'allowance_released', true, 'row_preserved', true)),
            updated_at = now()
-     where id = qr.id;
+     where id = qr.id and lower(coalesce(queue_status, '')) = v_status;   -- compare-and-set on the status read (row also locked FOR UPDATE)
+    get diagnostics v_n = row_count;
+    if v_n = 0 then return jsonb_build_object('ok', false, 'code', 'ROW_CHANGED', 'delivery_state', 'uncertain', 'provider_attempted', false, 'allowance_released', false); end if;
   else
+    -- no queue row: ONLY a provable agent text, and never while its executor may be mid-flight (a 'processing' reservation)
+    if not (exists (select 1 from public.ai_generated_messages where queue_key = v_key and record_kind = 'agent_text')
+            or exists (select 1 from action_gateway.action_intents ai where ai.intent_id = p_intent_id and ai.action = 'queue_agent_text')) then
+      return jsonb_build_object('ok', false, 'code', 'NOT_AGENT_TEXT', 'delivery_state', 'uncertain', 'provider_attempted', false, 'allowance_released', false);
+    end if;
+    if exists (select 1 from public.idempotency_ledger l where l.claim_token = p_intent_id and l.status = 'processing'
+                 and l.scope in ('agent_text_lead_day', 'agent_text_initiated_day', 'agent_text_global_day', 'inbound_reply')) then
+      return jsonb_build_object('ok', false, 'code', 'EXECUTOR_MID_FLIGHT', 'delivery_state', 'uncertain', 'provider_attempted', false, 'allowance_released', false);
+    end if;
     v_state := 'not_sent';
   end if;
   update public.idempotency_ledger set status = 'failed', failed_at = now(), last_error = left('released_not_sent:' || v_reason, 120), updated_at = now()
-   where scope in ('agent_text_lead_day', 'agent_text_initiated_day', 'agent_text_global_day', 'inbound_reply') and claim_token = p_intent_id and status in ('processing', 'completed');
+   where scope in ('agent_text_lead_day', 'agent_text_initiated_day', 'agent_text_global_day', 'inbound_reply') and claim_token = p_intent_id and status in ('processing', 'completed')
+     and metadata ->> 'engine' = 'action_gateway_agent_text';   -- never another engine's reservation (template / R3 / seller reply)
   get diagnostics v_n = row_count;
   select id into v_ai from public.ai_generated_messages where queue_key = v_key and record_kind = 'agent_text' limit 1;
   if v_ai is not null then
@@ -257,9 +270,8 @@ do $$ begin
   end if;
 end $$;
 
--- post-conditions
+-- post-conditions (part 1)
 do $$ begin
-  if exists (select 1 from pg_constraint where conrelid = 'public.ai_generated_messages'::regclass and conname = 'ai_generated_messages_inbound_message_id_key') then raise exception 'postcondition: the blocking unique constraint is still present'; end if;
   if to_regprocedure('public.lc_agent_text_release_unsent(uuid,text,boolean)') is null then raise exception 'postcondition: release writer missing'; end if;
-  if exists (select 1 from pg_constraint where conrelid = 'public.ai_generated_message_events'::regclass and contype = 'c' and pg_get_constraintdef(oid) like '%event_type%' and pg_get_constraintdef(oid) not like '%not_sent%') then raise exception 'postcondition: an older event_type check still refuses not_sent'; end if;
+  if to_regclass('public.v_agent_text_delivery') is null or to_regprocedure('public.agntei_agent_text_recovery_scan(timestamptz,integer)') is null then raise exception 'postcondition: view or sweep missing'; end if;
 end $$;

@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createGatewayExecution } from '../../src/lib/ai/action-gateway-execution.js'
 import {
   classifyAgentTextDelivery, releaseUnsentAgentText, healStaleInboundAllowance, recoveryTextVerdict, supersededDraftHashes,
   recoverBrakeHeldAgentTextRows, reconcileUncertainAgentText, publishAgentTextDelivery, AGENT_TEXT_DELIVERY_STATES, RECOVERY_SEND_PRIORITY,
@@ -16,8 +17,8 @@ const read = (rel) => fs.readFileSync(path.resolve(HERE, rel), 'utf8')
 const INTENT = '20b8250a-0000-4000-8000-000000000001'
 const OTHER = 'c2a65415-0000-4000-8000-000000000002'
 const ROW_ID = '11111111-1111-4111-8111-111111111111'
-const row = (over = {}) => ({ id: ROW_ID, queue_key: `agent_text:${INTENT}`, queue_status: 'cancelled', message_type: 'agent_text', message_origin: 'ai_generated', thread_key: '+10000000000',
-  metadata: { agent_text_intent_id: INTENT, agent_id: 'agent-1', agent_text: { purpose: 'reply' }, ...(over.metadata || {}) }, ...over, ...(over.metadata ? { metadata: { agent_text_intent_id: INTENT, agent_id: 'agent-1', agent_text: { purpose: 'reply' }, ...over.metadata } } : {}) })
+const row = (over = {}) => ({ id: ROW_ID, queue_key: `agent_text:${over.queue_key ? String(over.queue_key).replace('agent_text:', '') : INTENT}`, queue_status: 'cancelled', message_type: 'agent_text', message_origin: 'ai_generated', thread_key: '+10000000000',
+  ...over, metadata: { agent_text_intent_id: String(over.queue_key || `agent_text:${INTENT}`).replace('agent_text:', ''), agent_id: 'agent-1', agent_text: { purpose: 'reply' }, ...(over.metadata || {}) } })
 
 /** a tiny table-backed fake of the supabase client (select/eq/neq/in/limit, rpc recording) */
 function fake({ tables = {}, rpcs = {} } = {}) {
@@ -91,7 +92,7 @@ test('release: the database writer can still refuse (defence in depth) and nothi
   assert.equal(out.ok, false); assert.equal(out.allowance_released, false); assert.equal(out.provider_attempted, true); assert.equal(feed(sb).length, 0)
 })
 test('release: an intent that never produced a queue row (held / refused at the gateway) is not_sent and releases', async () => {
-  const sb = fake({ tables: { send_queue: [] }, rpcs: releaseOk() })
+  const sb = fake({ tables: { send_queue: [] }, rpcs: { ...releaseOk(), lc_seller_action_load: () => ({ data: { intent: { action: 'queue_agent_text' } }, error: null }) } })
   const out = await releaseUnsentAgentText(sb, { intentId: INTENT, reason: 'gateway_held' })
   assert.equal(out.ok, true); assert.equal(out.delivery_state, 'not_sent')
 })
@@ -170,4 +171,74 @@ test('wiring: executor heals + refuses unchanged drafts + lowers recovery priori
   assert.match(mig, /grant execute on function public\.agntei_agent_text_recovery_scan\(timestamptz, int\) to lc_agntei_supervisor/)
   assert.doesNotMatch(mig.replace(/--.*$/gm, ''), /\bdelete\s+from\b|\bdrop\s+table\b/i)
   assert.match(mig, /ai_generated_messages_one_live_answer/)
+})
+
+test('cross-engine safety: a holder that is not provably an agent text (template / R3 / seller reply) is NEVER released or healed', async () => {
+  const TPL = 'dddddddd-0000-4000-8000-00000000000d', R3 = 'eeeeeeee-0000-4000-8000-00000000000e', SR = 'ffffffff-0000-4000-8000-00000000000f'
+  for (const [name, holder, load, queue] of [
+    ['template engine', TPL, null, []],
+    ['R3 conversation AI (ai_conversation row, no agent_text row)', R3, null, [{ id: 'r3row', queue_key: 'ai_conversation:in1', queue_status: 'sent', provider_message_id: 'SM7', metadata: {} }]],
+    ['gateway seller reply (queue_authorized_reply)', SR, { intent: { action: 'queue_authorized_reply' } }, []],
+  ]) {
+    const sb = fake({ tables: { idempotency_ledger: [{ scope: 'inbound_reply', key: 'in1', claim_token: holder, status: 'completed' }], send_queue: queue, ai_generated_messages: [] },
+      rpcs: { ...releaseOk(), lc_seller_action_load: () => ({ data: load, error: null }) } })
+    const h = await healStaleInboundAllowance(sb, { inboundId: 'in1', intentId: INTENT })
+    assert.equal(h.healed, false, name); assert.equal(h.code, 'HOLDER_NOT_AGENT_TEXT', name)
+    assert.equal(released(sb).length, 0, name)
+    const direct = await releaseUnsentAgentText(sb, { intentId: holder, reason: 'x' })
+    assert.equal(direct.code, 'NOT_AGENT_TEXT', name); assert.equal(released(sb).length, 0, name)
+  }
+  // an agent-text holder proven only by its action intent (held at the gateway, no row, no record) still heals
+  const sb = fake({ tables: { idempotency_ledger: [{ scope: 'inbound_reply', key: 'in1', claim_token: OTHER, status: 'completed' }], send_queue: [], ai_generated_messages: [] },
+    rpcs: { ...releaseOk(), lc_seller_action_load: () => ({ data: { intent: { action: 'queue_agent_text' } }, error: null }) } })
+  assert.equal((await healStaleInboundAllowance(sb, { inboundId: 'in1', intentId: INTENT })).healed, true)
+})
+
+test('race: a runner claiming the row between the read and the release writer refuses it; nothing is released or published', async () => {
+  for (const code of ['ROW_CLAIMED', 'ROW_CHANGED', 'EXECUTOR_MID_FLIGHT', 'OPERATOR_REVIEW_REQUIRED']) {
+    const sb = fake({ tables: { send_queue: [row({ queue_status: 'paused_operator_review' })] }, rpcs: { lc_agent_text_release_unsent: () => ({ data: { ok: false, code, delivery_state: 'uncertain', provider_attempted: false }, error: null }) } })
+    const out = await releaseUnsentAgentText(sb, { intentId: INTENT, reason: 'send_brake_cleared', closeRow: true })
+    assert.equal(out.ok, false, code); assert.equal(out.code, code); assert.equal(out.allowance_released, false); assert.equal(feed(sb).length, 0)
+  }
+  // already claimed at read time: refused in JS, the writer is not even called
+  for (const over of [{ is_locked: true }, { lock_token: 'tok' }, { metadata: { lease_recovery: { operator_review_required: true } } }]) {
+    const sb = fake({ tables: { send_queue: [row({ queue_status: 'paused_operator_review', ...over })] }, rpcs: releaseOk() })
+    assert.equal((await releaseUnsentAgentText(sb, { intentId: INTENT, reason: 'send_brake_cleared', closeRow: true })).ok, false)
+    assert.equal(released(sb).length, 0)
+  }
+})
+
+test('the release writer SQL: row lock, claim refusal, compare-and-set, no-row proof, engine-scoped ledger update, operator-review refusal', () => {
+  const sql = read('../../../../supabase/migrations/PROPOSED_20261222140000_agent_text_delivery_recovery.sql').replace(/--.*$/gm, '')
+  assert.match(sql, /where queue_key = v_key limit 1 for update/)
+  assert.match(sql, /'ROW_CLAIMED'/); assert.match(sql, /'OPERATOR_REVIEW_REQUIRED'/); assert.match(sql, /'ROW_CHANGED'/)
+  assert.match(sql, /lower\(coalesce\(queue_status, ''\)\) = v_status/)
+  assert.match(sql, /'NOT_AGENT_TEXT'/); assert.match(sql, /'EXECUTOR_MID_FLIGHT'/)
+  assert.match(sql, /metadata ->> 'engine' = 'action_gateway_agent_text'/)
+  assert.match(sql, /revoke all on public\.ai_generated_message_supersessions from public, anon, authenticated, service_role/)
+  assert.doesNotMatch(sql, /drop constraint/i)  // the DROP part is its own file
+  const part2 = read('../../../../supabase/migrations/PROPOSED_20261222140100_agent_text_delivery_recovery_drop_constraints.sql')
+  assert.match(part2, /drop constraint if exists ai_generated_messages_inbound_message_id_key/)
+  assert.match(read('../../../../supabase/migrations/PROPOSED_20261222140000_agent_text_delivery_recovery_rollback.sql'), /event_type in \('not_sent', 'superseded', 'uncertain'\)/)
+})
+
+test('recovery text comparison is normalized (case, whitespace, punctuation)', () => {
+  const v = (body) => recoveryTextVerdict({ bodySha256: 'zzz', body, priorHashes: ['aaa'], priorBodies: ['Hi Dana, we can close in 10 days!'], hashesReadable: true })
+  assert.equal(v('hi dana we can close in 10 days').code, 'RECOVERY_TEXT_UNCHANGED')
+  assert.equal(v('  HI   Dana,  we can close in 10 days?? ').code, 'RECOVERY_TEXT_UNCHANGED')
+  assert.equal(v('Hi Dana, I read your message about the roof. We can close in 10 days.').ok, true)
+})
+
+test('wiring: the receipt sweeper checks an uncertain row with a SID against TextGrid (publish only) and leaves a SID-less row uncertain', async () => {
+  const looked = []
+  const open = [{ intent_id: INTENT, job_id: 'j1', queue_row_id: ROW_ID }, { intent_id: OTHER, job_id: 'j2', queue_row_id: 'r2' }]
+  const q1 = row({ queue_status: 'failed', provider_message_id: 'SMX', metadata: { no_sid_ambiguous_send: true } })
+  const q2 = row({ id: 'r2', queue_key: `agent_text:${OTHER}`, queue_status: 'failed', metadata: { no_sid_ambiguous_send: true } })
+  const sb = fake({ tables: { send_queue: [q1, q2] }, rpcs: { ...releaseOk(), lc_seller_action_open_receipts: () => ({ data: open, error: null }) } })
+  const ex = createGatewayExecution({ supabase: sb, textgridLookup: async (sid) => { looked.push(sid); return { ok: true, status: 'delivered' } } })
+  await ex.reconcileReceipts({})
+  assert.deepEqual(looked, ['SMX'])
+  const states = feed(sb).map((p) => [p.intent_id, p.delivery_state])
+  assert.deepEqual(states.sort(), [[INTENT, 'delivered'], [OTHER, 'uncertain']].sort())
+  assert.equal(released(sb).length, 0)
 })
