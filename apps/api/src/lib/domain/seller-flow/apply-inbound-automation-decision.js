@@ -3637,7 +3637,11 @@ export async function executeInboundAutomationDecision({
     audit_reason: base_decision.audit_reason,
   });
 
-  if (effective_auto_reply_mode === "disabled") {
+  // Auto-reply disabled means NO REPLY, never "no compliance": an opt-out still writes sms_suppression_list and cancels
+  // pending outbound (the should_suppress_contact branch below, which never queues). Before 2026-12-22 this early return
+  // ran first, so with auto-reply disabled in production no inbound opt-out reached the list (last row 2026-11-12) while
+  // enqueue-campaign-target-one reads it.
+  if (effective_auto_reply_mode === "disabled" && !base_decision.should_suppress_contact) {
     const disabled_decision = {
       ...base_decision,
       should_queue_reply: false,

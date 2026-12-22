@@ -458,7 +458,7 @@ async function runInbound({
     const inserts = db.writes
       .filter((w) => w.table === "send_queue" && w.mode === "insert")
       .flatMap((w) => w.rows);
-    return { out, inserts, followups, classification };
+    return { out, inserts, followups, classification, db };
   } finally {
     __resetSellerInboundOrchestratorDeps();
   }
@@ -631,3 +631,40 @@ test("'Just so I understood the number right' only answers a message that carrie
   assert.equal(withNumber.ok, true);
   assert.equal(withNumber.template.template_id, "lc-asking-price-follow-up-en-1");
 });
+
+// ── 2026-12-22: auto-reply DISABLED never means "no compliance" ─────────────────────────────────────────────────────
+// With LC auto-reply disabled (production), the disabled early return ran BEFORE the opt-out branch, so no inbound
+// opt-out wrote sms_suppression_list (last list row 2026-11-12; the 12-20 and 12-22 01:20Z opt-outs missing) while
+// enqueue-campaign-target-one reads the list. An explicit opt-out now always records exactly one list row and cancels
+// pending outbound, and still never queues a reply; every other reply with auto-reply disabled still does nothing.
+const OPT_OUT_DISABLED = {
+  thread: "+12145550188",
+  priorBody: "Hi Ronald, this is Alex. Quick question, do you still own the property at 1547 Summers Dr?",
+  deliveredAt: "2026-12-22T01:10:00.000Z",
+  receivedAt: "2026-12-22T01:20:00.000Z",
+};
+const suppressionWrites = (db) => db.writes.filter((w) => w.table === "sms_suppression_list").flatMap((w) => w.rows)
+
+test("auto-reply disabled: an explicit EN / ES opt-out writes exactly one sms_suppression_list row and queues nothing", async () => {
+  for (const message of ["stop", "STOP", "Don't text me again", "Lose my number", "lose my number please", "no me escriba más", "Quítame de la lista"]) {
+    const { out, inserts, classification, db } = await runInbound({ ...OPT_OUT_DISABLED, message, autoReplyMode: "disabled" })
+    assert.equal(out.execution.automation_decision.should_suppress_contact, true, `${message}: an opt-out (${classification.primary_intent})`)
+    assert.equal(inserts.length, 0, `${message}: nothing queued`)
+    assert.equal(out.execution.queued, false, message)
+    assert.equal(out.execution.suppression_applied, true, `${message}: the suppression is recorded with auto-reply disabled`)
+    const rows = suppressionWrites(db)
+    assert.equal(rows.length, 1, `${message}: exactly one list row`)
+    assert.equal(rows[0].phone_e164, OPT_OUT_DISABLED.thread, message)
+  }
+})
+
+test("auto-reply disabled: a reply that is not an opt-out still does nothing (no list row, no queue)", async () => {
+  for (const message of ["Yes I own it", "What can I do for you?", "Sí, todavía soy el dueño", "How much would you offer?"]) {
+    const { out, inserts, db } = await runInbound({ ...OPT_OUT_DISABLED, message, autoReplyMode: "disabled" })
+    assert.equal(out.execution.automation_decision.should_suppress_contact, false, message)
+    assert.equal(suppressionWrites(db).length, 0, `${message}: no list row`)
+    assert.equal(inserts.length, 0, `${message}: nothing queued`)
+    assert.equal(out.execution.execution_blocked_reason, "auto_reply_mode_disabled", message)
+    assert.equal(out.execution.suppression_applied, false, message)
+  }
+})
