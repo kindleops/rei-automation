@@ -55,7 +55,11 @@ export function classifyAgentTextDelivery({ row = null, attempts = [], attempts_
   if (evidence.length && (['failed', 'failed_transport'].includes(status) || carrier.undelivered)) return { delivery_state: 'failed', provider_attempted: true, definitively_unsent: false, reason: 'provider_attempt_failed', blockers: evidence }
   if (evidence.length) return { delivery_state: 'provider_accepted', provider_attempted: true, definitively_unsent: false, reason: 'provider_accepted', blockers: evidence }
   if (ambiguousFlags(m) || ['processing', 'sending'].includes(status)) return { delivery_state: 'uncertain', provider_attempted: true, definitively_unsent: false, reason: ['processing', 'sending'].includes(status) ? 'in_flight' : 'ambiguous_provider_outcome', blockers: ['ambiguous'] }
-  if (row.is_locked || clean(row.lock_token)) return { delivery_state: 'uncertain', provider_attempted: false, definitively_unsent: false, reason: 'row_claimed', blockers: ['row_claimed'] }
+  // a lock on a TERMINAL row is a stale leftover unless its lease is live (is_locked with a future / unknown timeout)
+  const terminal = TERMINAL_UNSENT.has(status)
+  const timeout = Date.parse(clean(m.processing_timeout_at))
+  const leaseLive = Boolean(row.is_locked) && (Number.isNaN(timeout) || timeout > Date.now())
+  if ((row.is_locked || clean(row.lock_token)) && !(terminal && !leaseLive)) return { delivery_state: 'uncertain', provider_attempted: false, definitively_unsent: false, reason: 'row_claimed', blockers: ['row_claimed'] }
   if (obj(m.lease_recovery).operator_review_required === true) return { delivery_state: 'uncertain', provider_attempted: false, definitively_unsent: false, reason: 'operator_review_required', blockers: ['operator_review_required'] }
   if (!attempts_readable) return { delivery_state: 'uncertain', provider_attempted: false, definitively_unsent: false, reason: 'attempt_ledger_unreadable', blockers: ['attempt_ledger_unreadable'] }
   if (attemptB.length) return { delivery_state: 'uncertain', provider_attempted: true, definitively_unsent: false, reason: 'attempt_evidence', blockers: [...new Set(attemptB)] }

@@ -215,7 +215,7 @@ test('the release writer SQL: row lock, claim refusal, compare-and-set, no-row p
   assert.match(sql, /lower\(coalesce\(queue_status, ''\)\) = v_status/)
   assert.match(sql, /'NOT_AGENT_TEXT'/); assert.match(sql, /'EXECUTOR_MID_FLIGHT'/)
   assert.match(sql, /metadata ->> 'engine' = 'action_gateway_agent_text'/)
-  assert.match(sql, /revoke all on public\.ai_generated_message_supersessions from public, anon, authenticated, service_role/)
+  assert.match(sql, /revoke all on public\.ai_generated_message_supersessions from public, anon, authenticated;/)
   assert.doesNotMatch(sql, /drop constraint/i)  // the DROP part is its own file
   const part2 = read('../../../../supabase/migrations/PROPOSED_20261222140100_agent_text_delivery_recovery_drop_constraints.sql')
   assert.match(part2, /drop constraint if exists ai_generated_messages_inbound_message_id_key/)
@@ -241,4 +241,24 @@ test('wiring: the receipt sweeper checks an uncertain row with a SID against Tex
   const states = feed(sb).map((p) => [p.intent_id, p.delivery_state])
   assert.deepEqual(states.sort(), [[INTENT, 'delivered'], [OTHER, 'uncertain']].sort())
   assert.equal(released(sb).length, 0)
+})
+
+test('stale lock on a terminal row is not a claim; a live lease or a non-terminal lock still refuses', () => {
+  const c = (r) => classifyAgentTextDelivery({ row: r })
+  assert.equal(c(row({ queue_status: 'failed', is_locked: false, lock_token: 'stale' })).definitively_unsent, true)
+  assert.equal(c(row({ queue_status: 'cancelled', is_locked: true, lock_token: 't', metadata: { processing_timeout_at: '2020-01-01T00:00:00Z' } })).definitively_unsent, true)
+  assert.equal(c(row({ queue_status: 'failed', is_locked: true, lock_token: 't', metadata: { processing_timeout_at: '2999-01-01T00:00:00Z' } })).reason, 'row_claimed')
+  assert.equal(c(row({ queue_status: 'failed', is_locked: true, lock_token: 't' })).reason, 'row_claimed')
+  assert.equal(c(row({ queue_status: 'queued', is_locked: false, lock_token: 't' })).reason, 'row_claimed')
+})
+
+test('migration privileges: trigger is SECURITY DEFINER, service_role reads but cannot write supersessions, verify script rolls back', () => {
+  const sql = read('../../../../supabase/migrations/PROPOSED_20261222140000_agent_text_delivery_recovery.sql').replace(/--.*$/gm, '')
+  assert.match(sql, /function public\.ai_generated_messages_one_live_answer\(\) returns trigger language plpgsql security definer set search_path = pg_catalog, public/)
+  assert.match(sql, /revoke insert, update, delete, truncate, references, trigger on public\.ai_generated_message_supersessions from service_role/)
+  assert.match(sql, /grant select on public\.ai_generated_message_supersessions to service_role/)
+  assert.match(sql, /has_table_privilege\('service_role', 'public\.ai_generated_message_supersessions', 'INSERT'\)/); assert.match(sql, /prosecdef/)
+  assert.doesNotMatch(sql, /revoke all on public\.ai_generated_message_supersessions from [^;]*service_role/)
+  const v = read('../../../../supabase/migrations/PROPOSED_20261222140200_agent_text_delivery_recovery_verify.sql')
+  assert.match(v, /set local role service_role/); assert.match(v, /rollback;\s*$/); assert.doesNotMatch(v.replace(/--.*$/gm, ''), /\bcommit\b/i)
 })

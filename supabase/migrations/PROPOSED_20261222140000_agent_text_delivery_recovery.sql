@@ -54,10 +54,12 @@ create trigger ai_generated_message_supersessions_only_agent_text before insert 
   for each row execute function public.ai_generated_message_supersessions_guard();
 alter table public.ai_generated_message_supersessions enable row level security;
 alter table public.ai_generated_message_supersessions force row level security;
-revoke all on public.ai_generated_message_supersessions from public, anon, authenticated, service_role;  -- only the definer release writer inserts
+revoke all on public.ai_generated_message_supersessions from public, anon, authenticated;
+revoke insert, update, delete, truncate, references, trigger on public.ai_generated_message_supersessions from service_role;  -- writes stay definer-only
+grant select on public.ai_generated_message_supersessions to service_role;  -- supersededDraftHashes and the view read it
 
 -- 3. ONE LIVE answer per inbound (was: UNIQUE (inbound_message_id), which could never exclude a superseded record)
-create or replace function public.ai_generated_messages_one_live_answer() returns trigger language plpgsql set search_path = pg_catalog, public as $$
+create or replace function public.ai_generated_messages_one_live_answer() returns trigger language plpgsql security definer set search_path = pg_catalog, public as $$
 begin
   if new.inbound_message_id is null then return new; end if;
   perform pg_advisory_xact_lock(hashtext('ai_generated_messages_inbound:' || new.inbound_message_id));
@@ -94,7 +96,10 @@ begin
   if v_row_found then
     v_status := lower(coalesce(qr.queue_status, ''));
     v_md := coalesce(qr.metadata, '{}'::jsonb);
-    if coalesce(qr.is_locked, false) or qr.lock_token is not null then
+    -- a lock on a TERMINAL row is a stale leftover unless its lease is still live (is_locked and a future/unknown timeout)
+    if (coalesce(qr.is_locked, false) or qr.lock_token is not null)
+       and not (v_status = any (v_terminal) and not (coalesce(qr.is_locked, false)
+                and coalesce(nullif(v_md #>> '{processing_timeout_at}', '')::timestamptz, 'infinity'::timestamptz) > now())) then
       return jsonb_build_object('ok', false, 'code', 'ROW_CLAIMED', 'delivery_state', 'uncertain', 'provider_attempted', false, 'allowance_released', false);
     end if;
     if coalesce(v_md #>> '{lease_recovery,operator_review_required}', '') = 'true' then
@@ -273,5 +278,8 @@ end $$;
 -- post-conditions (part 1)
 do $$ begin
   if to_regprocedure('public.lc_agent_text_release_unsent(uuid,text,boolean)') is null then raise exception 'postcondition: release writer missing'; end if;
+  if not has_table_privilege('service_role', 'public.ai_generated_message_supersessions', 'SELECT') then raise exception 'postcondition: service_role cannot read the supersessions'; end if;
+  if has_table_privilege('service_role', 'public.ai_generated_message_supersessions', 'INSERT') or has_table_privilege('service_role', 'public.ai_generated_message_supersessions', 'UPDATE') or has_table_privilege('service_role', 'public.ai_generated_message_supersessions', 'DELETE') then raise exception 'postcondition: service_role can write the supersessions'; end if;
+  if not (select prosecdef from pg_proc where oid = 'public.ai_generated_messages_one_live_answer()'::regprocedure) then raise exception 'postcondition: the one-live-answer trigger function must be SECURITY DEFINER'; end if;
   if to_regclass('public.v_agent_text_delivery') is null or to_regprocedure('public.agntei_agent_text_recovery_scan(timestamptz,integer)') is null then raise exception 'postcondition: view or sweep missing'; end if;
 end $$;
