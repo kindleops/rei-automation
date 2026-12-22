@@ -668,3 +668,45 @@ test("auto-reply disabled: a reply that is not an opt-out still does nothing (no
     assert.equal(out.execution.suppression_applied, false, message)
   }
 })
+
+// A PROPERTY-SCOPED do-not-contact ("take me off that one", rc-8.5.21 v3) is a compliance write too: with auto-reply
+// disabled it records its contact_property_resolution restriction exactly once (gated on complianceDryRun, never on
+// dryRun) and queues nothing. By design it is NOT a contact-wide opt-out: no sms_suppression_list row, the seller stays
+// contactable for their other properties (property-scoped-removal.js). Anything not identifiably about ONE property
+// keeps the stricter path (STOP stays absolute when in doubt).
+const writesTo = (db, table) => db.writes.filter((w) => w.table === table).flatMap((w) => w.rows)
+
+test("auto-reply disabled: an EN property-scoped do-not-contact is recorded once (contact_property_resolution), never contact-wide, nothing queued", async () => {
+  for (const message of ["Take me off that one", "Remove me from that property", "Don't contact me about that house"]) {
+    const { out, inserts, db } = await runInbound({ ...OPT_OUT_DISABLED, message, autoReplyMode: "disabled" })
+    const d = out.execution.automation_decision
+    assert.equal(d.next_action, "property_do_not_contact", message)
+    assert.equal(d.should_suppress_contact, false, `${message}: not contact-wide`)
+    assert.equal(out.execution.property_do_not_contact.recorded, true, `${message}: recorded with auto-reply disabled`)
+    const rows = writesTo(db, "contact_property_resolution")
+    assert.equal(rows.length, 1, `${message}: exactly one restriction row`)
+    assert.deepEqual([rows[0].property_id, rows[0].contact_property_role], ["prop-audit-1", "property_do_not_contact"], message)
+    assert.equal(writesTo(db, "sms_suppression_list").length, 0, `${message}: no contact-wide list row (other properties stay contactable)`)
+    assert.equal(inserts.length, 0, `${message}: nothing queued`)
+    assert.equal(out.execution.queued, false, message)
+  }
+})
+
+test("auto-reply disabled: property removal wording that is not identifiably ONE property (an address not on the thread, ES wording) keeps the stricter path; nothing is queued", async () => {
+  const cases = [
+    // an address the resolver cannot match to the thread's properties ⇒ the contact-wide opt-out (recorded once)
+    { message: "Take me off for 1547 Summers", next: "suppress_contact", list: 1 },
+    // ES: no property-scoped detector exists; a removal with "contact" wording is a contact-wide opt-out (recorded once)
+    { message: "No me contacten sobre esa casa", next: "suppress_contact", list: 1 },
+    // ES "take me off that property": a suppression candidate (pending sends held, a person confirms), no list row
+    { message: "Quítame de esa propiedad", next: "hold_suppression_candidate", list: 0 },
+    { message: "Sáquenme de esa propiedad", next: "hold_suppression_candidate", list: 0 },
+  ]
+  for (const c of cases) {
+    const { out, inserts, db } = await runInbound({ ...OPT_OUT_DISABLED, message: c.message, autoReplyMode: "disabled" })
+    assert.equal(out.execution.automation_decision.next_action, c.next, c.message)
+    assert.equal(writesTo(db, "sms_suppression_list").length, c.list, c.message)
+    assert.equal(writesTo(db, "contact_property_resolution").length, 0, c.message)
+    assert.equal(inserts.length, 0, `${c.message}: nothing queued`)
+  }
+})
