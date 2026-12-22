@@ -65,6 +65,8 @@ export function createDomainServices({ runtimeStore = null } = {}) {
       cohort: lazy(COMPOSER, 'readComposerCohort'),
       prepare: lazy(COMPOSER, 'prepareComposerLaunch'),
       launch: lazy(COMPOSER, 'launchComposedCampaign'),
+      // the Composer's campaign-size payload rule (all ⇒ no total cap; custom ⇒ total_cap), for set_campaign_throughput
+      sizePayload: lazy(COMPOSER, 'composerCampaignPayload'),
       async row(id) { const [{ loadCampaignRow }, { supabase }] = await Promise.all([REQ(), SUPABASE()]); return loadCampaignRow(supabase, id) },
       lifecycle: lazy(CAMPAIGNS, 'applyCampaignLifecycleAction'),
       update: lazy(CAMPAIGNS, 'updateCampaign'),
