@@ -17,7 +17,7 @@ import {
   normalizePolicyInput, policyState, emergencyStopCode, evaluateCampaign, clampThroughput, launchCeilingVerdict, baselineFromAudit,
   guaranteedMinScore, guaranteedMarkets, AUTOPILOT_CAPABILITIES, AUTOPILOT_GRANT_CAPABILITIES, AUTOPILOT_ACTOR_ID, countsTowardCeiling, liveCapSum, targetsInsidePolicy,
 } from '../../src/lib/domain/campaigns/campaign-autopilot-policy.js'
-import { launchComposedCampaign, _resetComposerFlights } from '../../src/lib/domain/campaigns/campaign-composer.js'
+import { launchComposedCampaign, _resetComposerFlights, composerCampaignPayload } from '../../src/lib/domain/campaigns/campaign-composer.js'
 import { runCampaignAutopilot } from '../../src/lib/domain/campaigns/campaign-autopilot-runner.js'
 import { handleAutopilotSave, handleAutopilotDisable, handleAutopilotGet, suggestedPolicy, VACANT_HOME_CAMPAIGN_ID } from '../../src/lib/domain/campaigns/campaign-autopilot-routes.js'
 import { createCapabilityApprovals } from '../../src/lib/agent/capabilities/approvals.js'
@@ -104,6 +104,7 @@ function world({ policy = policyRow(), controls = { ...STOPS_CLEAR }, launch = n
 
       // (the editor merges metadata keys, as campaign-automation-service#updateCampaign does)
       update: async (id, patch) => { calls.update.push({ id, patch }); if (state.updateFails) return { ok: false, error: 'down' }; const { metadata, campaign_size: _s, ...cols } = patch; Object.assign(rows.get(id), cols); if (metadata) rows.get(id).metadata = { ...rows.get(id).metadata, ...metadata }; return { ok: true } },
+      sizePayload: async (c, o) => composerCampaignPayload(c, o), // the lazy service resolver (capabilities/services.js)
       buildTargets: async (id, input) => { calls.build.push({ id, input }); return { ok: true, built_count: 350, preview: { ready_to_queue: 350 } } },
     },
     alerts: { critical: async (payload) => { calls.alerts = [...(calls.alerts || []), payload] } },

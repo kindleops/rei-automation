@@ -245,8 +245,8 @@ export const actionGatewayRequestCapabilities = [
       if (values.campaign_size !== undefined || values.total_cap !== undefined) {
         const z = campaignSizeChange(values, row)
         if (!z.ok) return refused(z.code)
-        const { composerCampaignPayload } = await import('../../../domain/campaigns/campaign-composer.js')
-        const sp = composerCampaignPayload({ campaign_size: z.campaign_size, ...(z.total_cap !== undefined ? { total_cap: z.total_cap } : {}) }, { isUpdate: true })
+        if (typeof ctx.services.campaigns.sizePayload !== 'function') return refused('CAMPAIGN_SIZE_UNAVAILABLE')
+        const sp = await ctx.services.campaigns.sizePayload({ campaign_size: z.campaign_size, ...(z.total_cap !== undefined ? { total_cap: z.total_cap } : {}) }, { isUpdate: true })
         Object.assign(patch, sp)
         size = z
       }
