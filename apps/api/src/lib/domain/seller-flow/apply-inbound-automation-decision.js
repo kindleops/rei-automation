@@ -3637,7 +3637,14 @@ export async function executeInboundAutomationDecision({
     audit_reason: base_decision.audit_reason,
   });
 
-  if (effective_auto_reply_mode === "disabled") {
+  // Auto-reply disabled means NO REPLY, never "no compliance": an opt-out still writes sms_suppression_list and cancels
+  // pending outbound (the should_suppress_contact branch below), and a property-scoped do-not-contact ("take me off that
+  // one") still records its contact_property_resolution restriction and cancels that property's pending outbound (the
+  // property_do_not_contact branch below). Neither branch ever queues. Before 2026-12-22 this early return ran first, so
+  // with auto-reply disabled in production no inbound opt-out reached the list (last row 2026-11-12) while
+  // enqueue-campaign-target-one reads it.
+  const property_dnc_turn = base_decision.next_action === "property_do_not_contact" && Boolean(base_decision.property_do_not_contact?.property_id);
+  if (effective_auto_reply_mode === "disabled" && !base_decision.should_suppress_contact && !property_dnc_turn) {
     const disabled_decision = {
       ...base_decision,
       should_queue_reply: false,
@@ -3753,14 +3760,17 @@ export async function executeInboundAutomationDecision({
   // pending outbound about THAT property is cancelled. The contact stays contactable for its other
   // properties. If the restriction cannot be recorded, the contact-wide suppression is applied instead
   // (fail closed: the stricter outcome, never a silent permit).
-  if (base_decision.next_action === "property_do_not_contact" && base_decision.property_do_not_contact?.property_id) {
+  if (property_dnc_turn) {
     const dnc_property = clean(base_decision.property_do_not_contact.property_id);
     const dnc_phone = normalizePhoneForPropertyDnc(inboundFrom || threadKey) || clean(inboundFrom || threadKey);
-    let recorded = { ok: false, reason: dryRun ? "dry_run" : "not_attempted" };
-    if (!dryRun && supabase?.from) {
+    // a compliance write, like the opt-out's: gated on the caller's real "may I write to production" (complianceDryRun),
+    // never on whether a reply is being sent this turn (dryRun is true whenever no live reply is queued)
+    const compliance_dry_run = complianceDryRun == null ? dryRun : Boolean(complianceDryRun);
+    let recorded = { ok: false, reason: compliance_dry_run ? "dry_run" : "not_attempted" };
+    if (!compliance_dry_run && supabase?.from) {
       recorded = await recordPropertyDoNotContact({ supabase, phone: dnc_phone, property_id: dnc_property, thread_key: threadKey || dnc_phone, inbound_event_id: inboundEventId });
     }
-    if (!dryRun && !recorded.ok) {
+    if (!compliance_dry_run && !recorded.ok) {
       warn("inbound.property_dnc_record_failed_contact_wide_fallback", { thread_key: threadKey || inboundFrom, reason: recorded.reason });
       base_decision = { ...base_decision, should_suppress_contact: true, suppression_reason: "opt_out", next_action: "suppress_contact", audit_reason: buildAuditReason("property_dnc_unrecorded_contact_wide_opt_out") };
       if (applySuppression) {
@@ -3769,7 +3779,7 @@ export async function executeInboundAutomationDecision({
       if (supabase) {
         await cancelSupabasePendingOutbound({ thread_key: threadKey || inboundFrom, to_phone_number: inboundFrom || threadKey, phone_id: phoneId, prospect_id: prospectId, master_owner_id: ownerId, property_id: propertyId, policy: CANCELLATION_POLICIES.COMPLIANCE_TERMINAL, reason: "inbound_compliance_suppression", suppression_reason: "opt_out", inbound_event_id: inboundEventId, cancelled_by: "inbound_automation_decision" }, { supabase });
       }
-    } else if (!dryRun && supabase) {
+    } else if (!compliance_dry_run && supabase) {
       try {
         await cancelSupabasePendingOutbound({ thread_key: threadKey || inboundFrom, to_phone_number: inboundFrom || threadKey, property_id: dnc_property, policy: CANCELLATION_POLICIES.PROPERTY_DISPOSITION, reason: "property_do_not_contact", inbound_event_id: inboundEventId, inbound_received_at: inboundReceivedAt || null, cancelled_by: "inbound_automation_decision_property_dnc" }, { supabase });
       } catch (dnc_cancel_error) {
