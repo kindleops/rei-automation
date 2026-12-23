@@ -206,7 +206,16 @@ export function templatePlaceholders(body = '') {
  * substrings, so it refuses real first names ("Theresa" contains "there", "Banks" contains "bank"); a greeting is
  * judged here with bounded words instead.
  */
-export const ENTITY_WORD_RE = /\b(?:llc|l\.l\.c\.?|inc|corp|corporation|company|co|trust|trustee|tr|rev liv|properties|holdings|group|partners|lp|ltd|estate|bank|associates|management|realty|investments?|owner|resident|there)\b/i
+export const ENTITY_WORD_RE = new RegExp('\\b(?:' + [
+  // legal forms
+  'llc', 'l\\.l\\.c\\.?', 'pllc', 'llp', 'lllp', 'lp', 'ltd', 'inc', 'incorporated', 'corp', 'corporation', 'co',
+  // entity nouns, singular / plural / derived forms (whole words only: Theresa, Therese, Banks, Estella stay names)
+  'compan(?:y|ies)', 'trusts?', 'trustees?', 'tr', 'rev liv', 'estates?', 'partners(?:hip)?s?', 'groups?', 'holdings?',
+  'associat(?:es|ion)s?', 'ventures?', 'enterprises?', 'foundations?', 'church(?:es)?', 'ministr(?:y|ies)', 'rentals?', 'homes',
+  'propert(?:y|ies)', 'bank', 'management', 'realty', 'investments?', 'owners?', 'residents?', 'there',
+  // Spanish
+  'inversiones', 'propiedades', 'sociedad', 'compa[ñn][ií]as?', 'fideicomisos?', 'iglesias?', 'ministerios?', 'sucesi[oó]n', 'herederos', 'bienes ra[ií]ces',
+].join('|') + ')\\b', 'i')
 /** Pure. A confident PERSON first name from a name value ("MARIA LOPEZ" → Maria), or null (entity, digits, not name-shaped). */
 export function personFirstName(value) {
   const raw = clean(value)

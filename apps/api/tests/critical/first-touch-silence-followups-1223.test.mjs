@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import {
   evaluateFirstTouchCandidate, buildFirstTouchScheduleContext, runFirstTouchSilencePass, resolveFirstTouchMode, resolveHeldStates,
   resolveBackfillSince, firstTouchCadence, heldJurisdictionOf, campaignExclusionOf, firstTouchLive, recheckFirstTouchIntent, firstTouchAnchorOf,
-  FIRST_TOUCH_KIND, FIRST_TOUCH_SILENCE_VERSION, resolveAnchorRenderContext, fillableTemplates, templatePlaceholders, renderPlanFor, greetingNameOf, greetingOf, touchAddressOf, FIRST_TOUCH_MODE_KEY, FIRST_TOUCH_REPORT_KEY, FIRST_TOUCH_CURSOR_KEY, FIRST_TOUCH_FOLLOWUP_USE_CASE, CANDIDATES_RPC,
+  FIRST_TOUCH_KIND, FIRST_TOUCH_SILENCE_VERSION, resolveAnchorRenderContext, fillableTemplates, templatePlaceholders, renderPlanFor, greetingNameOf, greetingOf, touchAddressOf, personFirstName, ENTITY_WORD_RE, FIRST_TOUCH_MODE_KEY, FIRST_TOUCH_REPORT_KEY, FIRST_TOUCH_CURSOR_KEY, FIRST_TOUCH_FOLLOWUP_USE_CASE, CANDIDATES_RPC,
 } from '../../src/lib/domain/followups/first-touch-silence.js'
 import { materializeClaimedIntent, evaluateFollowUpIntentRowGate, createFollowUpLifecycleDeps, MATERIALIZE_CODES as M } from '../../src/lib/domain/followups/followup-lifecycle.js'
 import { resolveFollowUpPlan, scheduleFollowUp, STAGE_NO_REPLY_FOLLOWUP_INTENT } from '../../src/lib/domain/seller-flow/seller-followup-scheduler.js'
@@ -672,4 +672,22 @@ test('touch-1 address: bounded on both sides (112 Main St never yields 12 Main S
   assert.equal(touchAddressOf('Do you own 12 Main Street?', ['12 Main St']), null, 'St never matches inside Street')
   const ctx = resolveAnchorRenderContext({ anchor: aprilAnchor({ message_body: 'Hi Maria, this is Helen. Do you still own 112 Main St?', metadata: { property_address: '12 Main St' } }) })
   assert.deepEqual([ctx.property_address, ctx.address_mismatch], [null, true])
+})
+
+test('entity words: plural and derived forms are entities, on whole words only (EN + ES table); real names containing them stay names', () => {
+  const entities = [
+    'Hi Sunrise Estates, do you own 41 Elm St?', 'Hi Doe Trusts', 'Hi Jones Partnership', 'Hi Lee Trustees', 'Hi Oak Groups', 'Hi Maple Holding',
+    'Hi Smith Associates', 'Hi Smith Association', 'Hi Blue Ventures', 'Hi Apex Enterprises', 'Hi Sunrise Foundation', 'Hi Grace Church', 'Hi Faith Ministries',
+    'Hi Lopez PLLC', 'Hi Lopez LLP', 'Hi Lopez LLLP', 'Hi Elm Rentals', 'Hi Sunny Homes', 'Hi Elm Properties', 'Hi Acme Companies', 'Hi Acme Company',
+    'Hola Inversiones Lopez', 'Hola Propiedades Garcia', 'Hola Garcia Sociedad', 'Hola Compañía Garcia', 'Hola Fideicomiso Garcia', 'Hola Iglesia Bautista',
+    'Hola Ministerios Garcia', 'Hola Sucesión Garcia', 'Hola Garcia Bienes Raíces',
+  ]
+  for (const body of entities) assert.deepEqual(greetingOf(body), { kind: 'entity' }, body)
+  // a non-name FIRST word still decides first ("Hi hope you are well"): such a greeting is no person, never a name
+  assert.deepEqual(greetingOf('Hi Hope Foundation'), { kind: 'no_person' })
+  for (const value of ['Sunrise Estates', 'Doe Trusts', 'Jones Partnership', 'Inversiones Lopez', 'Grace Church']) assert.equal(personFirstName(value), null, value)
+  const names = [['Hi Theresa, this is Helen', 'Theresa'], ['Hi Therese', 'Therese'], ['Hi Banks, quick question', 'Banks'], ['Hola Estella, soy Helen', 'Estella'],
+    ['Hi Trustina', 'Trustina'], ['Hi Homero', 'Homero'], ['Hi Ventura', 'Ventura'], ['Hola Iglesio', 'Iglesio'], ['Hi Cohen', 'Cohen'], ['Hi Grouper', 'Grouper']]
+  for (const [body, name] of names) assert.deepEqual(greetingOf(body), { kind: 'person', name }, body)
+  for (const w of ['Theresa', 'Banks', 'Estella', 'Homero', 'Cohen']) assert.equal(ENTITY_WORD_RE.test(w), false, w)
 })
