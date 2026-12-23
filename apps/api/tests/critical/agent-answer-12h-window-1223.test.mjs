@@ -64,22 +64,24 @@ test('every other reply keeps the 30 minute window (no agentAnswer flag, templat
 })
 
 test('dispatch: an agent_text answer row is in session for 12 h, not 13 h', () => {
-  const mk = (h) => ({ type: 'reply', created_at: iso(NOW - 0.1 * H), thread_key: PHONE, metadata: { agent_text_intent_id: 'i-1', send_kind: 'agent_text_answer', type: 'reply', source: 'ai_conversation', action_type: 'agent_text', inbound_message_event_id: 'in-1', inbound_received_at: iso(NOW - h * H) } })
+  const mk = (h) => ({ type: 'reply', created_at: iso(NOW - 0.1 * H), thread_key: PHONE, metadata: { agent_text_intent_id: 'i-1', agent_answer_window_12h: true, send_kind: 'agent_text_answer', type: 'reply', source: 'ai_conversation', action_type: 'agent_text', inbound_message_event_id: 'in-1', inbound_received_at: iso(NOW - h * H) } })
   assert.equal(evaluateInSessionReply(mk(6), { now: iso(NOW) }).in_session, true)
   assert.equal(evaluateInSessionReply(mk(13), { now: iso(NOW) }).in_session, false)
+  const unmarked = mk(6); delete unmarked.metadata.agent_answer_window_12h
+  assert.equal(evaluateInSessionReply(unmarked, { now: iso(NOW) }).in_session, false, 'no enqueue-time proof: the 30 minute window')
 })
 
 test('agent-text row gate at 06:00 Chicago: an answer to a 6 h old inbound proceeds, to a 13 h old one cancels; a follow-up cancels', async () => {
   const gen = iso(NOW - 0.1 * H)
-  const mkRow = (purpose, inboundHours) => ({ id: 'q1', queue_key: 'agent_text:i-1', thread_key: PHONE, created_at: gen,
-    metadata: { agent_text_intent_id: 'i-1', agent_id: 'agt_nova', recipient_zones: ['America/Chicago'],
+  const mkRow = (purpose, inboundHours, marker = true) => ({ id: 'q1', queue_key: 'agent_text:i-1', thread_key: PHONE, created_at: gen,
+    metadata: { agent_text_intent_id: 'i-1', agent_id: 'agt_nova', agent_answer_window_12h: purpose === 'reply' && marker, recipient_zones: ['America/Chicago'],
       agent_text: { purpose, generated_at: gen, in_reply_to_message_id: purpose === 'reply' ? 'in-1' : null, inbound_received_at: purpose === 'reply' ? iso(NOW - inboundHours * H) : null } } })
   // the ledger record check is covered elsewhere; stub the verifier through a record the real verifier accepts is heavy, so
   // assert on the window step by letting the gate reach it with the ledger stubs the unit suite uses
   const { buildAgentTextMessage, sha256Hex } = await import('../../src/lib/domain/messages/ai-generated-message.js')
   const body = 'Hi, this is Nova. Do you still own it?'
-  const build = (purpose, h) => {
-    const row = { ...mkRow(purpose, h), message_body: body, to_phone_number: PHONE, message_origin: 'ai_generated', source: 'ai_conversation' }
+  const build = (purpose, h, marker = true) => {
+    const row = { ...mkRow(purpose, h, marker), message_body: body, to_phone_number: PHONE, message_origin: 'ai_generated', source: 'ai_conversation' }
     const rec = { id: 'rec-1', ...buildAgentTextMessage({ intentId: 'i-1', purpose, body, inReplyTo: purpose === 'reply' ? 'in-1' : null, attribution: { employee: 'nova', route: 'agntei.acq' }, threadKey: PHONE, recipientPhone: PHONE, senderPhone: '+13125550199', decisionId: 'action_gateway:i-1', contextVersion: 'agent-text.v1', validation: { status: 'validated' }, ledgerSnapshot: {}, policy: {}, generatedAt: gen }) }
     row.metadata = { ...row.metadata, ai_message_id: 'rec-1', ai_message_body_sha256: sha256Hex(body), message_origin: 'ai_generated', source: 'ai_conversation' }
     return { row, rec }
@@ -89,6 +91,15 @@ test('agent-text row gate at 06:00 Chicago: an answer to a 6 h old inbound proce
   const late = await run(build('reply', 13))
   assert.deepEqual([late.action, late.reason], ['cancel', 'agent_text_outside_recipient_window_at_send'])
   assert.equal((await run(build('followup', 6))).action, 'cancel')
+  // not qualifying at enqueue (an outbound already followed the inbound => no marker): out of hours at dispatch it is cancelled
+  const unmarked = await run(build('reply', 6, false))
+  assert.deepEqual([unmarked.action, unmarked.reason], ['cancel', 'agent_text_outside_recipient_window_at_send'])
+  // an outbound after the INBOUND (before the text was written) cancels the answer even with the marker
+  const { row: r2, rec: c2 } = build('reply', 6)
+  const since = []
+  const o2 = await evaluateAgentTextRowGate(r2, { now: iso(NOW), readActivation: async () => ({ available: true }), loadRecord: async () => ({ record: c2 }), readHolder: async () => ({ agent_id: 'agt_nova' }), loadInbounds: async () => ({ rows: [] }), loadOutbounds: async (_t, s) => { since.push(s); return { rows: [{ id: 'o' }] } }, automationHoldChecker: async () => ({ held: false }) })
+  assert.equal(o2.reason, 'agent_text_stale_new_outbound')
+  assert.equal(since[0], r2.metadata.agent_text.inbound_received_at, 'outbounds are read since the inbound')
   // a carrier-reached outbound since the text was written still cancels it (one voice)
   const { row, rec } = build('reply', 6)
   const out = await evaluateAgentTextRowGate(row, { now: iso(NOW), readActivation: async () => ({ available: true }), loadRecord: async () => ({ record: rec }), readHolder: async () => ({ agent_id: 'agt_nova' }), loadInbounds: async () => ({ rows: [] }), loadOutbounds: async () => ({ rows: [{ id: 'o' }] }), automationHoldChecker: async () => ({ held: false }) })

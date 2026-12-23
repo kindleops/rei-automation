@@ -280,7 +280,7 @@ export function createGatewayExecution({ supabase, env = process.env, textgridLo
     // 1. the activation (both emergency stops, ai_agent_text_enabled + its policy), re-read NOW
     const act = await rpc(supabase, 'lc_agent_text_activation', {}).catch(() => null)
     if (!act?.available) return refuse('refused', code(act?.code || 'AGENT_TEXT_STATE_UNREADABLE', 60))
-    const { DEFAULT_AGENT_TEXT_POLICY, AGENT_TEXT_HOLD_CAPABILITIES, AGENT_TEXT_VERSION, agentTextPurposeVerdict, agentTextScopeVerdict, evaluateAgentTextContactGuards } = await import('@/lib/domain/outreach/agent-text.js')
+    const { DEFAULT_AGENT_TEXT_POLICY, AGENT_TEXT_HOLD_CAPABILITIES, AGENT_TEXT_VERSION, agentTextPurposeVerdict, agentTextScopeVerdict, evaluateAgentTextContactGuards, noOutboundSince } = await import('@/lib/domain/outreach/agent-text.js')
     const policy = { ...DEFAULT_AGENT_TEXT_POLICY, ...(act.policy || {}) }
     // 2. the lead, its ONE holder (the sending agent), the agent's exact text + attribution
     const lead = await rpc(supabase, 'lc_agent_text_load', { p_intent_id: id }).catch(() => null)
@@ -413,7 +413,9 @@ export function createGatewayExecution({ supabase, env = process.env, textgridLo
           ? { type: 'reply', send_kind: 'agent_text_answer', inbound_message_event_id: clean(answered.id), inbound_received_at: answered.at || null }
           : { is_first_touch: purpose === 'first_touch', type: purpose === 'first_touch' ? 'campaign' : 'followup', send_kind: `agent_text_${purpose}`, ...(target?.id ? { campaign_target_id: target.id } : {}) }),
         ...(recoveryOf ? { delivery_recovery: { is_recovery: true, rule: 'fresh_submission_after_not_sent' } } : {}),
-        recipient_zones: g.timing?.zones || [], no_direct_provider_send: true },
+        recipient_zones: g.timing?.zones || [], recipient_jurisdictions: g.zones?.jurisdictions || [],
+        // founder 2026-12-23: the 12 h answer window is proven HERE (answers the latest inbound, nothing carrier-reached after it) and required at dispatch
+        ...(answered && noOutboundSince(messages, answered) ? { agent_answer_window_12h: true } : {}), no_direct_provider_send: true },
     }
     let res
     try { res = await insertQueue(payload) } catch (e) { res = { ok: false, reason: e?.message || 'insert_threw' } }

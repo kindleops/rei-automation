@@ -202,10 +202,11 @@ export function evaluateConversationalReply({
   return verdict(true, CONTACT_WINDOW_BYPASS_IN_SESSION, base);
 }
 
-/** An agent_text ANSWER row (queue_agent_text, purpose reply/qualification/negotiation/appointment): the gateway stamps both markers. */
+/** An agent_text ANSWER row (queue_agent_text, purpose reply/qualification/negotiation/appointment) that the gateway PROVED at enqueue to answer the latest
+ * inbound with nothing carrier-reached after it (metadata.agent_answer_window_12h); without that marker the 30 minute window applies. */
 export function isAgentTextAnswerRow(row = {}) {
   const m = meta(row);
-  return Boolean(clean(m.agent_text_intent_id)) && lower(m.send_kind || row.send_kind) === "agent_text_answer";
+  return Boolean(clean(m.agent_text_intent_id)) && lower(m.send_kind || row.send_kind) === "agent_text_answer" && m.agent_answer_window_12h === true;
 }
 
 /** Send-time: is this queue row an in-session reply right now? */

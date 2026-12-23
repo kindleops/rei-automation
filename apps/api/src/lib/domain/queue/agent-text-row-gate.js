@@ -109,14 +109,16 @@ export async function evaluateAgentTextRowGate(row = {}, { readActivation, loadR
   if ((newer.rows || []).some((x) => clean(x.id) !== clean(at.in_reply_to_message_id))) return { applies: true, action: 'cancel', reason: 'agent_text_stale_new_inbound' }
   // anyone else who texted the seller since (a person from the inbox, another path) makes it stale too (G10)
   if (typeof loadOutbounds === 'function') {
-    const out = await call(loadOutbounds, row.thread_key, clean(at.generated_at) || since)
+    // an answer: anything sent after the inbound it answers (not only after the text was written) makes it stale
+    const out = await call(loadOutbounds, row.thread_key, (Boolean(clean(at.in_reply_to_message_id)) && clean(at.inbound_received_at)) || clean(at.generated_at) || since)
     if (!out || out.read_failed) return { applies: true, action: 'defer', reason: 'agent_text_latest_outbound_unreadable' }
     if ((out.rows || []).length) return { applies: true, action: 'cancel', reason: 'agent_text_stale_new_outbound' }
   }
   // the recipient-local window NOW (the zones stamped at enqueue); closed ⇒ cancelled with the next permitted time
   const answer = Boolean(clean(at.in_reply_to_message_id))
   const timing = evaluateReplyTiming({ purpose: answer ? 'reply' : clean(at.purpose) === 'first_touch' ? 'campaign' : 'followup', at: now, zones: rowRecipientZones(row) || [],
-    ...(answer ? { agentAnswer: true, inboundId: clean(at.in_reply_to_message_id), inboundAt: clean(at.inbound_received_at) || null, queuedAt: clean(row.created_at) || now } : {}) })
+    jurisdictions: Array.isArray(m.recipient_jurisdictions) ? m.recipient_jurisdictions : [],
+    ...(answer ? { agentAnswer: m.agent_answer_window_12h === true, inboundId: clean(at.in_reply_to_message_id), inboundAt: clean(at.inbound_received_at) || null, queuedAt: clean(row.created_at) || now } : {}) })
   if (timing.lawful !== true) return { applies: true, action: 'cancel', reason: 'agent_text_outside_recipient_window_at_send', next_permitted_at: timing.next_permitted_at || null }
   return { applies: true, action: 'proceed', reason: 'agent_text_gate_open', timing }
 }
