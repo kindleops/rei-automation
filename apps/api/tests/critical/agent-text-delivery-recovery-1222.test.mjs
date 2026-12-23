@@ -263,11 +263,29 @@ test('migration privileges: trigger is SECURITY DEFINER, service_role reads but 
   assert.match(v, /set local role service_role/); assert.match(v, /rollback;\s*$/); assert.doesNotMatch(v.replace(/--.*$/gm, ''), /\bcommit\b/i)
 })
 
+test('TextGrid listing: To-only, newest first, NO date filter, E.164 numbers; reads until older than the window; page cap -> truncated', async () => {
+  const seen = []
+  const r = await reconcileNoSidAgentText(null, { row: noSidRow({ from_phone_number: '5550001111', to_phone_number: '(555) 000-2222' }), now: CLOSED, list: async (a) => { seen.push(a); return { ok: true, messages: [] } } })
+  assert.equal(r.outcome, 'no_send_confirmed')
+  assert.deepEqual(Object.keys(seen[0]).sort(), ['stop_before_ms', 'to']); assert.equal(seen[0].to, '+15550002222'); assert.equal(seen[0].stop_before_ms, T0 - 2 * 60_000)
+  // the production lister: no DateSent filter, no From, pages until an older message, cap => truncated
+  const { listTextgridMessages } = await import('../../src/lib/domain/delivery/delivery-polling-fallback.js')
+  process.env.TEXTGRID_ACCOUNT_SID = 'ACtest'; process.env.TEXTGRID_AUTH_TOKEN = 'tok'
+  const urls = []
+  const page = (msgs, next) => ({ ok: true, json: async () => ({ messages: msgs, next_page_uri: next }) })
+  const f1 = async (u) => { urls.push(u); return urls.length === 1 ? page([{ date_created: 'Tue, 22 Dec 2026 22:30:00 +0000' }], '/p2') : page([{ date_created: 'Tue, 22 Dec 2026 21:00:00 +0000' }], '/p3') }
+  const ok = await listTextgridMessages({ to: '+15550002222', stop_before_ms: T0 - 120000 }, { fetch: f1 })
+  assert.equal(ok.ok, true); assert.equal(ok.truncated, false); assert.equal(urls.length, 2)   // stopped at the older message
+  assert.ok(!/DateSent/i.test(urls[0])); assert.ok(!/From=/.test(urls[0])); assert.match(urls[0], /To=%2B15550002222/)
+  const f2 = async () => page([{ date_created: 'Tue, 22 Dec 2026 22:30:00 +0000' }], '/more')
+  assert.equal((await listTextgridMessages({ to: '+15550002222', stop_before_ms: T0 - 120000, max_pages: 2 }, { fetch: f2 })).truncated, true)
+})
+
 // ---- no-SID reconcile (TextGrid message list) ----
 const T0 = Date.parse('2026-12-22T22:21:00Z')
 const BODY = 'Hi Derrick, thanks for the reply. What price are you hoping for?'
 const noSidRow = (over = {}) => row({ queue_status: 'paused_operator_review', from_phone_number: '+15550001111', to_phone_number: '+15550002222', message_body: BODY, locked_at: '2026-12-22T22:21:00Z', ...over })
-const msg = (over = {}) => ({ sid: 'SMLIST1', direction: 'outbound-api', body: BODY, status: 'delivered', date_sent: 'Tue, 22 Dec 2026 22:21:30 +0000', ...over })
+const msg = (over = {}) => ({ sid: 'SMLIST1', direction: 'outbound-api', from: '+15550001111', body: BODY, status: 'delivered', date_created: 'Tue, 22 Dec 2026 22:21:30 +0000', date_sent: null, ...over })
 const list = (messages, extra = {}) => async () => ({ ok: true, messages, ...extra })
 const CLOSED = T0 + 31 * 60_000, OPEN = T0 + 10 * 60_000
 
@@ -280,7 +298,7 @@ test('no-SID reconcile: exactly one matching outbound -> its SID and status; the
 test('no-SID reconcile: none found + window closed + complete listing = proven no-send; everything else stays uncertain', async () => {
   const run = (o) => reconcileNoSidAgentText(null, { row: noSidRow(), ...o })
   assert.equal((await run({ now: CLOSED, list: list([]) })).outcome, 'no_send_confirmed')
-  assert.equal((await run({ now: CLOSED, list: list([msg({ date_sent: 'Tue, 22 Dec 2026 20:00:00 +0000' })]) })).outcome, 'no_send_confirmed') // outside the window
+  assert.equal((await run({ now: CLOSED, list: list([msg({ date_created: 'Tue, 22 Dec 2026 20:00:00 +0000' })]) })).outcome, 'no_send_confirmed') // outside the window
   assert.equal((await run({ now: CLOSED, list: list([msg({ direction: 'inbound' })]) })).outcome, 'no_send_confirmed')
   for (const [name, o] of [
     ['window open', { now: OPEN, list: list([]) }],
@@ -289,6 +307,10 @@ test('no-SID reconcile: none found + window closed + complete listing = proven n
     ['truncated listing', { now: CLOSED, list: list([], { truncated: true }) }],
     ['two matches', { now: CLOSED, list: list([msg(), msg({ sid: 'SMLIST2' })]) }],
     ['a different outbound in the window (body may have been altered)', { now: CLOSED, list: list([msg({ body: 'something else entirely' })]) }],
+    ['the same text still queued at the carrier (no date_sent)', { now: CLOSED, list: list([msg({ status: 'queued', body: 'other', date_sent: null })]) }],
+    ['a non-terminal message of any body', { now: CLOSED, list: list([msg({ status: 'sending', body: 'unrelated' })]) }],
+    ['SENDER SWAP: the recipient got an outbound from ANOTHER of our numbers', { now: CLOSED, list: list([msg({ from: '+15550009999' })]) }],
+    ['a listed message with no readable date', { now: CLOSED, list: list([msg({ date_created: null, date_sent: null })]) }],
   ]) { const r = await run(o); assert.equal(r.outcome, 'uncertain', name); assert.equal(r.delivery_state, 'uncertain', name) }
   assert.equal((await reconcileNoSidAgentText(null, { row: noSidRow({ locked_at: null }), now: CLOSED, list: list([]) })).outcome, 'uncertain') // no claim time
   assert.equal((await reconcileNoSidAgentText(null, { row: noSidRow({ to_phone_number: null }), now: CLOSED, list: list([]) })).outcome, 'uncertain')
@@ -307,6 +329,14 @@ test('no-SID settle: a proven no-send releases through the writer with reason te
   const sb3 = mk()
   await settleUncertainAgentText(sb3, { row: noSidRow(), now: CLOSED, list: async () => ({ ok: false, reason: 'provider_list_failed' }) })
   assert.equal(released(sb3).length, 0); assert.equal(feed(sb3)[0].delivery_state, 'uncertain')
+  // hard attempt evidence (provider id / provider response / http status) is refused even for a proven no-send; an unresolved attempt is relaxed
+  for (const hard of [{ provider_message_id: 'SMA' }, { provider_response_received_at: '2026-12-22T22:21:05Z' }, { http_status: 201 }]) {
+    const sbh = fake({ tables: { seller_communication_attempts: [{ queue_row_id: ROW_ID, provider_request_started_at: '2026-12-22T22:21:02Z', ...hard }] }, rpcs: releaseOk('not_sent') })
+    const rh = await releaseUnsentAgentText(sbh, { intentId: INTENT, reason: TEXTGRID_NO_SEND_REASON, row: noSidRow(), closeRow: true, confirmedNoSend: true })
+    assert.equal(rh.ok, false, JSON.stringify(hard)); assert.equal(released(sbh).length, 0)
+  }
+  const sbu = fake({ tables: { seller_communication_attempts: [{ queue_row_id: ROW_ID, provider_request_started_at: '2026-12-22T22:21:02Z' }] }, rpcs: releaseOk('not_sent') })
+  assert.equal((await releaseUnsentAgentText(sbu, { intentId: INTENT, reason: TEXTGRID_NO_SEND_REASON, row: noSidRow(), closeRow: true, confirmedNoSend: true })).ok, true)
   // the relaxation is narrow: a provider id, an in-flight row, a live claim or an operator review are still refused
   for (const over of [{ provider_message_id: 'SM1' }, { queue_status: 'processing' }, { is_locked: true }, { metadata: { lease_recovery: { operator_review_required: true } } }]) {
     const s4 = mk()
@@ -326,7 +356,7 @@ test('wiring: the receipt sweeper settles a no-SID uncertain row with the TextGr
   assert.equal(lists.length, 1); assert.equal(released(sb)[0].args.p_confirmed_no_send, true)
   const mig = read('../../../../supabase/migrations/PROPOSED_20261222140300_agent_text_release_confirmed_no_send.sql')
   assert.match(mig, /p_confirmed_no_send boolean\)/); assert.match(mig, /v_reason <> 'textgrid_confirmed_no_send'/)
-  assert.match(mig, /not coalesce\(p_confirmed_no_send, false\) and exists \(select 1 from public\.seller_communication_attempts/)
+  assert.match(mig, /case when coalesce\(p_confirmed_no_send, false\)\s+then \(nullif\(btrim\(coalesce\(a\.provider_message_id, ''\)\), ''\) is not null or a\.provider_response_received_at is not null or a\.http_status is not null\)/)
   assert.match(mig, /'PROVIDER_EVIDENCE'/); assert.match(mig, /'ROW_CLAIMED'/); assert.match(mig, /'OPERATOR_REVIEW_REQUIRED'/); assert.match(mig, /'NOT_AGENT_TEXT'/)
   assert.doesNotMatch(mig.replace(/--.*$/gm, ''), /\bdrop\s+(function|table|constraint)\b/i)
 })

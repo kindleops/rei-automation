@@ -59,22 +59,23 @@ export async function lookupTextgridMessageStatus(provider_message_sid, deps = {
 }
 
 /**
- * TextGrid message LIST (Twilio-compatible Messages.json) for one sender -> one recipient on a date range. Same credentials
- * and bearer scheme as lookupTextgridMessageStatus; read-only; never logs a number. Pages are capped: a capped / failed
- * read is { ok: false } or { truncated: true } and the caller must treat the result as UNKNOWN, never as "none".
+ * TextGrid message LIST (Twilio-compatible Messages.json) of the messages TO one recipient (optionally from one sender), newest first,
+ * with NO date filter (a message still queued at the carrier has no date_sent and a DateSent filter would hide it). Pages are read
+ * until one message older than `stop_before_ms` (by date_created) is reached, or the listing is exhausted; if the page cap is hit
+ * first the result is { truncated: true } and the caller must treat it as UNKNOWN. Same credentials / bearer scheme as the status
+ * lookup; read-only; never logs a number.
  * @returns {Promise<{ ok: boolean, messages?: object[], truncated?: boolean, reason?: string }>}
  */
-export async function listTextgridMessages({ from, to, date_from, date_to, max_pages = 3 } = {}, deps = {}) {
+export async function listTextgridMessages({ from = null, to, stop_before_ms = null, max_pages = 5 } = {}, deps = {}) {
   const f = clean(from), t = clean(to)
-  if (!f || !t) return { ok: false, reason: 'missing_from_or_to' }
+  if (!t) return { ok: false, reason: 'missing_to' }
   const { account_sid, auth_token, configured } = getCredentials()
   if (!configured) return { ok: false, reason: 'textgrid_credentials_missing', skipped: true }
   const doFetch = deps.fetch || fetch
   const token = Buffer.from(`${account_sid}:${auth_token}`, 'utf8').toString('base64')
   const base = 'https://api.textgrid.com'
-  const q = new URLSearchParams({ From: f, To: t, PageSize: '100' })
-  if (date_from) q.set('DateSent>', clean(date_from))
-  if (date_to) q.set('DateSent<', clean(date_to))
+  const q = new URLSearchParams({ To: t, PageSize: '100' })
+  if (f) q.set('From', f)
   let url = `${base}/2010-04-01/Accounts/${encodeURIComponent(account_sid)}/Messages.json?${q.toString()}`
   const messages = []
   try {
@@ -86,6 +87,8 @@ export async function listTextgridMessages({ from, to, date_from, date_to, max_p
       messages.push(...data.messages)
       const next = clean(data.next_page_uri)
       url = next ? (next.startsWith('http') ? next : `${base}${next}`) : null
+      // newest first: once a message older than the window start is on the page, everything after it is older still
+      if (url && stop_before_ms != null && data.messages.some((m) => { const c = Date.parse(clean(m.date_created)); return !Number.isNaN(c) && c < stop_before_ms })) url = null
     }
     return { ok: true, messages, truncated: Boolean(url) }
   } catch {

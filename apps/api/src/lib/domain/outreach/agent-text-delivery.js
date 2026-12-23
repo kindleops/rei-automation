@@ -123,9 +123,12 @@ export async function releaseUnsentAgentText(supabase, { intentId, reason, close
     }
     if (!(await isProvableAgentText(supabase, { intentId: id, row }))) return { ok: false, code: 'NOT_AGENT_TEXT', delivery_state: 'uncertain', allowance_released: false }
     let verdict
+    let loadedAttempts = []
     if (!row) verdict = classifyAgentTextDelivery({ row: null })
     else {
       const a = await loadAttempts(supabase, row.id)
+      loadedAttempts = a.attempts
+      if (confirmedNoSend && !a.attempts_readable) return { ok: false, code: 'NOT_DEFINITIVELY_UNSENT', delivery_state: 'uncertain', provider_attempted: false, reason: 'attempt_ledger_unreadable', allowance_released: false }
       verdict = classifyAgentTextDelivery({ row, ...a })
       const status = lower(row.queue_status)
       if (verdict.definitively_unsent && !TERMINAL_UNSENT.has(status) && !(closeRow && (WAITING.has(status) || REVIEW.has(status)))) verdict = { ...verdict, definitively_unsent: false, delivery_state: 'queued', reason: 'row_still_live' }
@@ -134,7 +137,8 @@ export async function releaseUnsentAgentText(supabase, { intentId, reason, close
       // TextGrid proved no message left: the attempt-ledger / ambiguity refusals are relaxed, nothing else (a provider id, an in-flight status, a live claim, an operator review all still refuse)
       const st = lower(row.queue_status)
       const m0 = obj(row.metadata)
-      const live = rowProviderEvidence(row).length || ['processing', 'sending', 'sent', 'delivered'].includes(st) || row.is_locked || obj(m0.lease_recovery).operator_review_required === true || WAITING.has(st) && !closeRow
+      const hardAttempt = loadedAttempts.some((x) => clean(x.provider_message_id) || x.provider_response_received_at || (x.http_status !== null && x.http_status !== undefined))
+      const live = hardAttempt || rowProviderEvidence(row).length || ['processing', 'sending', 'sent', 'delivered'].includes(st) || row.is_locked || obj(m0.lease_recovery).operator_review_required === true || WAITING.has(st) && !closeRow
       verdict = live ? verdict : { delivery_state: st === 'cancelled' || st === 'canceled' ? 'cancelled' : 'not_sent', provider_attempted: false, definitively_unsent: true, reason: TEXTGRID_NO_SEND_REASON, blockers: [] }
     }
     if (!verdict.definitively_unsent) return { ok: false, code: 'NOT_DEFINITIVELY_UNSENT', delivery_state: verdict.delivery_state, provider_attempted: verdict.provider_attempted, reason: verdict.reason, allowance_released: false }
@@ -253,8 +257,17 @@ export async function reconcileUncertainAgentText(supabase, { row, lookup = null
   return { delivery_state: state, provider_status: st || null, reconciled: state !== 'uncertain', provider_attempted: true }
 }
 
-const utcDay = (ms) => new Date(ms).toISOString().slice(0, 10)
+/** E.164: +<digits>; 10 digits -> +1 (NANP); 11 digits starting 1 -> +. Anything else is returned trimmed (compared as is). */
+export function toE164(v) {
+  const raw = clean(v)
+  const d = raw.replace(/[^0-9]/g, '')
+  if (raw.startsWith('+') && d.length >= 8) return `+${d}`
+  if (d.length === 10) return `+1${d}`
+  if (d.length === 11 && d.startsWith('1')) return `+${d}`
+  return raw
+}
 const bodyKey = (t) => normalizeDraft(t)
+const TERMINAL_PROVIDER_STATUSES = new Set(['delivered', 'undelivered', 'failed', 'canceled', 'cancelled', 'read'])
 
 /** When did the runner claim / start this row? (the §11 attempt start, the lock time, the processing start) */
 export function claimAnchorMs(row = {}, attempts = []) {
@@ -264,38 +277,48 @@ export function claimAnchorMs(row = {}, attempts = []) {
 }
 
 /**
- * NO-SID reconcile: list what TextGrid shows from the row's sender to its recipient in [claim - 2 min, claim + 30 min].
- *   exactly one outbound whose body matches this row's body  -> provider_accepted | delivered | failed, with that SID
- *   none, window closed, listing complete                     -> no_send_confirmed (the caller may release)
- *   several matches, window open, truncated or any API error  -> uncertain (unchanged)
+ * NO-SID reconcile: list EVERYTHING TextGrid shows to the row's recipient (no sender and no date filter: a message still queued at
+ * the carrier has no date_sent, and a sender swap must be visible), newest first until older than the window start. Membership is by
+ * date_created in [claim - 2 min, claim + 30 min].
+ *   exactly one outbound from OUR sender whose body matches   -> provider_accepted | delivered | failed, with that SID
+ *   none of any kind in the window, window closed, complete    -> no_send_confirmed (the caller may release)
+ *   anything else (several matches, an outbound from ANOTHER of our numbers, a non-terminal message, an unmatched outbound, window
+ *   open, truncated / failed / unreadable listing, no claim time or numbers) -> uncertain (unchanged)
  * `list(args)` defaults to the production TextGrid list. Never prints a number; never releases by itself.
  */
 export async function reconcileNoSidAgentText(supabase, { row, attempts = [], now = Date.now(), list = null } = {}) {
   const anchor = claimAnchorMs(row, attempts)
-  const from = clean(row?.from_phone_number), to = clean(row?.to_phone_number)
-  if (anchor == null || !from || !to) return { outcome: 'uncertain', delivery_state: 'uncertain', reconciled: false, reason: 'no_claim_time_or_numbers' }
+  const from = toE164(row?.from_phone_number), to = toE164(row?.to_phone_number)
+  const unk = (reason) => ({ outcome: 'uncertain', delivery_state: 'uncertain', reconciled: false, reason })
+  if (anchor == null || !clean(row?.from_phone_number) || !clean(row?.to_phone_number)) return unk('no_claim_time_or_numbers')
   const lo = anchor - NO_SID_WINDOW_BEFORE_MS, hi = anchor + NO_SID_WINDOW_AFTER_MS
   const lister = list || (async (a) => (await import('@/lib/domain/delivery/delivery-polling-fallback.js')).listTextgridMessages(a))
   let r
-  try { r = await lister({ from, to, date_from: utcDay(lo - 86400e3), date_to: utcDay(hi + 86400e3) }) } catch { r = { ok: false, reason: 'list_threw' } }
-  if (!r?.ok || r.truncated) return { outcome: 'uncertain', delivery_state: 'uncertain', reconciled: false, reason: r?.truncated ? 'provider_list_truncated' : clean(r?.reason) || 'provider_list_failed' }
-  const want = bodyKey(row.message_body || row.message_text)
+  try { r = await lister({ to, stop_before_ms: lo }) } catch { r = { ok: false, reason: 'list_threw' } }
+  if (!r?.ok || r.truncated) return unk(r?.truncated ? 'provider_list_truncated' : clean(r?.reason) || 'provider_list_failed')
   const inWindow = (r.messages || []).filter((m) => {
-    if (!/^outbound/i.test(clean(m.direction))) return false
-    const t = Date.parse(clean(m.date_sent || m.date_created))
+    const t = Date.parse(clean(m.date_created || m.date_sent))
     return !Number.isNaN(t) && t >= lo && t <= hi
   })
-  const matches = want ? inWindow.filter((m) => bodyKey(m.body) === want) : []
+  const unreadable = (r.messages || []).some((m) => Number.isNaN(Date.parse(clean(m.date_created || m.date_sent))))
+  if (unreadable) return unk('message_without_date')
+  const outbound = inWindow.filter((m) => /^outbound/i.test(clean(m.direction)))
+  const mine = outbound.filter((m) => toE164(m.from) === from)
+  const want = bodyKey(row.message_body || row.message_text)
+  const matches = want ? mine.filter((m) => bodyKey(m.body) === want) : []
   if (matches.length === 1) {
     const st = lower(matches[0].status)
     const state = st === 'delivered' ? 'delivered' : ['failed', 'undelivered', 'canceled', 'cancelled'].includes(st) ? 'failed' : 'provider_accepted'
     return { outcome: 'matched', delivery_state: state, provider_message_id: clean(matches[0].sid), provider_status: st || null, reconciled: true, provider_attempted: true }
   }
-  if (matches.length > 1) return { outcome: 'uncertain', delivery_state: 'uncertain', reconciled: false, reason: 'multiple_matching_messages' }
-  if (now <= hi) return { outcome: 'uncertain', delivery_state: 'uncertain', reconciled: false, reason: 'window_open' }
-  // an outbound in the window that does NOT match our body might be ours with the body altered in transit: never conclude no-send
-  if (inWindow.length) return { outcome: 'uncertain', delivery_state: 'uncertain', reconciled: false, reason: 'unmatched_outbound_in_window' }
-  if (!want) return { outcome: 'uncertain', delivery_state: 'uncertain', reconciled: false, reason: 'no_body_to_match' }
+  if (matches.length > 1) return unk('multiple_matching_messages')
+  if (now <= hi) return unk('window_open')
+  if (!want) return unk('no_body_to_match')
+  // anything else TextGrid shows to this recipient in the window (another of our numbers, a still-queued message, an unmatched body that
+  // may be ours altered in transit) means a send may have happened: never conclude no-send
+  if (outbound.some((m) => toE164(m.from) !== from)) return unk('other_sender_outbound_in_window')
+  if (outbound.some((m) => !TERMINAL_PROVIDER_STATUSES.has(lower(m.status)))) return unk('non_terminal_message_in_window')
+  if (outbound.length) return unk('unmatched_outbound_in_window')
   return { outcome: 'no_send_confirmed', delivery_state: 'not_sent', reconciled: true, provider_attempted: false, reason: TEXTGRID_NO_SEND_REASON }
 }
 

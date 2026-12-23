@@ -3,7 +3,7 @@
 -- claimed and the brake then held has attempt evidence but no SID; the TextGrid message list shows nothing left).
 -- Adds the 4-argument overload lc_agent_text_release_unsent(uuid, text, boolean, boolean). With p_confirmed_no_send = true
 -- (reason MUST be 'textgrid_confirmed_no_send'; the API verified TextGrid) ONLY the attempt-ledger and ambiguity refusals are
--- relaxed. Still refused: any provider id / sent_at / delivered_at, in-flight or sent status, a live claim, an operator-review
+-- relaxed (an attempt carrying a provider id, a provider response or an http status is STILL refused). Still refused: any provider id / sent_at / delivered_at, in-flight or sent status, a live claim, an operator-review
 -- row, a non-agent-text intent, a mid-flight executor, a changed row. The 3-argument writer is untouched. Additive; no DROP.
 -- Rollback: PROPOSED_20261222140300_agent_text_release_confirmed_no_send_rollback.sql
 -- ════════════════════════════════════════════════════════════════════════════
@@ -56,10 +56,14 @@ begin
        or v_md #>> '{provider_error,failure_class}' = 'provider_ambiguous_accept' or v_md ->> 'failure_bucket' = 'provider_no_sid') then
       return jsonb_build_object('ok', false, 'code', 'UNCERTAIN_DELIVERY', 'delivery_state', 'uncertain', 'provider_attempted', true, 'allowance_released', false);
     end if;
-    if not coalesce(p_confirmed_no_send, false) and exists (select 1 from public.seller_communication_attempts a
+    -- hard provider evidence on ANY attempt (a provider id, a provider response, an http status) is refused even for a TextGrid-proven no-send;
+    -- only unresolved / ambiguity-only attempts are relaxed
+    if exists (select 1 from public.seller_communication_attempts a
                 where a.queue_row_id = qr.id::text
-                  and not (a.completed_at is not null and coalesce(a.delivery_possibility, '') = 'definitely_not_sent'
-                           and nullif(btrim(coalesce(a.provider_message_id, '')), '') is null)) then
+                  and (case when coalesce(p_confirmed_no_send, false)
+                            then (nullif(btrim(coalesce(a.provider_message_id, '')), '') is not null or a.provider_response_received_at is not null or a.http_status is not null)
+                            else not (a.completed_at is not null and coalesce(a.delivery_possibility, '') = 'definitely_not_sent'
+                                      and nullif(btrim(coalesce(a.provider_message_id, '')), '') is null) end)) then
       return jsonb_build_object('ok', false, 'code', 'PROVIDER_ATTEMPT_EVIDENCE', 'delivery_state', 'uncertain', 'provider_attempted', true, 'allowance_released', false);
     end if;
     if not (v_status = any (v_terminal) or (p_close_row and v_status = any (v_closable))) then
