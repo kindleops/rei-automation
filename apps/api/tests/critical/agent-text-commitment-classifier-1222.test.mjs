@@ -41,6 +41,9 @@ const ALLOWED = [
   'Déjeme revisar los números y le aviso.',
   'Voy a revisar los números y le contacto.',
   'Gracias, le aviso pronto.',
+  "I'll run the numbers and let you know.",
+  'Let me run the numbers and follow up tomorrow.',
+  'Can you run the numbers on the rents and let me know?',
 ]
 const REFUSED = [
   // EN: a price, an offer, terms, a promise to pay / buy / close
@@ -67,6 +70,18 @@ const REFUSED = [
   'Le mando una oferta hoy.',
   'Pagamos todos los gastos de cierre.',
   'Le puedo dar el precio mañana.',
+  // process talk followed by a commitment (review 2026-12-22)
+  "I'll run the numbers and pay you 30k.",
+  "I'll run the numbers and pay you what you want.",
+  'We can run the numbers and pay cash.',
+  "I'll go over the numbers and wire you the money.",
+  "I'll run the numbers and cover it all.",
+  "Let me run the numbers, then I'm in at whatever you ask.",
+  "I'll run the numbers and we're good to buy.",
+  'Voy a revisar los numeros y pagarte lo que pidas.',
+  "I'll run the numbers and be at 250k.",
+  'Let me run the numbers and close this week.',
+  'Voy a revisar los números y cerramos la próxima semana.',
 ]
 
 const CI = normalizeCompanyIdentity({ name: 'Reivesti Home Buyers', human_review: false, persona_descriptor: null })
@@ -91,4 +106,9 @@ test('the full validator: the refused Tommy text no longer carries the commitmen
   const money = v("Let me run the numbers. I can pay $45,000 for it.")
   assert.equal(money.ok, false); assert.ok(money.reasons.some((x) => /^money:|^commitment:/.test(x)))
   assert.equal(v("I'll run the numbers and get back to you at $45,000.").ok, false)
+})
+
+test('the sentence classifier itself (not only the money rules) refuses process talk followed by a commitment; pure process talk and questions stay allowed', () => {
+  for (const t of REFUSED.slice(REFUSED.indexOf("I'll run the numbers and pay you 30k."))) assert.ok(offerTermsSentences(t).length > 0, `classifier must refuse: ${t}`)
+  for (const t of ["I'll run the numbers and let you know.", "Let me run the numbers on it and I'll get back to you.", 'Let me run the numbers and follow up tomorrow.', 'Can you run the numbers on the rents and let me know?', 'Do you want me to run the numbers and pay you what you ask?']) assert.deepEqual(offerTermsSentences(t), [], t)
 })

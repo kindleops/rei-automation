@@ -82,9 +82,15 @@ const PROCESS_NUMBERS_PHRASES = [
 ]
 // a PROMISE to buy / pay / close (a statement, first person, future or modal): a commitment even with no figure ("I'll pay what you are asking")
 const PAY_PROMISE_RE = /\b(?:I|we)(?:'ll|\s+will|\s+can|\s+could|\s+would|'d|\s+are\s+going\s+to|'re\s+going\s+to)\s+(?:definitely\s+|gladly\s+)?(?:pay|buy|purchase|take\s+(?:it|the\s+house|the\s+property))\b|(?:voy\s+a|vamos\s+a|puedo|podemos|podr[ií]amos)\s+(?:pagar|comprar)\b|(?:^|[^\p{L}])(?:pagar[eé]|comprar[eé]|pagaremos|compraremos)(?![\p{L}])/iu
+// After the process-talk carve-out, a commitment verb or figure ANYWHERE in the statement keeps the sentence refused ("I'll run the
+// numbers and pay you 30k", "...and wire you the money", "...then I'm in at whatever you ask", "...be at 250k"). Applied only to a
+// sentence the carve-out actually changed, so ordinary statements elsewhere are untouched. Only pure process talk ("get back to
+// you", "let you know", "follow up") survives.
+const COMMIT_ANYWHERE_RE = /\b(?:pay(?:ing)?|buy(?:ing)?|purchas(?:e|es|ing)|wire|wiring|close|closing|cover|take\s+(?:it|the\s+(?:house|property|deal))|good\s+to\s+buy|whatever\s+you\s+(?:ask|want|say|need)|(?:I'?m|I\s+am|we'?re|we\s+are)\s+in(?:\s+(?:at|for|on|if|whatever)\b|\s*[.!,]|\s*$)|(?:be|at|for)\s+\$?\s?[0-9])|\$\s?[0-9]|\b[0-9]{2,3}\s?k\b|\b[0-9]{1,3}(?:,[0-9]{3})+\b|(?:^|[^\p{L}])(?:pag(?:ar|ue|o|aremos|aré|are)\p{L}*|compr(?:ar|o|aré|are|aremos)\p{L}*|cerr(?:ar|aré|are|amos)\p{L}*|me\s+quedo\s+con|lo\s+que\s+(?:pidas|pida|quiera|quieras))(?![\p{L}])/iu
 const isOfferTermsSentence = (sentence) => {
   const asked = REQUEST_RE.test(sentence) ? QUALIFICATION_PHRASES.reduce((x, re) => x.replace(re, ' '), sentence) : sentence
   const scoped = PROCESS_NUMBERS_PHRASES.reduce((x, re) => x.replace(re, ' '), asked)
+  if (scoped !== asked && !/\?\s*$/.test(sentence) && COMMIT_ANYWHERE_RE.test(sentence)) return true
   if (PAY_PROMISE_RE.test(sentence) && !/\?\s*$/.test(sentence)) return true
   const en = OFFER_TERMS_RE.test(scoped)
   const es = OFFER_TERMS_ES_RE.test(scoped)
