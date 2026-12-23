@@ -86,25 +86,27 @@ const PAY_PROMISE_RE = /\b(?:I|we)(?:'ll|\s+will|\s+can|\s+could|\s+would|'d|\s+
 // numbers and pay you 30k", "...and wire you the money", "...then I'm in at whatever you ask", "...be at 250k"). Applied only to a
 // sentence the carve-out actually changed, so ordinary statements elsewhere are untouched. Only pure process talk ("get back to
 // you", "let you know", "follow up") survives.
-// "be at / at / for <number>": a PRICE unless it is a clock time or a duration. A figure unit (k, hundred, thousand, grand, mil,
-// million, mill) or a $ / comma-grouped amount is ALWAYS a figure ("be at 250k", "at $30,000", "be at 9 hundred", "at 10 grand").
-// A time / duration marker (':mm', am / pm, o'clock, a minute / hour / day word) exempts it ("at 3:30", "at 3 pm", "for 20 minutes").
-// A BARE number is exempt only as "at N" (N <= 12) in a sentence that schedules a contact (call, text, email, message, reach, ping,
-// talk, meet, get back, follow up, see you); "be at 10", "do it for 9", "for 12" are figures.
+// STRUCTURAL figure rule for a sentence the process-talk carve-out changed: strip ONLY the exempt time / duration phrases (N:MM,
+// N am / pm, N o'clock, N minutes / hours / days / weeks, ES "a las N", and ONE "at N" with N <= 12 when the sentence schedules a
+// contact: call, text, email, message, reach, ping, talk, meet, get back, follow up, see you), then refuse if ANY digit or magnitude
+// word (hundred, thousand, grand, mil, million, mill, k) remains anywhere ("text you at 9 with our 9", "talk to you at 11 about 9
+// hundred", "te llamo a las 10 con 9", "be at 10", "do it for 9", "be at 250k").
 const SCHEDULING_RE = /\b(?:call|text|email|e-mail|message|reach|ping|talk|meet|get\s+back|follow\s+up|see\s+you)\b/i
+const EXEMPT_TIME_RES = [
+  /\b[0-9]{1,2}:[0-9]{2}\b(?:\s*(?:am|pm|a\.m\.|p\.m\.))?/gi,
+  /\b[0-9]{1,2}\s*(?:am|pm|a\.m\.|p\.m\.)(?![\p{L}])/giu,
+  /\b[0-9]{1,2}\s*o'?clock\b/gi,
+  /\b[0-9]{1,3}\s*(?:minutes?|mins?|hours?|hrs?|days?|weeks?|minutos?|horas?|d[ií]as?|semanas?)(?![\p{L}])/giu,
+  /(?:^|[^\p{L}])a\s+las?\s+[0-9]{1,2}(?::[0-9]{2})?(?![0-9])/giu,
+]
 function figureAfterPreposition(sentence) {
-  const re = /\b(be\s+)?(at|for)\s+(\$\s?)?([0-9][0-9,]*(?::[0-9]{2})?)\s*(k\b|hundred\b|thousand\b|grand\b|mil\b|million\b|mill\b|am\b|pm\b|a\.m\.|p\.m\.|o'?clock\b|(?:minutes?|mins?|hours?|hrs?|days?|weeks?)\b)?/gi
-  let m
-  while ((m = re.exec(sentence))) {
-    const [, be, prep, dollar, num, unitRaw] = m
-    const unit = String(unitRaw || '').toLowerCase()
-    if (dollar || /^(?:k|hundred|thousand|grand|mil|million|mill)$/.test(unit)) return true
-    if (num.includes(',') && !num.includes(':')) return true
-    if (num.includes(':') || unit) continue            // a clock time, am / pm, o'clock or a duration
-    if (!be && prep.toLowerCase() === 'at' && Number(num) <= 12 && SCHEDULING_RE.test(sentence)) continue
-    return true
+  let rest = String(sentence)
+  for (const re of EXEMPT_TIME_RES) rest = rest.replace(re, ' ')
+  if (SCHEDULING_RE.test(rest)) {
+    let used = false
+    rest = rest.replace(/(\bbe\s+)?\bat\s+([0-9]{1,2})(?![0-9,:])(?!\s?k\b)/gi, (all, be, n) => (!used && !be && Number(n) <= 12 ? ((used = true), ' ') : all))
   }
-  return false
+  return /[0-9]/.test(rest) || /\b(?:hundred|thousand|grand|mil|million|mill)\b/i.test(rest)
 }
 const COMMIT_ANYWHERE_RE = /\b(?:pay(?:ing)?|buy(?:ing)?|purchas(?:e|es|ing)|wire|wiring|close|closing|cover|take\s+(?:it|the\s+(?:house|property|deal))|good\s+to\s+buy|whatever\s+you\s+(?:ask|want|say|need)|(?:I'?m|I\s+am|we'?re|we\s+are)\s+in(?:\s+(?:at|for|on|if|whatever)\b|\s*[.!,]|\s*$))|\$\s?[0-9]|\b[0-9]{2,3}\s?k\b|\b[0-9]{1,3}(?:,[0-9]{3})+\b|(?:^|[^\p{L}])(?:pag(?:ar|ue|o|aremos|aré|are)\p{L}*|compr(?:ar|o|aré|are|aremos)\p{L}*|cerr(?:ar|aré|are|amos)\p{L}*|me\s+quedo\s+con|lo\s+que\s+(?:pidas|pida|quiera|quieras))(?![\p{L}])/iu
 const isOfferTermsSentence = (sentence) => {

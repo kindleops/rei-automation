@@ -93,6 +93,9 @@ const REFUSED = [
   "I'll run the numbers and we'd be at 9 hundred.",
   "I'll run the numbers and we'd be at 10 grand.",
   "I'll run the numbers and be at 10 thousand.",
+  "I'll run the numbers and text you at 9 with our 9.",
+  "I'll run the numbers and talk to you at 11 about 9 hundred.",
+  'Voy a revisar los números y te llamo a las 10 con 9.',
   "I'll run the numbers and we'll be at 30.",
   "I'll run the numbers and come in at 250k.",
   'Let me run the numbers and close this week.',
@@ -126,4 +129,9 @@ test('the full validator: the refused Tommy text no longer carries the commitmen
 test('the sentence classifier itself (not only the money rules) refuses process talk followed by a commitment; pure process talk and questions stay allowed', () => {
   for (const t of REFUSED.slice(REFUSED.indexOf("I'll run the numbers and pay you 30k."))) assert.ok(offerTermsSentences(t).length > 0, `classifier must refuse: ${t}`)
   for (const t of ["I'll run the numbers and let you know.", "Let me run the numbers on it and I'll get back to you.", 'Let me run the numbers and follow up tomorrow.', 'Can you run the numbers on the rents and let me know?', 'Do you want me to run the numbers and pay you what you ask?']) assert.deepEqual(offerTermsSentences(t), [], t)
+})
+
+test('structural figure rule: only exempt time / duration phrases are stripped; any other digit or magnitude word refuses', () => {
+  for (const t of ["I'll run the numbers and text you at 9 with our 9.", "I'll run the numbers and talk to you at 11 about 9 hundred.", 'Voy a revisar los números y te llamo a las 10 con 9.', "I'll run the numbers and call you at 3 pm with 250k."]) assert.ok(offerTermsSentences(t).length > 0, t)
+  for (const t of ["I'll run the numbers and call you at 10.", "I'll run the numbers and call you at 3 pm.", 'Voy a revisar los números y te llamo a las 10.', "I'll run the numbers and call you at 3:30 for 20 minutes."]) assert.deepEqual(offerTermsSentences(t), [], t)
 })
