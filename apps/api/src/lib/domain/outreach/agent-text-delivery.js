@@ -21,6 +21,10 @@ export const AGENT_TEXT_DELIVERY_STATES = Object.freeze(['not_sent', 'queued', '
 export const BRAKE_RECOVERY_REASON = 'send_brake_cleared'
 /** A recovery intent's queue priority: below a fresh reply (5; the runner sends higher first), never above. */
 export const RECOVERY_SEND_PRIORITY = 3
+/** The only reason code the release writer accepts together with a TextGrid-proven no-send. */
+export const TEXTGRID_NO_SEND_REASON = 'textgrid_confirmed_no_send'
+export const NO_SID_WINDOW_BEFORE_MS = 2 * 60_000
+export const NO_SID_WINDOW_AFTER_MS = 30 * 60_000
 
 const clean = (v) => String(v ?? '').trim()
 const lower = (v) => clean(v).toLowerCase()
@@ -106,7 +110,8 @@ export async function publishAgentTextDelivery(supabase, { intentId, state, row 
  * FRESH, classifies, and only then calls the DB writer (which re-checks every fact and refuses on any evidence).
  * `closeRow` (brake recovery only) lets the writer close a held/paused row as cancelled; otherwise a live row is refused.
  */
-export async function releaseUnsentAgentText(supabase, { intentId, reason, closeRow = false, row: given = null, publish = true } = {}) {
+export async function releaseUnsentAgentText(supabase, { intentId, reason, closeRow = false, row: given = null, publish = true, confirmedNoSend = false } = {}) {
+  if (confirmedNoSend && clean(reason) !== TEXTGRID_NO_SEND_REASON) return { ok: false, code: 'INVALID_INPUT', allowance_released: false }
   const id = clean(intentId)
   if (!id || !clean(reason)) return { ok: false, code: 'INVALID_INPUT', allowance_released: false }
   let row = given
@@ -125,8 +130,17 @@ export async function releaseUnsentAgentText(supabase, { intentId, reason, close
       const status = lower(row.queue_status)
       if (verdict.definitively_unsent && !TERMINAL_UNSENT.has(status) && !(closeRow && (WAITING.has(status) || REVIEW.has(status)))) verdict = { ...verdict, definitively_unsent: false, delivery_state: 'queued', reason: 'row_still_live' }
     }
+    if (confirmedNoSend && row) {
+      // TextGrid proved no message left: the attempt-ledger / ambiguity refusals are relaxed, nothing else (a provider id, an in-flight status, a live claim, an operator review all still refuse)
+      const st = lower(row.queue_status)
+      const m0 = obj(row.metadata)
+      const live = rowProviderEvidence(row).length || ['processing', 'sending', 'sent', 'delivered'].includes(st) || row.is_locked || obj(m0.lease_recovery).operator_review_required === true || WAITING.has(st) && !closeRow
+      verdict = live ? verdict : { delivery_state: st === 'cancelled' || st === 'canceled' ? 'cancelled' : 'not_sent', provider_attempted: false, definitively_unsent: true, reason: TEXTGRID_NO_SEND_REASON, blockers: [] }
+    }
     if (!verdict.definitively_unsent) return { ok: false, code: 'NOT_DEFINITIVELY_UNSENT', delivery_state: verdict.delivery_state, provider_attempted: verdict.provider_attempted, reason: verdict.reason, allowance_released: false }
-    const r = await supabase.rpc('lc_agent_text_release_unsent', { p_intent_id: id, p_reason: clean(reason), p_close_row: Boolean(closeRow) })
+    const r = confirmedNoSend
+      ? await supabase.rpc('lc_agent_text_release_unsent', { p_intent_id: id, p_reason: clean(reason), p_close_row: Boolean(closeRow), p_confirmed_no_send: true })
+      : await supabase.rpc('lc_agent_text_release_unsent', { p_intent_id: id, p_reason: clean(reason), p_close_row: Boolean(closeRow) })
     if (r?.error || r?.data?.ok !== true) return { ok: false, code: r?.data?.code || 'RELEASE_FAILED', delivery_state: r?.data?.delivery_state || 'uncertain', provider_attempted: Boolean(r?.data?.provider_attempted), allowance_released: false }
     const recoverable = clean(reason).startsWith('send_brake')
     if (publish) await publishAgentTextDelivery(supabase, { intentId: id, state: r.data.delivery_state, row, reason, allowanceReleased: true, recoverable })
@@ -237,4 +251,93 @@ export async function reconcileUncertainAgentText(supabase, { row, lookup = null
   const st = lower(r.status)
   const state = st === 'delivered' ? 'delivered' : ['failed', 'undelivered', 'canceled', 'cancelled'].includes(st) ? 'failed' : ['queued', 'accepted', 'sending', 'sent', 'receiving', 'received'].includes(st) ? 'provider_accepted' : 'uncertain'
   return { delivery_state: state, provider_status: st || null, reconciled: state !== 'uncertain', provider_attempted: true }
+}
+
+const utcDay = (ms) => new Date(ms).toISOString().slice(0, 10)
+const bodyKey = (t) => normalizeDraft(t)
+
+/** When did the runner claim / start this row? (the §11 attempt start, the lock time, the processing start) */
+export function claimAnchorMs(row = {}, attempts = []) {
+  const c = [...(attempts || []).map((a) => a.provider_request_started_at), row.locked_at, obj(row.metadata).processing_started_at]
+    .map((x) => Date.parse(clean(x))).filter((n) => !Number.isNaN(n))
+  return c.length ? Math.min(...c) : null
+}
+
+/**
+ * NO-SID reconcile: list what TextGrid shows from the row's sender to its recipient in [claim - 2 min, claim + 30 min].
+ *   exactly one outbound whose body matches this row's body  -> provider_accepted | delivered | failed, with that SID
+ *   none, window closed, listing complete                     -> no_send_confirmed (the caller may release)
+ *   several matches, window open, truncated or any API error  -> uncertain (unchanged)
+ * `list(args)` defaults to the production TextGrid list. Never prints a number; never releases by itself.
+ */
+export async function reconcileNoSidAgentText(supabase, { row, attempts = [], now = Date.now(), list = null } = {}) {
+  const anchor = claimAnchorMs(row, attempts)
+  const from = clean(row?.from_phone_number), to = clean(row?.to_phone_number)
+  if (anchor == null || !from || !to) return { outcome: 'uncertain', delivery_state: 'uncertain', reconciled: false, reason: 'no_claim_time_or_numbers' }
+  const lo = anchor - NO_SID_WINDOW_BEFORE_MS, hi = anchor + NO_SID_WINDOW_AFTER_MS
+  const lister = list || (async (a) => (await import('@/lib/domain/delivery/delivery-polling-fallback.js')).listTextgridMessages(a))
+  let r
+  try { r = await lister({ from, to, date_from: utcDay(lo - 86400e3), date_to: utcDay(hi + 86400e3) }) } catch { r = { ok: false, reason: 'list_threw' } }
+  if (!r?.ok || r.truncated) return { outcome: 'uncertain', delivery_state: 'uncertain', reconciled: false, reason: r?.truncated ? 'provider_list_truncated' : clean(r?.reason) || 'provider_list_failed' }
+  const want = bodyKey(row.message_body || row.message_text)
+  const inWindow = (r.messages || []).filter((m) => {
+    if (!/^outbound/i.test(clean(m.direction))) return false
+    const t = Date.parse(clean(m.date_sent || m.date_created))
+    return !Number.isNaN(t) && t >= lo && t <= hi
+  })
+  const matches = want ? inWindow.filter((m) => bodyKey(m.body) === want) : []
+  if (matches.length === 1) {
+    const st = lower(matches[0].status)
+    const state = st === 'delivered' ? 'delivered' : ['failed', 'undelivered', 'canceled', 'cancelled'].includes(st) ? 'failed' : 'provider_accepted'
+    return { outcome: 'matched', delivery_state: state, provider_message_id: clean(matches[0].sid), provider_status: st || null, reconciled: true, provider_attempted: true }
+  }
+  if (matches.length > 1) return { outcome: 'uncertain', delivery_state: 'uncertain', reconciled: false, reason: 'multiple_matching_messages' }
+  if (now <= hi) return { outcome: 'uncertain', delivery_state: 'uncertain', reconciled: false, reason: 'window_open' }
+  // an outbound in the window that does NOT match our body might be ours with the body altered in transit: never conclude no-send
+  if (inWindow.length) return { outcome: 'uncertain', delivery_state: 'uncertain', reconciled: false, reason: 'unmatched_outbound_in_window' }
+  if (!want) return { outcome: 'uncertain', delivery_state: 'uncertain', reconciled: false, reason: 'no_body_to_match' }
+  return { outcome: 'no_send_confirmed', delivery_state: 'not_sent', reconciled: true, provider_attempted: false, reason: TEXTGRID_NO_SEND_REASON }
+}
+
+/**
+ * Settle ONE uncertain agent-text row with TextGrid. SID -> status lookup; no SID -> the list reconcile. Publishes the result;
+ * the ONLY release is a proven no-send (reason textgrid_confirmed_no_send, through the writer). A matched SID is recorded on the
+ * feed (the allowance stays consumed).
+ */
+export async function settleUncertainAgentText(supabase, { row, lookup = null, list = null, now = Date.now() } = {}) {
+  const id = intentIdOfRow(row)
+  if (!id) return { delivery_state: 'uncertain', reconciled: false, reason: 'no_intent' }
+  if (rowProviderEvidence(row).length) {
+    const rec = await reconcileUncertainAgentText(supabase, { row, lookup })
+    await publishAgentTextDelivery(supabase, { intentId: id, state: rec.delivery_state, row, reason: rec.reconciled ? `textgrid_${rec.provider_status || 'checked'}` : rec.reason, providerAttempted: true })
+    return rec
+  }
+  const ev = await loadQueueRowAttemptEvidence(supabase, [String(row.id)])
+  const rec = await reconcileNoSidAgentText(supabase, { row, attempts: ev.ok ? ev.byRow.get(String(row.id)) || [] : [], now, list })
+  if (rec.outcome === 'no_send_confirmed') {
+    const rel = await releaseUnsentAgentText(supabase, { intentId: id, reason: TEXTGRID_NO_SEND_REASON, row, closeRow: true, confirmedNoSend: true })
+    return { ...rec, released: rel.ok === true, release_code: rel.ok ? null : rel.code }
+  }
+  await publishAgentTextDelivery(supabase, { intentId: id, state: rec.delivery_state, row: rec.provider_message_id ? { ...row, provider_message_id: rec.provider_message_id } : row, reason: rec.reconciled ? `textgrid_${rec.provider_status || 'matched'}` : rec.reason, providerAttempted: true })
+  return rec
+}
+
+/** The sweeper's pass: every agent-text row whose delivery is `uncertain` (attempt evidence, no definitive outcome). Bounded. */
+export async function sweepUncertainAgentTextRows(supabase, { limit = 25, lookup = null, list = null, now = Date.now() } = {}) {
+  const out = { scanned: 0, settled: [] }
+  try {
+    const r = await supabase.from('send_queue').select('*').eq('message_type', 'agent_text').eq('message_origin', 'ai_generated').in('queue_status', ['paused_operator_review', 'held', 'failed', 'failed_transport', 'cancelled', 'expired', 'processing']).limit(limit)
+    if (r?.error) return { ...out, skipped: 'queue_unreadable' }
+    for (const row of r.data || []) {
+      if (!isAgentTextRow(row)) continue
+      const ev = await loadQueueRowAttemptEvidence(supabase, [String(row.id)])
+      const c = classifyAgentTextDelivery({ row, attempts: ev.ok ? ev.byRow.get(String(row.id)) || [] : [], attempts_readable: ev.ok })
+      const sidNoOutcome = rowProviderEvidence(row).length > 0 && ['provider_accepted', 'failed'].includes(c.delivery_state)  // a SID the carrier has not finalized: ask TextGrid
+      if (!(c.delivery_state === 'uncertain' || sidNoOutcome) || c.reason === 'row_claimed' || c.reason === 'operator_review_required') continue
+      out.scanned += 1
+      const s = await settleUncertainAgentText(supabase, { row, lookup, list, now })
+      out.settled.push({ intent_id: intentIdOfRow(row), delivery_state: s.delivery_state, outcome: s.outcome || null, released: s.released === true })
+    }
+  } catch { out.skipped = 'sweep_threw' }
+  return out
 }

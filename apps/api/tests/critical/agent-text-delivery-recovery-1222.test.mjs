@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { createGatewayExecution } from '../../src/lib/ai/action-gateway-execution.js'
 import {
   classifyAgentTextDelivery, releaseUnsentAgentText, healStaleInboundAllowance, recoveryTextVerdict, supersededDraftHashes,
-  recoverBrakeHeldAgentTextRows, reconcileUncertainAgentText, publishAgentTextDelivery, AGENT_TEXT_DELIVERY_STATES, RECOVERY_SEND_PRIORITY,
+  recoverBrakeHeldAgentTextRows, reconcileUncertainAgentText, reconcileNoSidAgentText, settleUncertainAgentText, TEXTGRID_NO_SEND_REASON, publishAgentTextDelivery, AGENT_TEXT_DELIVERY_STATES, RECOVERY_SEND_PRIORITY,
 } from '../../src/lib/domain/outreach/agent-text-delivery.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -239,7 +239,7 @@ test('wiring: the receipt sweeper checks an uncertain row with a SID against Tex
   await ex.reconcileReceipts({})
   assert.deepEqual(looked, ['SMX'])
   const states = feed(sb).map((p) => [p.intent_id, p.delivery_state])
-  assert.deepEqual(states.sort(), [[INTENT, 'delivered'], [OTHER, 'uncertain']].sort())
+  assert.deepEqual(states.sort(), [[INTENT, 'delivered'], [OTHER, 'uncertain']].sort())  // no claim time / numbers: the SID-less row stays uncertain
   assert.equal(released(sb).length, 0)
 })
 
@@ -261,4 +261,72 @@ test('migration privileges: trigger is SECURITY DEFINER, service_role reads but 
   assert.doesNotMatch(sql, /revoke all on public\.ai_generated_message_supersessions from [^;]*service_role/)
   const v = read('../../../../supabase/migrations/PROPOSED_20261222140200_agent_text_delivery_recovery_verify.sql')
   assert.match(v, /set local role service_role/); assert.match(v, /rollback;\s*$/); assert.doesNotMatch(v.replace(/--.*$/gm, ''), /\bcommit\b/i)
+})
+
+// ---- no-SID reconcile (TextGrid message list) ----
+const T0 = Date.parse('2026-12-22T22:21:00Z')
+const BODY = 'Hi Derrick, thanks for the reply. What price are you hoping for?'
+const noSidRow = (over = {}) => row({ queue_status: 'paused_operator_review', from_phone_number: '+15550001111', to_phone_number: '+15550002222', message_body: BODY, locked_at: '2026-12-22T22:21:00Z', ...over })
+const msg = (over = {}) => ({ sid: 'SMLIST1', direction: 'outbound-api', body: BODY, status: 'delivered', date_sent: 'Tue, 22 Dec 2026 22:21:30 +0000', ...over })
+const list = (messages, extra = {}) => async () => ({ ok: true, messages, ...extra })
+const CLOSED = T0 + 31 * 60_000, OPEN = T0 + 10 * 60_000
+
+test('no-SID reconcile: exactly one matching outbound -> its SID and status; the allowance is not released', async () => {
+  const r = await reconcileNoSidAgentText(null, { row: noSidRow(), now: CLOSED, list: list([msg()]) })
+  assert.equal(r.outcome, 'matched'); assert.equal(r.delivery_state, 'delivered'); assert.equal(r.provider_message_id, 'SMLIST1')
+  assert.equal((await reconcileNoSidAgentText(null, { row: noSidRow(), now: CLOSED, list: list([msg({ status: 'sent', body: BODY.toUpperCase() })]) })).delivery_state, 'provider_accepted')
+  assert.equal((await reconcileNoSidAgentText(null, { row: noSidRow(), now: CLOSED, list: list([msg({ status: 'undelivered' })]) })).delivery_state, 'failed')
+})
+test('no-SID reconcile: none found + window closed + complete listing = proven no-send; everything else stays uncertain', async () => {
+  const run = (o) => reconcileNoSidAgentText(null, { row: noSidRow(), ...o })
+  assert.equal((await run({ now: CLOSED, list: list([]) })).outcome, 'no_send_confirmed')
+  assert.equal((await run({ now: CLOSED, list: list([msg({ date_sent: 'Tue, 22 Dec 2026 20:00:00 +0000' })]) })).outcome, 'no_send_confirmed') // outside the window
+  assert.equal((await run({ now: CLOSED, list: list([msg({ direction: 'inbound' })]) })).outcome, 'no_send_confirmed')
+  for (const [name, o] of [
+    ['window open', { now: OPEN, list: list([]) }],
+    ['api error', { now: CLOSED, list: async () => ({ ok: false, reason: 'provider_list_failed' }) }],
+    ['threw', { now: CLOSED, list: async () => { throw new Error('x') } }],
+    ['truncated listing', { now: CLOSED, list: list([], { truncated: true }) }],
+    ['two matches', { now: CLOSED, list: list([msg(), msg({ sid: 'SMLIST2' })]) }],
+    ['a different outbound in the window (body may have been altered)', { now: CLOSED, list: list([msg({ body: 'something else entirely' })]) }],
+  ]) { const r = await run(o); assert.equal(r.outcome, 'uncertain', name); assert.equal(r.delivery_state, 'uncertain', name) }
+  assert.equal((await reconcileNoSidAgentText(null, { row: noSidRow({ locked_at: null }), now: CLOSED, list: list([]) })).outcome, 'uncertain') // no claim time
+  assert.equal((await reconcileNoSidAgentText(null, { row: noSidRow({ to_phone_number: null }), now: CLOSED, list: list([]) })).outcome, 'uncertain')
+})
+test('no-SID settle: a proven no-send releases through the writer with reason textgrid_confirmed_no_send (attempt evidence relaxed); a match never releases; numbers never reach the feed', async () => {
+  const attempts = [{ queue_row_id: ROW_ID, provider_request_started_at: '2026-12-22T22:21:02Z' }]
+  const mk = () => fake({ tables: { seller_communication_attempts: attempts }, rpcs: releaseOk('not_sent') })
+  const sb = mk()
+  const out = await settleUncertainAgentText(sb, { row: noSidRow(), now: CLOSED, list: list([]) })
+  assert.equal(out.outcome, 'no_send_confirmed'); assert.equal(out.released, true)
+  const [call] = released(sb); assert.equal(call.args.p_reason, TEXTGRID_NO_SEND_REASON); assert.equal(call.args.p_confirmed_no_send, true); assert.equal(call.args.p_close_row, true)
+  assert.ok(!/\+1555/.test(JSON.stringify(feed(sb))))
+  const sb2 = mk()
+  const m = await settleUncertainAgentText(sb2, { row: noSidRow(), now: CLOSED, list: list([msg()]) })
+  assert.equal(m.outcome, 'matched'); assert.equal(released(sb2).length, 0); assert.equal(feed(sb2)[0].delivery_state, 'delivered')
+  const sb3 = mk()
+  await settleUncertainAgentText(sb3, { row: noSidRow(), now: CLOSED, list: async () => ({ ok: false, reason: 'provider_list_failed' }) })
+  assert.equal(released(sb3).length, 0); assert.equal(feed(sb3)[0].delivery_state, 'uncertain')
+  // the relaxation is narrow: a provider id, an in-flight row, a live claim or an operator review are still refused
+  for (const over of [{ provider_message_id: 'SM1' }, { queue_status: 'processing' }, { is_locked: true }, { metadata: { lease_recovery: { operator_review_required: true } } }]) {
+    const s4 = mk()
+    const r = await releaseUnsentAgentText(s4, { intentId: INTENT, reason: TEXTGRID_NO_SEND_REASON, row: noSidRow(over), closeRow: true, confirmedNoSend: true })
+    assert.equal(r.ok, false); assert.equal(released(s4).length, 0)
+  }
+  // the reason is pinned
+  assert.equal((await releaseUnsentAgentText(mk(), { intentId: INTENT, reason: 'other', row: noSidRow(), closeRow: true, confirmedNoSend: true })).ok, false)
+})
+test('wiring: the receipt sweeper settles a no-SID uncertain row with the TextGrid list (proven no-send releases); migration part 3 is additive and narrow', async () => {
+  const attempts = [{ queue_row_id: ROW_ID, provider_request_started_at: '2026-12-22T22:21:02Z' }]
+  const lists = []
+  const sb = fake({ tables: { send_queue: [noSidRow({ message_origin: 'ai_generated' })], seller_communication_attempts: attempts }, rpcs: { ...releaseOk('not_sent'), lc_seller_action_open_receipts: () => ({ data: [], error: null }) } })
+  const ex = createGatewayExecution({ supabase: sb, textgridList: async (a) => { lists.push(Object.keys(a).sort().join()); return { ok: true, messages: [] } } })
+  const realNow = Date.now; Date.now = () => CLOSED
+  try { const out = await ex.reconcileReceipts({}); assert.equal(out.uncertain.settled[0].released, true) } finally { Date.now = realNow }
+  assert.equal(lists.length, 1); assert.equal(released(sb)[0].args.p_confirmed_no_send, true)
+  const mig = read('../../../../supabase/migrations/PROPOSED_20261222140300_agent_text_release_confirmed_no_send.sql')
+  assert.match(mig, /p_confirmed_no_send boolean\)/); assert.match(mig, /v_reason <> 'textgrid_confirmed_no_send'/)
+  assert.match(mig, /not coalesce\(p_confirmed_no_send, false\) and exists \(select 1 from public\.seller_communication_attempts/)
+  assert.match(mig, /'PROVIDER_EVIDENCE'/); assert.match(mig, /'ROW_CLAIMED'/); assert.match(mig, /'OPERATOR_REVIEW_REQUIRED'/); assert.match(mig, /'NOT_AGENT_TEXT'/)
+  assert.doesNotMatch(mig.replace(/--.*$/gm, ''), /\bdrop\s+(function|table|constraint)\b/i)
 })

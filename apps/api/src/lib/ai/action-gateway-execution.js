@@ -28,7 +28,7 @@
 import { runtimeGate } from '@/lib/agent/runtime/runtime-service.js'
 import { getSystemValueFresh } from '@/lib/system-control.js'
 import { isStopRequest } from '@/lib/domain/conversation-ai/stop-request.js'
-import { reconcileUncertainAgentText, healStaleInboundAllowance, releaseUnsentAgentText, publishAgentTextDelivery, supersededDraftHashes, recoveryTextVerdict } from '@/lib/domain/outreach/agent-text-delivery.js'
+import { reconcileUncertainAgentText, sweepUncertainAgentTextRows, healStaleInboundAllowance, releaseUnsentAgentText, publishAgentTextDelivery, supersededDraftHashes, recoveryTextVerdict } from '@/lib/domain/outreach/agent-text-delivery.js'
 
 export const ACTION_EXECUTION_VERSION = 'lc.action-gateway-execution.v1'
 export const ACTION_GATEWAY_EXECUTE_KIND = 'action_gateway.execute'
@@ -58,7 +58,7 @@ async function rows(q) { const r = await q; if (r?.error) throw Object.assign(ne
  * @param {{ supabase: object, env?: object, provider?: object, trackerFor?: Function, r3deps?: object, readSwitch?: Function,
  *           now?: () => number, offerSendDeps?: object }} o
  */
-export function createGatewayExecution({ supabase, env = process.env, textgridLookup = null, provider = null, trackerFor = null, r3deps = {}, readSwitch = null, now = () => Date.now(), offerSendDeps = {}, agentMessageDeps = {},
+export function createGatewayExecution({ supabase, env = process.env, textgridLookup = null, textgridList = null, provider = null, trackerFor = null, r3deps = {}, readSwitch = null, now = () => Date.now(), offerSendDeps = {}, agentMessageDeps = {},
   // the certified reply composes with LeadCommand's writer: RETIRED for agents (AGENT_COMPOSES_TEXT). Only a test that
   // exercises the retained code (links #28 / #31 without #32) turns it on.
   legacyComposerForTests = false } = {}) {
@@ -449,11 +449,8 @@ export function createGatewayExecution({ supabase, env = process.env, textgridLo
       // delivery taxonomy: a terminal row with no provider evidence is NOT SENT / cancelled and releases its allowance (verified fresh by the writer);
       // an ambiguous accept is `uncertain` (never released, never retried); a provider-evidenced outcome is published as it is
       if (next[0] === 'failed' || next[0] === 'sent' || next[0] === 'outcome_unknown') {
-        if (next[0] === 'outcome_unknown') {
-          // uncertain: a row with a SID is checked with TextGrid now (publish only: never released, never retried); no SID stays uncertain for review
-          const rec = await reconcileUncertainAgentText(supabase, { row: q, lookup: textgridLookup }).catch(() => ({ delivery_state: 'uncertain' }))
-          await publishAgentTextDelivery(supabase, { intentId: r.intent_id, state: rec.delivery_state || 'uncertain', row: q, reason: rec.reconciled ? `textgrid_${rec.provider_status || 'checked'}` : 'provider_accept_ambiguous', providerAttempted: true }).catch(() => null)
-        }
+        // outcome_unknown: settled by the uncertain sweep below (SID lookup / no-SID TextGrid list), never retried here
+        if (next[0] === 'outcome_unknown') { /* see sweepUncertainAgentTextRows */ }
         else if (next[0] === 'sent') await publishAgentTextDelivery(supabase, { intentId: r.intent_id, state: st === 'delivered' ? 'delivered' : 'provider_accepted', row: q, reason: next[1], providerAttempted: true }).catch(() => null)
         else if (q && ['failed', 'cancelled', 'canceled', 'expired'].includes(st)) {
           const rel = await releaseUnsentAgentText(supabase, { intentId: r.intent_id, reason: `queue_${code(st, 30)}`, row: q })
@@ -462,7 +459,9 @@ export function createGatewayExecution({ supabase, env = process.env, textgridLo
       }
       out.push({ intent_id: r.intent_id, state: next[0], code: next[1] })
     }
-    return { scanned: open.length, recorded: out }
+    // uncertain agent texts (attempt evidence, no definitive outcome): SID rows by status lookup, no-SID rows by the TextGrid message list; only a proven no-send releases
+    const uncertain = await sweepUncertainAgentTextRows(supabase, { lookup: textgridLookup, list: textgridList }).catch(() => ({ skipped: 'sweep_threw' }))
+    return { scanned: open.length, recorded: out, uncertain }
   }
 
   /** THE handler body of action_gateway.execute: dispatch by the handed-off intent's action. */

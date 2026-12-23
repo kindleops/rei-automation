@@ -59,6 +59,41 @@ export async function lookupTextgridMessageStatus(provider_message_sid, deps = {
 }
 
 /**
+ * TextGrid message LIST (Twilio-compatible Messages.json) for one sender -> one recipient on a date range. Same credentials
+ * and bearer scheme as lookupTextgridMessageStatus; read-only; never logs a number. Pages are capped: a capped / failed
+ * read is { ok: false } or { truncated: true } and the caller must treat the result as UNKNOWN, never as "none".
+ * @returns {Promise<{ ok: boolean, messages?: object[], truncated?: boolean, reason?: string }>}
+ */
+export async function listTextgridMessages({ from, to, date_from, date_to, max_pages = 3 } = {}, deps = {}) {
+  const f = clean(from), t = clean(to)
+  if (!f || !t) return { ok: false, reason: 'missing_from_or_to' }
+  const { account_sid, auth_token, configured } = getCredentials()
+  if (!configured) return { ok: false, reason: 'textgrid_credentials_missing', skipped: true }
+  const doFetch = deps.fetch || fetch
+  const token = Buffer.from(`${account_sid}:${auth_token}`, 'utf8').toString('base64')
+  const base = 'https://api.textgrid.com'
+  const q = new URLSearchParams({ From: f, To: t, PageSize: '100' })
+  if (date_from) q.set('DateSent>', clean(date_from))
+  if (date_to) q.set('DateSent<', clean(date_to))
+  let url = `${base}/2010-04-01/Accounts/${encodeURIComponent(account_sid)}/Messages.json?${q.toString()}`
+  const messages = []
+  try {
+    for (let page = 0; page < max_pages && url; page += 1) {
+      const response = await doFetch(url, { method: 'GET', headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }, signal: AbortSignal.timeout(15_000) })
+      if (!response.ok) return { ok: false, reason: 'provider_list_failed', status: response.status }
+      const data = await response.json().catch(() => null)
+      if (!data || !Array.isArray(data.messages)) return { ok: false, reason: 'provider_list_unreadable' }
+      messages.push(...data.messages)
+      const next = clean(data.next_page_uri)
+      url = next ? (next.startsWith('http') ? next : `${base}${next}`) : null
+    }
+    return { ok: true, messages, truncated: Boolean(url) }
+  } catch {
+    return { ok: false, reason: 'provider_list_threw' }
+  }
+}
+
+/**
  * Poll sent rows missing terminal delivery callbacks after POLL_AFTER_MS.
  */
 export async function pollMissingDeliveryCallbacks(options = {}, deps = {}) {
