@@ -267,18 +267,35 @@ test('TextGrid listing: To-only, newest first, NO date filter, E.164 numbers; re
   const seen = []
   const r = await reconcileNoSidAgentText(null, { row: noSidRow({ from_phone_number: '5550001111', to_phone_number: '(555) 000-2222' }), now: CLOSED, list: async (a) => { seen.push(a); return { ok: true, messages: [] } } })
   assert.equal(r.outcome, 'no_send_confirmed')
-  assert.deepEqual(Object.keys(seen[0]).sort(), ['stop_before_ms', 'to']); assert.equal(seen[0].to, '+15550002222'); assert.equal(seen[0].stop_before_ms, T0 - 2 * 60_000)
-  // the production lister: no DateSent filter, no From, pages until an older message, cap => truncated
+  assert.deepEqual(Object.keys(seen[0]).sort(), ['to']); assert.equal(seen[0].to, '+15550002222')
+  // the production lister: no DateSent filter, no From, NO early stop (every page within the cap), cap => truncated
   const { listTextgridMessages } = await import('../../src/lib/domain/delivery/delivery-polling-fallback.js')
   process.env.TEXTGRID_ACCOUNT_SID = 'ACtest'; process.env.TEXTGRID_AUTH_TOKEN = 'tok'
   const urls = []
   const page = (msgs, next) => ({ ok: true, json: async () => ({ messages: msgs, next_page_uri: next }) })
-  const f1 = async (u) => { urls.push(u); return urls.length === 1 ? page([{ date_created: 'Tue, 22 Dec 2026 22:30:00 +0000' }], '/p2') : page([{ date_created: 'Tue, 22 Dec 2026 21:00:00 +0000' }], '/p3') }
-  const ok = await listTextgridMessages({ to: '+15550002222', stop_before_ms: T0 - 120000 }, { fetch: f1 })
-  assert.equal(ok.ok, true); assert.equal(ok.truncated, false); assert.equal(urls.length, 2)   // stopped at the older message
+  const f1 = async (u) => { urls.push(u); return urls.length === 1 ? page([{ date_created: 'Tue, 22 Dec 2026 22:30:00 +0000' }], '/p2') : urls.length === 2 ? page([{ date_created: 'Tue, 22 Dec 2026 21:00:00 +0000' }], '/p3') : page([{ date_created: 'Tue, 22 Dec 2026 20:00:00 +0000' }], null) }
+  const ok = await listTextgridMessages({ to: '+15550002222' }, { fetch: f1 })
+  assert.equal(ok.ok, true); assert.equal(ok.truncated, false); assert.equal(urls.length, 3) // page 2 held an older message and still it kept paging to the cap/end
   assert.ok(!/DateSent/i.test(urls[0])); assert.ok(!/From=/.test(urls[0])); assert.match(urls[0], /To=%2B15550002222/)
   const f2 = async () => page([{ date_created: 'Tue, 22 Dec 2026 22:30:00 +0000' }], '/more')
-  assert.equal((await listTextgridMessages({ to: '+15550002222', stop_before_ms: T0 - 120000, max_pages: 2 }, { fetch: f2 })).truncated, true)
+  assert.equal((await listTextgridMessages({ to: '+15550002222', max_pages: 2 }, { fetch: f2 })).truncated, true)
+})
+
+test('listing: a still-queued message (null date_sent) on page 2 AFTER older sent messages is seen -> the row stays uncertain, never a false no-send', async () => {
+  process.env.TEXTGRID_ACCOUNT_SID = 'ACtest'; process.env.TEXTGRID_AUTH_TOKEN = 'tok'
+  const { listTextgridMessages } = await import('../../src/lib/domain/delivery/delivery-polling-fallback.js')
+  const pages = [
+    { messages: [{ sid: 'A', direction: 'outbound-api', from: '+15550001111', status: 'delivered', date_created: 'Tue, 22 Dec 2026 18:00:00 +0000', date_sent: 'Tue, 22 Dec 2026 18:00:02 +0000', body: 'old' }], next_page_uri: '/p2' },
+    { messages: [{ sid: 'Q', direction: 'outbound-api', from: '+15550001111', status: 'queued', date_created: 'Tue, 22 Dec 2026 22:21:30 +0000', date_sent: null, body: BODY }], next_page_uri: null },
+  ]
+  let n = 0
+  const fetch = async () => ({ ok: true, json: async () => pages[n++] })
+  const r = await reconcileNoSidAgentText(null, { row: noSidRow(), now: CLOSED, list: (a) => listTextgridMessages(a, { fetch }) })
+  assert.equal(n, 2); assert.equal(r.outcome, 'matched') // the queued message on page 2 is found and matched by body: never "none"
+  assert.notEqual(r.outcome, 'no_send_confirmed')
+  // an unrelated queued message on page 2 => uncertain
+  pages[1].messages[0].body = 'unrelated'; n = 0
+  assert.equal((await reconcileNoSidAgentText(null, { row: noSidRow(), now: CLOSED, list: (a) => listTextgridMessages(a, { fetch }) })).outcome, 'uncertain')
 })
 
 // ---- no-SID reconcile (TextGrid message list) ----

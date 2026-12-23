@@ -42,6 +42,12 @@ const ALLOWED = [
   'Voy a revisar los números y le contacto.',
   'Gracias, le aviso pronto.',
   "I'll run the numbers and let you know.",
+  "I'll run the numbers and call you at 3 pm.",
+  "I'll run the numbers and call you at 10.",
+  "I'll run the numbers and call you at 3:30.",
+  "I'll run the numbers and call you at 10 o'clock.",
+  "I'll run the numbers and call you for 20 minutes tonight.",
+  'Voy a revisar los números y le aviso a las 3.',
   'Let me run the numbers and follow up tomorrow.',
   'Can you run the numbers on the rents and let me know?',
 ]
@@ -80,6 +86,9 @@ const REFUSED = [
   "I'll run the numbers and we're good to buy.",
   'Voy a revisar los numeros y pagarte lo que pidas.',
   "I'll run the numbers and be at 250k.",
+  "I'll run the numbers and be at $30,000.",
+  "I'll run the numbers and we'll be at 30.",
+  "I'll run the numbers and come in at 250k.",
   'Let me run the numbers and close this week.',
   'Voy a revisar los números y cerramos la próxima semana.',
 ]

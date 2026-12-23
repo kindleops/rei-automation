@@ -60,13 +60,14 @@ export async function lookupTextgridMessageStatus(provider_message_sid, deps = {
 
 /**
  * TextGrid message LIST (Twilio-compatible Messages.json) of the messages TO one recipient (optionally from one sender), newest first,
- * with NO date filter (a message still queued at the carrier has no date_sent and a DateSent filter would hide it). Pages are read
- * until one message older than `stop_before_ms` (by date_created) is reached, or the listing is exhausted; if the page cap is hit
- * first the result is { truncated: true } and the caller must treat it as UNKNOWN. Same credentials / bearer scheme as the status
+ * with NO date filter (a message still queued at the carrier has no date_sent and a DateSent filter would hide it). NO early stop:
+ * the ordering key (date_created vs date_sent) is not assumed, so a still-queued message could sort after older ones. Every page is
+ * read until the listing is exhausted; if the page cap is hit first the result is { truncated: true } and the caller must treat it
+ * as UNKNOWN. Same credentials / bearer scheme as the status
  * lookup; read-only; never logs a number.
  * @returns {Promise<{ ok: boolean, messages?: object[], truncated?: boolean, reason?: string }>}
  */
-export async function listTextgridMessages({ from = null, to, stop_before_ms = null, max_pages = 5 } = {}, deps = {}) {
+export async function listTextgridMessages({ from = null, to, max_pages = 8 } = {}, deps = {}) {
   const f = clean(from), t = clean(to)
   if (!t) return { ok: false, reason: 'missing_to' }
   const { account_sid, auth_token, configured } = getCredentials()
@@ -87,8 +88,6 @@ export async function listTextgridMessages({ from = null, to, stop_before_ms = n
       messages.push(...data.messages)
       const next = clean(data.next_page_uri)
       url = next ? (next.startsWith('http') ? next : `${base}${next}`) : null
-      // newest first: once a message older than the window start is on the page, everything after it is older still
-      if (url && stop_before_ms != null && data.messages.some((m) => { const c = Date.parse(clean(m.date_created)); return !Number.isNaN(c) && c < stop_before_ms })) url = null
     }
     return { ok: true, messages, truncated: Boolean(url) }
   } catch {

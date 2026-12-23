@@ -86,11 +86,25 @@ const PAY_PROMISE_RE = /\b(?:I|we)(?:'ll|\s+will|\s+can|\s+could|\s+would|'d|\s+
 // numbers and pay you 30k", "...and wire you the money", "...then I'm in at whatever you ask", "...be at 250k"). Applied only to a
 // sentence the carve-out actually changed, so ordinary statements elsewhere are untouched. Only pure process talk ("get back to
 // you", "let you know", "follow up") survives.
-const COMMIT_ANYWHERE_RE = /\b(?:pay(?:ing)?|buy(?:ing)?|purchas(?:e|es|ing)|wire|wiring|close|closing|cover|take\s+(?:it|the\s+(?:house|property|deal))|good\s+to\s+buy|whatever\s+you\s+(?:ask|want|say|need)|(?:I'?m|I\s+am|we'?re|we\s+are)\s+in(?:\s+(?:at|for|on|if|whatever)\b|\s*[.!,]|\s*$)|(?:be|at|for)\s+\$?\s?[0-9])|\$\s?[0-9]|\b[0-9]{2,3}\s?k\b|\b[0-9]{1,3}(?:,[0-9]{3})+\b|(?:^|[^\p{L}])(?:pag(?:ar|ue|o|aremos|aré|are)\p{L}*|compr(?:ar|o|aré|are|aremos)\p{L}*|cerr(?:ar|aré|are|amos)\p{L}*|me\s+quedo\s+con|lo\s+que\s+(?:pidas|pida|quiera|quieras))(?![\p{L}])/iu
+// "be at / at / for <number>": a PRICE unless it is a clock time or a duration ("at 3 pm", "at 10", "at 3:30", "at 10 o'clock", "for 20 minutes").
+// A $ amount, a k figure, a comma-grouped number, or a bare number above 12 with no time / duration marker stays a figure ("be at 250k", "at $30,000", "at 30").
+function figureAfterPreposition(sentence) {
+  const re = /\b(?:be|at|for)\s+(\$\s?)?([0-9][0-9,]*(?::[0-9]{2})?)\s*(k\b|am\b|pm\b|a\.m\.|p\.m\.|o'?clock\b|(?:minutes?|mins?|hours?|hrs?|days?|weeks?|min\b))?/gi
+  let m
+  while ((m = re.exec(sentence))) {
+    const [, dollar, num, unit] = m
+    if (dollar || /^k$/i.test(unit || '') || num.includes(',') && !num.includes(':')) return true
+    if (num.includes(':') || unit) continue
+    if (Number(num) <= 12) continue
+    return true
+  }
+  return false
+}
+const COMMIT_ANYWHERE_RE = /\b(?:pay(?:ing)?|buy(?:ing)?|purchas(?:e|es|ing)|wire|wiring|close|closing|cover|take\s+(?:it|the\s+(?:house|property|deal))|good\s+to\s+buy|whatever\s+you\s+(?:ask|want|say|need)|(?:I'?m|I\s+am|we'?re|we\s+are)\s+in(?:\s+(?:at|for|on|if|whatever)\b|\s*[.!,]|\s*$))|\$\s?[0-9]|\b[0-9]{2,3}\s?k\b|\b[0-9]{1,3}(?:,[0-9]{3})+\b|(?:^|[^\p{L}])(?:pag(?:ar|ue|o|aremos|aré|are)\p{L}*|compr(?:ar|o|aré|are|aremos)\p{L}*|cerr(?:ar|aré|are|amos)\p{L}*|me\s+quedo\s+con|lo\s+que\s+(?:pidas|pida|quiera|quieras))(?![\p{L}])/iu
 const isOfferTermsSentence = (sentence) => {
   const asked = REQUEST_RE.test(sentence) ? QUALIFICATION_PHRASES.reduce((x, re) => x.replace(re, ' '), sentence) : sentence
   const scoped = PROCESS_NUMBERS_PHRASES.reduce((x, re) => x.replace(re, ' '), asked)
-  if (scoped !== asked && !/\?\s*$/.test(sentence) && COMMIT_ANYWHERE_RE.test(sentence)) return true
+  if (scoped !== asked && !/\?\s*$/.test(sentence) && (COMMIT_ANYWHERE_RE.test(sentence) || figureAfterPreposition(sentence))) return true
   if (PAY_PROMISE_RE.test(sentence) && !/\?\s*$/.test(sentence)) return true
   const en = OFFER_TERMS_RE.test(scoped)
   const es = OFFER_TERMS_ES_RE.test(scoped)

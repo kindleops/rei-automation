@@ -278,7 +278,7 @@ export function claimAnchorMs(row = {}, attempts = []) {
 
 /**
  * NO-SID reconcile: list EVERYTHING TextGrid shows to the row's recipient (no sender and no date filter: a message still queued at
- * the carrier has no date_sent, and a sender swap must be visible), newest first until older than the window start. Membership is by
+ * the carrier has no date_sent, and a sender swap must be visible), newest first, EVERY page within the cap (no early stop). Membership is by
  * date_created in [claim - 2 min, claim + 30 min].
  *   exactly one outbound from OUR sender whose body matches   -> provider_accepted | delivered | failed, with that SID
  *   none of any kind in the window, window closed, complete    -> no_send_confirmed (the caller may release)
@@ -294,7 +294,7 @@ export async function reconcileNoSidAgentText(supabase, { row, attempts = [], no
   const lo = anchor - NO_SID_WINDOW_BEFORE_MS, hi = anchor + NO_SID_WINDOW_AFTER_MS
   const lister = list || (async (a) => (await import('@/lib/domain/delivery/delivery-polling-fallback.js')).listTextgridMessages(a))
   let r
-  try { r = await lister({ to, stop_before_ms: lo }) } catch { r = { ok: false, reason: 'list_threw' } }
+  try { r = await lister({ to }) } catch { r = { ok: false, reason: 'list_threw' } }
   if (!r?.ok || r.truncated) return unk(r?.truncated ? 'provider_list_truncated' : clean(r?.reason) || 'provider_list_failed')
   const inWindow = (r.messages || []).filter((m) => {
     const t = Date.parse(clean(m.date_created || m.date_sent))
