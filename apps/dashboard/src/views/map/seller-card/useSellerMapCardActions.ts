@@ -463,14 +463,14 @@ export const useSellerMapCardActions = ({
         : {}
 
       const result = await sendInboxMessageNow(sendThread, messageText, {
+        clientSendId: crypto.randomUUID(),
         selectedTemplate: followUpTemplate,
         threadContext: threadContext ?? null,
         ...ownershipSendOptions,
       })
 
       if (!result.ok) {
-        const detail = result.backendReason || result.guardReason || result.errorMessage || 'Send failed'
-        setFollowUpError(detail.slice(0, 80))
+        setFollowUpError(result.errorMessage || 'This text did not go through.')
         setFollowUpState(result.suppressionBlocked ? 'blocked' : 'failed')
         window.setTimeout(() => {
           setFollowUpState('idle')
@@ -506,6 +506,7 @@ export const useSellerMapCardActions = ({
     setIsSending(true)
     try {
       const result = await sendInboxMessageNow(thread, messageText.trim(), {
+        clientSendId: crypto.randomUUID(),
         selectedTemplate: template,
         threadContext: threadContext ?? null,
       })

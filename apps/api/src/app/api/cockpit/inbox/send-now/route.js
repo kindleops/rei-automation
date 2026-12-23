@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server.js'
 import { parseJsonSafe, ensureMutationAuth, corsHeaders } from '../../_shared.js'
 import { runInboxAction } from '@/lib/cockpit/cockpit-service.js'
+import { isVerifiedOwnerPrincipal, resolveVerifiedOwnerPrincipal } from '@/lib/domain/inbox/owner-send-principal.js'
 import { child } from '@/lib/logging/logger.js'
 
 export const runtime = 'nodejs'
@@ -16,8 +17,11 @@ export async function OPTIONS(request) {
 
 export async function POST(request) {
   const cors = corsHeaders(request)
-  const auth = ensureMutationAuth(request)
-  if (!auth.ok) return auth.response
+  const session = ensureMutationAuth(request)
+  if (!session.ok) return session.response
+  // Is this operator the OWNER? Established from the verified session token and
+  // the membership table, never from the body (owner-send-principal.js).
+  const auth = { ...session, operator: await resolveVerifiedOwnerPrincipal(request, session.operator) }
 
   const payload = await parseJsonSafe(request)
 
@@ -34,6 +38,7 @@ export async function POST(request) {
     message_body_length: String(payload?.message_body ?? payload?.message_text ?? '').trim().length,
     operator_id: operator?.id || null,
     operator_authenticated: operator?.authenticated === true,
+    owner_verified: isVerifiedOwnerPrincipal(operator),
   })
 
   try {

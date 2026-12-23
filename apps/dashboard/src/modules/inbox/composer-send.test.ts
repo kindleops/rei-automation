@@ -56,6 +56,13 @@ describe('one composer send path for every Inbox pane', () => {
     expect(toast.mock.calls.at(-1)?.[0]).toMatchObject({ title: 'Send Not Confirmed', severity: 'warning' })
   })
 
+  it('a text LeadCommand stopped is titled Not Sent, not Send Failed', async () => {
+    const toast = vi.fn()
+    const detail = 'LeadCommand stopped this text. It was not sent.'
+    await sendComposerMessage({ ...paneSendArgs(panes[1], 'x', null, 'c'), deps: { send: vi.fn(async () => ok({ ok: false, stoppedByLeadCommand: true, errorMessage: detail })), toast } })
+    expect(toast.mock.calls.at(-1)?.[0]).toMatchObject({ title: 'Not Sent', detail, severity: 'warning' })
+  })
+
   it('queue and schedule carry the pane thread and its context', async () => {
     const queue = vi.fn(async () => ({ ok: true, queueId: 'q9' }))
     const schedule = vi.fn(async () => ({ ok: true }))

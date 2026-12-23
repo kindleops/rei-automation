@@ -56,7 +56,7 @@ interface ComposerProps {
    */
   phase?: ComposerPhase | null
   /** the existing retry path, for a failed send */
-  onRetryPhase?: () => void
+  onRetryPhase?: (messageId: string) => void
 }
 
 type SpeechRecognitionResultLike = {
@@ -877,7 +877,7 @@ export const Composer = ({
       <AgentContextPanel threadKey={(thread as any)?.threadKey || (thread as any)?.thread_key || null} propertyId={(thread as any)?.propertyId || (thread as any)?.property_id || null} />
       {phase !== undefined ? (
         phase && phase.kind !== 'resting' && !isListening && !voiceStage
-          ? <ComposerPhaseLine phase={phase} onRetry={onRetryPhase} />
+          ? <ComposerPhaseLine phase={phase} onRetry={onRetryPhase && phase.failedMessageId ? () => onRetryPhase(phase.failedMessageId!) : undefined} />
           : null
       ) : autoReplyTyping && !isListening && !voiceStage ? (
         <div className="nx-voice-status is-auto-reply" role="status" aria-live="polite">

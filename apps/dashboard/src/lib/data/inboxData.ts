@@ -37,6 +37,7 @@ import {
   verdictFromConfirmation,
   type SendStatusSnapshot,
 } from '../../domain/inbox/send-outcome-confirmation'
+import { describeSendFailure, wasStoppedByLeadCommand } from './send-failure-wording'
 import { dataLayerNow, loadDashboardViewModel, logHydrationPhaseDone } from './dashboardDataLayer'
 
 const TEXTGRID_NUMBERS = new Set([
@@ -314,6 +315,8 @@ export interface SendNowResult {
    * "failed", and never offer a blind retry.
    */
   outcomeUnknown?: boolean
+  /** LeadCommand refused this text before any carrier was asked: nothing was sent. */
+  stoppedByLeadCommand?: boolean
   /** The send-now response was lost, and the server then confirmed the send by client_send_id. */
   confirmedAfterTransportError?: boolean
 }
@@ -5131,57 +5134,19 @@ export const sendInboxMessageNow = async (
   messageText: string,
   options?: InboxSendOptions,
 ): Promise<SendNowResult> => {
-  const simplifyBackendError = (sendResult: any): { message: string; reason: string; detailReason: string } => {
+  const simplifyBackendError = (sendResult: any): { message: string; reason: string; stoppedByLeadCommand: boolean } => {
     const upstream = (sendResult?.upstream ?? {}) as AnyRecord
-    const reason = String(
-      upstream?.reason ||
-      upstream?.error ||
-      sendResult?.error ||
-      ''
-    ).trim().toLowerCase()
-    const detailReason = String(
-      upstream?.detail_reason ||
-      (upstream?.diagnostics as AnyRecord | undefined)?.detail_reason ||
-      ''
-    ).trim()
-    const messageMap: Record<string, string> = {
-      outbound_sms_disabled: 'Outbound SMS is currently disabled.',
-      queue_runner_disabled: 'Queue runner is currently disabled.',
-      operator_send_disabled: 'Manual operator send is currently disabled.',
-      recent_delivery_failures: 'Recent delivery issue detected.',
-      hard_compliance_block: 'Send blocked by compliance rules (STOP/DNC/legal).',
-      compliance_blocked: 'Send blocked by compliance rules (STOP/DNC/legal).',
-      duplicate_blocked: 'Duplicate send prevented.',
-      missing_routing: 'No reply route was resolved for this thread.',
-      invalid_number: 'The destination phone number is invalid.',
-      invalid_payload: 'Manual send payload is invalid.',
-      content_blocked: 'Message blocked by content safety checks.',
-      entity_name_in_greeting: 'Message greeting resolved to an entity/LLC name instead of the contact — send blocked.',
-      send_failed: 'Provider send failed.',
-      provider_configuration_missing: 'SMS provider is not configured. Contact ops.',
-      queue_insert_failure: 'Queue insertion failed before provider send could start.',
-      repeat_asking_price_blocked: 'This seller was already asked for their asking price — the repeat was not sent.',
-      repeat_ask_override_actor_required: 'The override needs a signed-in operator.',
-      repeat_ask_override_reason_required: 'The override needs a reason (at least 10 characters).',
-    }
-    const sanitizedDetailReason = detailReason
-      .replace(/\[textgrid\]\s*/gi, '')
-      .replace(/missing required env vars:\s*[^.]+/gi, 'provider configuration incomplete')
-      .replace(/textgrid_[a-z_]+/gi, 'provider credential')
-      .trim()
-    const friendlyMessage = messageMap[reason]
-      || (reason === 'send_failed' && sanitizedDetailReason && !/provider credential|configuration incomplete/i.test(sanitizedDetailReason)
-        ? sanitizedDetailReason
-        : '')
-      || sanitizedDetailReason
-      || String(upstream?.message || sendResult?.message || 'Send failed').slice(0, 220)
-    return {
+    const reason = String(upstream?.reason || upstream?.error || sendResult?.error || '').trim().toLowerCase()
+    const detail = upstream?.detail_reason
+      || (upstream?.diagnostics as AnyRecord | undefined)?.detail_reason
+      || upstream?.message
+      || sendResult?.message
+    const stoppedByLeadCommand = wasStoppedByLeadCommand({
       reason,
-      detailReason,
-      message: reason
-        ? `${reason}${friendlyMessage && friendlyMessage.toLowerCase() !== reason ? ` — ${friendlyMessage}` : ''}`
-        : friendlyMessage,
-    }
+      providerAttempted: upstream?.provider_attempted,
+      outcomePending: upstream?.outcome_pending,
+    })
+    return { reason, stoppedByLeadCommand, message: describeSendFailure({ reason, detail, stoppedByLeadCommand }) }
   }
 
   const emitManualSendProof = (proof: ManualSendProof) => {
@@ -5515,7 +5480,7 @@ export const sendInboxMessageNow = async (
       messageEventId: null,
       providerMessageSid: verdict.providerMessageSid,
       deliveryStatus: verdict.deliveryStatus,
-      errorMessage: verdict.message,
+      errorMessage: verdict.ok || verdict.outcomeUnknown ? verdict.message : describeSendFailure({ reason: verdict.reason }),
       guardReason: verdict.ok ? null : verdict.reason,
       backendReason: verdict.ok ? null : verdict.reason,
       hardBlock: false,
@@ -5542,6 +5507,9 @@ export const sendInboxMessageNow = async (
       providerMessageSid: asString(upstream.provider_message_id || upstream.provider_message_sid, '') || null,
       deliveryStatus: asString(upstream.delivery_status_display, '') || 'failed',
       errorMessage: simplified.message,
+      stoppedByLeadCommand: simplified.stoppedByLeadCommand,
+      // This same tap is still being sent: neither failed nor stopped.
+      outcomeUnknown: upstream.outcome_pending === true,
       guardReason: simplified.reason || String(sendResult.error || ''),
       backendReason: simplified.reason || null,
       hardBlock: upstream.hard_block === true,

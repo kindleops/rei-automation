@@ -986,26 +986,3 @@ export const pauseAutomation = async (thread: InboxThread): Promise<WorkflowMuta
 export const resumeAutomation = async (thread: InboxThread): Promise<WorkflowMutationResult> => {
   return persistWorkflowPatch(thread, { automationState: 'active' } as any)
 }
-
-export const retryFailedSend = async (thread: InboxThread): Promise<WorkflowMutationResult> => {
-  const supabase = getSupabaseClient()
-  const threadKey = toThreadKey(thread)
-
-  // Find last failed queue item (read-only SELECT is allowed)
-  const { data } = await supabase
-    .from('send_queue')
-    .select('id')
-    .eq('queue_key', threadKey)
-    .eq('queue_status', 'failed')
-    .order('created_at', { ascending: false })
-    .limit(1)
-
-  if (data && data.length > 0) {
-    // This mutation must live in real-estate-automation. Dashboard is cockpit-only.
-    const result = await backendClient.retryQueueItem(String(data[0].id))
-    if (result.ok) return { ok: true, writeTarget: 'none', errorMessage: null, threadKey, mutationPayload: { action: 'retry_queued' } }
-    return { ok: false, writeTarget: 'none', errorMessage: result.message, threadKey, mutationPayload: null }
-  }
-
-  return { ok: false, writeTarget: 'none', errorMessage: 'No failed messages found to retry.', threadKey, mutationPayload: null }
-}

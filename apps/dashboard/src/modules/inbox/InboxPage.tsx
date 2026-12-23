@@ -18,6 +18,7 @@ import { getPaneQueryCache } from './multi/pane-data'
 import { VisibilityPendingNotice } from './VisibilityPendingNotice'
 import { openRealDealIntelligence } from './open-real-app'
 import { queueComposerTemplate, scheduleComposerMessage, sendComposerMessage } from './composer-send'
+import { retryFailedMessage } from './retry-failed-message'
 import { closePane as closeMultiPane, focusPane as focusMultiPane, openBeside as openMultiBeside, sameViewAs, deskSplitRoomState, setCount as setMultiCount, setPaneLens as setMultiPaneLens, clampCount, type PaneCount } from './multi/multi-inbox-model'
 import {
   describeThreadReference,
@@ -52,7 +53,6 @@ import {
   snoozeThread,
   pauseAutomation,
   resumeAutomation,
-  retryFailedSend,
   suppressThread,
   approveQueueItem,
   cancelQueueItem,
@@ -950,6 +950,7 @@ export default function InboxPage({ initialWorkspaceView, routeMode = 'workspace
   const messageCacheRef = useRef<Record<string, ThreadMessage[]>>({})
   const dealContextCacheRef = useRef<Record<string, DealContext>>({})
   const optimisticMessageMapRef = useRef<Map<string, string>>(new Map()) // clientSendId → optimisticMessage.id
+  const sendInFlightRef = useRef(false) // one send at a time, before React re-renders
   const inFlightSendMapRef = useRef<Set<string>>(new Set()) // clientSendIds currently in-flight
   const prevThreadsRef = useRef<InboxWorkflowThread[]>([])
   useEffect(() => {
@@ -5066,6 +5067,8 @@ export default function InboxPage({ initialWorkspaceView, routeMode = 'workspace
     })
   }, [setActiveContext])
 
+  /** Set below, once the send path exists: resend one failed message of this conversation. */
+  const retrySendRef = useRef<(threadId: string, messageId: string) => Promise<void>>(async () => undefined)
   const handleOperatorAction = useCallback(async (id: string, action: string, payload?: Record<string, unknown>) => {
     const thread = threads.find((t) => t.id === id) ?? (selectedRef.current?.id === id ? selectedRef.current : undefined)
     if (!thread) return
@@ -5112,7 +5115,7 @@ export default function InboxPage({ initialWorkspaceView, routeMode = 'workspace
         await handleWorkflowMutation('Thread: Suppressed (DNC)', () => suppressThread(thread), { skipRefresh: true })
         break
       case 'retry_send':
-        await handleWorkflowMutation('Timeline: Retrying...', () => retryFailedSend(thread), { skipRefresh: true })
+        await retrySendRef.current(thread.id, String(payload?.messageId ?? ''))
         break
       case 'archive':
         await handleThreadAction(thread, 'archive')
@@ -5323,8 +5326,11 @@ export default function InboxPage({ initialWorkspaceView, routeMode = 'workspace
   }, [closeDeskRoom, commandOpen, debugModalOpen, deskRoomOpen, layoutState.activeOverlay, schedulePanelOpen])
 
 
-  const handleSend = useCallback(async (text: string, template?: SmsTemplate | null) => {
-    if (!selected || !text.trim() || isSending) return
+  const handleSend = useCallback(async (text: string, template?: SmsTemplate | null, options?: { fromFailedBubble?: boolean }) => {
+    if (!selected || !text.trim() || isSending || sendInFlightRef.current) return
+    // The composer's own draft is not what a bubble's Retry sends: leave it alone.
+    const ownsDraft = options?.fromFailedBubble !== true
+    const draftKey = draftThreadKeyRef.current
     if (selectedSuppressed) {
       lcToast({
         title: 'Suppressed Thread',
@@ -5375,10 +5381,33 @@ export default function InboxPage({ initialWorkspaceView, routeMode = 'workspace
       [selected.id]: [...(current[selected.id] ?? []), optimisticMessage],
     }))
 
+    sendInFlightRef.current = true
     setIsSending(true)
     try {
       // The one composer send path (composer-send.ts) — the same function every Inbox pane uses.
       const result = await sendComposerMessage({ thread: selected, text, template: template ?? null, threadContext, clientSendId })
+
+      if (!result.ok && result.stoppedByLeadCommand === true) {
+        // Our own refusal: nothing was sent, so it is not a second failed text
+        // in the conversation. The toast says who stopped it; the words go
+        // back to the composer.
+        setPendingMessagesByThread((current) => ({
+          ...current,
+          [selected.id]: (current[selected.id] ?? []).filter((pending) => pending.id !== optimisticMessage.id),
+        }))
+        if (ownsDraft && draftThreadKeyRef.current === draftKey) {
+          // The composer emptied itself on submit; it refills only on a change.
+          setDraftText('')
+          window.setTimeout(() => {
+            if (draftThreadKeyRef.current === draftKey) setDraftText(text)
+            else draftStoreRef.current.write(draftKey, text)
+          }, 0)
+        } else if (ownsDraft) {
+          // Another conversation is open now: these words belong to this one.
+          draftStoreRef.current.write(draftKey, text)
+        }
+        return
+      }
 
       if (!result.ok) {
         // An unknown outcome is not a failure: no error text (which would paint
@@ -5456,12 +5485,29 @@ export default function InboxPage({ initialWorkspaceView, routeMode = 'workspace
         })
       }
 
-      setDraftText('')
+      if (ownsDraft) setDraftText('')
     } finally {
       inFlightSendMapRef.current.delete(clientSendId)
+      sendInFlightRef.current = false
       setIsSending(false)
     }
   }, [currentInboxQuery, isSending, refreshInbox, selected, selectedSuppressed, setDraftText, threadContext])
+
+  useEffect(() => {
+    retrySendRef.current = async (threadId, messageId) => {
+      const outcome = selected?.id === threadId
+        ? await retryFailedMessage({
+            messages: deskMessages,
+            messageId,
+            inFlight: sendInFlightRef,
+            send: (text) => handleSend(text, null, { fromFailedBubble: true }),
+          })
+        : 'not_found'
+      if (outcome === 'not_found') {
+        lcToast({ title: 'Nothing Was Sent', detail: 'That failed text is no longer in this conversation.', severity: 'warning' })
+      }
+    }
+  }, [deskMessages, handleSend, selected?.id])
 
   const handleSendTemplate = useCallback(async (payload: TemplateActionPayload) => {
     await handleSend(payload.text, payload.template)
@@ -5977,7 +6023,7 @@ export default function InboxPage({ initialWorkspaceView, routeMode = 'workspace
             messages={deskMessages}
             queueStatus={deskQueueStatus}
             threadId={selected?.id ?? null}
-            onRetryPhase={() => { if (selected) void handleOperatorAction(selected.id, 'retry_send') }}
+            onRetryPhase={(messageId) => { if (selected) void handleOperatorAction(selected.id, 'retry_send', { messageId }) }}
           />
         ) : <Composer {...composerProps} />
       })()}

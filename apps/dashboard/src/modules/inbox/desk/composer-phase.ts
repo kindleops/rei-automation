@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { ThreadMessage } from '../../../lib/data/inboxData'
+import { describeFailedMessage, isCarrierFilterBlock } from '../../../lib/data/send-failure-wording'
 import { humanizeIntent } from './ledger-model'
 
 /**
@@ -36,6 +37,8 @@ export interface ComposerPhase {
   detail: string | null
   /** the existing retry path only retries a failed SEND, not a guard block */
   canRetry: boolean
+  /** failed only: the exact message Retry acts on */
+  failedMessageId?: string
 }
 
 export const RESTING: ComposerPhase = { kind: 'resting', inboundId: null, detail: null, canRetry: false }
@@ -94,7 +97,8 @@ const isFailedMessage = (message: ThreadMessage): boolean => {
     || status.includes('blocked')
 }
 
-const isGuardBlock = (message: ThreadMessage): boolean => str(message.rawStatus).toLowerCase().includes('blocked')
+const isGuardBlock = (message: ThreadMessage): boolean =>
+  str(message.rawStatus).toLowerCase().includes('blocked') && !isCarrierFilterBlock(message.rawStatus) && !isCarrierFilterBlock(message.error)
 
 const humanizeReason = (value: string | null | undefined): string | null => {
   const text = str(value)
@@ -135,7 +139,7 @@ export function deriveComposerPhase(
 
   if (inboundIndex < 0) {
     return last.direction === 'outbound' && isFailedMessage(last)
-      ? { kind: 'failed', inboundId: null, detail: humanizeReason(last.error), canRetry: !isGuardBlock(last) }
+      ? { kind: 'failed', inboundId: null, detail: describeFailedMessage(last.error).text, canRetry: !isGuardBlock(last), failedMessageId: last.id }
       : RESTING
   }
 
@@ -152,7 +156,7 @@ export function deriveComposerPhase(
     const reply = automationReply ?? replies[0] ?? null
     if (reply) {
       if (isFailedMessage(reply)) {
-        return { kind: 'failed', inboundId: inbound.id, detail: humanizeReason(reply.error) ?? (isGuardBlock(reply) ? 'Blocked before sending' : null), canRetry: !isGuardBlock(reply) }
+        return { kind: 'failed', inboundId: inbound.id, detail: describeFailedMessage(reply.error).text ?? (isGuardBlock(reply) ? 'Blocked before sending' : null), canRetry: !isGuardBlock(reply), failedMessageId: reply.id }
       }
       const sendsAt = isQueuedBubble(reply) ? formatSendTime(reply.createdAt, now) : ''
       return { kind: 'queued', inboundId: inbound.id, detail: sendsAt ? `sends ${sendsAt}` : null, canRetry: false }
@@ -172,7 +176,7 @@ export function deriveComposerPhase(
   }
 
   if (last.direction === 'outbound' && isFailedMessage(last)) {
-    return { kind: 'failed', inboundId: inbound.id, detail: humanizeReason(last.error), canRetry: !isGuardBlock(last) }
+    return { kind: 'failed', inboundId: inbound.id, detail: describeFailedMessage(last.error).text, canRetry: !isGuardBlock(last), failedMessageId: last.id }
   }
   return RESTING
 }
@@ -293,7 +297,7 @@ export function queueRowToBubble(row: QueueRowLike): ThreadMessage | null {
     agentId: null,
     source: 'send_queue',
     rawStatus: status,
-    error: failed ? (humanizeReason(str(row.failed_reason) || str(row.blocked_reason) || str(row.paused_reason)) ?? (blocked ? 'Blocked before sending' : 'Send failed')) : null,
+    error: failed ? (describeFailedMessage(str(row.failed_reason) || str(row.blocked_reason) || str(row.paused_reason)).text ?? (blocked ? 'Blocked before sending' : 'Send failed')) : null,
     metadata: {},
     developerMeta: { queue_id: id, origin: 'automation_queue' },
   }

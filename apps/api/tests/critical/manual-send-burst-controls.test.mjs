@@ -274,7 +274,9 @@ test("2b. a content-filter block locks the thread (any sender, any age) and tell
   assert.equal(v.clearance_required, true);
   assert.equal(v.content_filter_lock.blocked_row_id, "cf1");
   assert.equal(v.content_filter_lock.blocked_from_phone_number, FROM_88);
-  assert.match(v.detail_reason, /content filter/);
+  assert.match(v.detail_reason, /^LeadCommand stopped this text\. It was not sent\./);
+  assert.match(v.detail_reason, /spam filter/);
+  assert.doesNotMatch(v.detail_reason, /_/, "no internal codes");
   assert.match(v.detail_reason, /rewording and resending is not allowed/);
   assert.match(v.detail_reason, /•••88/);
 });
@@ -598,12 +600,12 @@ test("BURST: a 6-attempt reword burst after a content-filter block -- only the f
   assert.equal(h.provider_calls.length, 1, "only the first attempt reaches TextGrid");
   assert.equal(h.inserted.length, 1, "refused rewords create no send_queue row");
 
-  // Attempt 1: the operator is told the message was filtered and the thread is now locked.
+  // Attempt 1: the operator is told, in plain words, who blocked it and that it did not arrive.
   assert.equal(results[0].ok, false);
   assert.equal(results[0].reason, "content_filter_blocked");
   assert.equal(results[0].hard_block, true);
   assert.equal(results[0].operator_override_allowed, false);
-  assert.match(results[0].detail_reason, /locked/);
+  assert.equal(results[0].detail_reason, "TextGrid's spam filter blocked this text. It did not reach the seller.");
 
   // Attempts 2-6: refused before any row, with the lock reason.
   for (const r of results.slice(1)) {

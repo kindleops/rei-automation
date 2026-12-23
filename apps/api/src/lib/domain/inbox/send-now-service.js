@@ -70,9 +70,12 @@ import {
   MANUAL_BURST_REASONS,
   OPERATOR_SEND_MARKER,
   buildContentFilterLockClearance,
+  OWNER_PAST_LOCK_MARKER,
   isContentFilterFailureRow,
   runManualSendBurstGuard,
 } from "@/lib/domain/inbox/manual-send-burst-guard.js";
+import { isVerifiedOwnerPrincipal } from "@/lib/domain/inbox/owner-send-principal.js";
+import { SEND_OUTCOME_STATES, classifyManualSendRow } from "@/lib/domain/inbox/send-now-outcome.js";
 
 // Final safety rail before provider dispatch: never let an SMS go out addressed to
 // an entity/LLC/trust name (e.g. "Hey West 7th Apartments LLC,"). Checks only the
@@ -117,6 +120,7 @@ function objectMetadata(value = null) {
 const CALLER_FORGEABLE_METADATA_KEYS = [
   "repeat_ask_override",
   "content_filter_lock_clearance",
+  "owner_sent_past_lock",
   "manual_send_operator",
   "operator_id",
   "operator_auth_source",
@@ -1118,6 +1122,90 @@ export function buildRepeatAskOverride(input = {}, { manual_operator_send = fals
 // ════════════════════════════════════════════════════════════════════════════
 
 /**
+ * The queue keys of one tap. A confirmed override (repeat asking price, or a
+ * content/delivery warning) is a second row of the same tap, so it has its own
+ * key; `earlier_keys` are the rows it follows.
+ */
+function manualSendQueueKeys({ client_send_id, operator_id = null, to_phone_number = null, repeat_ask_override = false, operator_override = false }) {
+  const digest = crypto.createHash("sha256").update(`${clean(operator_id)}:${clean(to_phone_number)}:${client_send_id}`).digest("hex").slice(0, 40);
+  const base = `inbox:send_now:cs:${digest}`;
+  const all = [base, `${base}:repeat_ask_override`, `${base}:operator_override`, `${base}:repeat_ask_override:operator_override`];
+  const queue_key = `${base}${repeat_ask_override ? ":repeat_ask_override" : ""}${operator_override ? ":operator_override" : ""}`;
+  return { queue_key, earlier_keys: queue_key === base ? [] : all.filter((key) => key !== queue_key) };
+}
+
+/** A row of this tap that went out or still can. Unreadable is not "none". */
+async function findUnfinishedSendOfThisTap(queue_keys, { supabase }) {
+  try {
+    const { data, error } = await supabase
+      .from("send_queue")
+      .select("id,queue_id,queue_key,queue_status,provider_message_id,failed_reason,metadata,created_at")
+      .in("queue_key", queue_keys)
+      .limit(queue_keys.length);
+    if (error) return { ok: false };
+    const rows = Array.isArray(data) ? data : [];
+    const live = rows.find((row) => clean(row?.provider_message_id) || classifyManualSendRow(row) !== SEND_OUTCOME_STATES.FAILED);
+    return { ok: true, row: live || null };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/** The answer for a tap that already has a row: that row's outcome, as it is now. */
+function replayedSendResult(row = {}, { queue_row_id = null } = {}) {
+  const id = clean(row.id) || queue_row_id || null;
+  const provider_message_id = clean(row.provider_message_id) || null;
+  const state = classifyManualSendRow(row);
+  const base = {
+    idempotent_replay: true,
+    // This request called no provider; the first one may have.
+    provider_attempted: state !== SEND_OUTCOME_STATES.IN_FLIGHT,
+    queue_created: true,
+    queue_inserted: true,
+    queue_row_id: id,
+    queue_id: clean(row.queue_id) || id,
+    queue_key: clean(row.queue_key) || null,
+    queue_status: clean(row.queue_status) || null,
+    message_event_id: null,
+    provider_message_id,
+    provider_message_sid: provider_message_id,
+    hard_block: false,
+    operator_override_allowed: false,
+    warning_codes: [],
+    proof: null,
+  };
+  if (state === SEND_OUTCOME_STATES.SENT || state === SEND_OUTCOME_STATES.DELIVERED) {
+    return { ...base, ok: true, status: 200, error: null, reason: null, delivery_status_display: state };
+  }
+  if (state === SEND_OUTCOME_STATES.IN_FLIGHT) {
+    return {
+      ...base,
+      ok: false,
+      status: 409,
+      error: "send_already_in_progress",
+      reason: "send_already_in_progress",
+      detail_reason: "This text is already being sent. LeadCommand did not send it a second time.",
+      outcome_pending: true,
+      delivery_status_display: "pending",
+    };
+  }
+  const failure = mapProcessedManualSendFailure(
+    isContentFilterFailureRow(row) ? "content_filter_blocked" : clean(row.failed_reason) || "failed",
+    clean(row.failed_reason)
+  );
+  return {
+    ...base,
+    ok: false,
+    status: failure.hard_block ? 423 : 409,
+    error: failure.reason,
+    reason: failure.reason,
+    detail_reason: failure.detail_reason,
+    hard_block: failure.hard_block,
+    delivery_status_display: "failed",
+  };
+}
+
+/**
  * Create a send_queue row for a manual inbox send-now action.
  *
  * Performs validation first. Returns 400 on invalid input.
@@ -1565,7 +1653,44 @@ export async function createInboxSendNowQueueRow(input = {}, deps = {}) {
 
   // ── Step 4: Insert queue row ────────────────────────────────────────
   const now = nowIso();
-  const queue_id = clean(input.queue_id) || normalized.queue_key;
+  const scheduled_for_value = clean(input.scheduled_for || input.scheduled_for_utc);
+  const scheduled_ms = scheduled_for_value ? Date.parse(scheduled_for_value) : NaN;
+  const dispatches_later =
+    Number.isFinite(scheduled_ms) && scheduled_ms > Date.parse(now) + 1000;
+
+  // ONE TAP, ONE ROW. An immediate operator send is keyed by its client_send_id,
+  // and send_queue.queue_key is unique: the same tap arriving twice (double tap,
+  // lost response, network retry) finds the first row instead of writing another.
+  // Set by executeManualInboxSendNow, never by the caller's payload.
+  const client_send_id = clean(input.client_send_id || input_metadata.client_send_id);
+  const immediate_operator_send =
+    deps.immediate_operator_send === true && !dispatches_later && deps.operator?.authenticated === true;
+  if (immediate_operator_send && client_send_id) {
+    const keys = manualSendQueueKeys({ client_send_id, operator_id: deps.operator?.id, to_phone_number: normalized.to_phone_number, repeat_ask_override: repeat_ask.ok === true, operator_override });
+    normalized.queue_key = keys.queue_key;
+    if (keys.earlier_keys.length) {
+      const earlier = await findUnfinishedSendOfThisTap(keys.earlier_keys, { supabase });
+      if (!earlier.ok) {
+        return {
+          ok: false,
+          status: 503,
+          error: "send_outcome_lookup_failed",
+          reason: "send_outcome_lookup_failed",
+          detail_reason: "LeadCommand stopped this text. It was not sent. LeadCommand could not check whether this text already went out.",
+          queue_created: false,
+          queue_inserted: false,
+          provider_attempted: false,
+        };
+      }
+      if (earlier.row) return replayedSendResult(earlier.row);
+    }
+  }
+  // Founder decision F5: the verified owner's own immediate send is not stopped
+  // by the lock, the cap or the similar-text guard. It must carry a
+  // client_send_id, because that is then what stops a double send.
+  const owner_send = immediate_operator_send && Boolean(client_send_id) && isVerifiedOwnerPrincipal(deps.operator);
+
+  const queue_id = immediate_operator_send && client_send_id ? normalized.queue_key : clean(input.queue_id) || normalized.queue_key;
   const transport_fingerprint = buildTransportFingerprint({
     to_phone_number: normalized.to_phone_number,
     message_body: normalized.message_body,
@@ -1614,6 +1739,7 @@ export async function createInboxSendNowQueueRow(input = {}, deps = {}) {
         to_phone_number: normalized.to_phone_number,
         message_body: normalized.message_body,
         clearance,
+        owner_send,
         now,
       },
       {
@@ -1686,6 +1812,22 @@ export async function createInboxSendNowQueueRow(input = {}, deps = {}) {
       ? { ...clearance.clearance, cleared_lock: burst.content_filter_lock || null }
       : null;
 
+  // The owner sent past a lock: recorded on the row, with the block it passed.
+  // The dispatch check lets this row (and only this row) through that block. Not
+  // a clearance: the thread stays locked for everyone else.
+  const owner_sent_past_lock =
+    owner_send && burst?.owner_past_lock?.locked === true
+      ? {
+          actor: operator_identity.id,
+          at: now,
+          blocked_row_id: burst.owner_past_lock.blocked_row_id || null,
+          blocked_at: burst.owner_past_lock.blocked_at || null,
+          client_send_id,
+          queue_key: normalized.queue_key,
+          guard_version: burst.guard_version || null,
+        }
+      : null;
+
   /*
    * DURABLE IDENTITY FOR A ROW THAT DISPATCHES LATER.
    *
@@ -1727,11 +1869,6 @@ export async function createInboxSendNowQueueRow(input = {}, deps = {}) {
    * `seller_operator_actions` outage. The first version of this refused in both
    * cases; that blast radius was wrong, and nine existing tests said so.
    */
-  const scheduled_for_value = clean(input.scheduled_for || input.scheduled_for_utc);
-  const scheduled_ms = scheduled_for_value ? Date.parse(scheduled_for_value) : NaN;
-  const dispatches_later =
-    Number.isFinite(scheduled_ms) && scheduled_ms > Date.parse(now) + 1000;
-
   let operator_action_id = clean(input_metadata.operator_action_id) || null;
   if (!existing_anchor) {
     // An automated row names itself (decision_id / follow_up_id / campaign
@@ -1882,12 +2019,14 @@ export async function createInboxSendNowQueueRow(input = {}, deps = {}) {
           // queue / auto / scheduled reply carries the same audit as send-now.
           ...operatorIdentityMetadata(operator_identity),
           ...(content_filter_lock_cleared ? { content_filter_lock_clearance: content_filter_lock_cleared } : {}),
+          ...(owner_sent_past_lock ? { [OWNER_PAST_LOCK_MARKER]: owner_sent_past_lock } : {}),
           // Counts this row against the per-thread attempt cap while it waits
           // (queued / scheduled), whatever its action. Server-written.
           [OPERATOR_SEND_MARKER]: true,
           manual_send_burst_guard: {
             version: burst?.guard_version || null,
-            lock_and_cap_applied: true,
+            lock_and_cap_applied: !owner_send,
+            ...(owner_send ? { owner_send: true } : {}),
             action: clean(normalized.action) || null,
             config: burst?.config || null,
           },
@@ -1927,6 +2066,12 @@ export async function createInboxSendNowQueueRow(input = {}, deps = {}) {
     queue_result?.queue_item_id ||
     queue_result?.item_id ||
     null;
+
+  // This tap already has its row: report that row, never claim or send it again.
+  if (immediate_operator_send && client_send_id && queue_result?.idempotent_replay === true && !repeatAskBlockOf(queue_result?.raw)) {
+    logger.info("inbox_send_now.idempotent_replay", { ...request_log, queue_row_id, queue_status: clean(queue_result?.raw?.queue_status) || null });
+    return replayedSendResult(queue_result.raw || {}, { queue_row_id });
+  }
 
   // ── Step 4b: the repeat-asking-price guard's verdict ─────────────────
   // block_repeat_asking_price() is a BEFORE trigger that CANCELS (never raises),
@@ -2134,9 +2279,7 @@ function mapProcessedManualSendFailure(reason = "", error_message = "") {
     return {
       reason: "content_filter_blocked",
       detail_reason:
-        "TextGrid's content filter blocked this message; the seller did not receive it. " +
-        "Manual sends to this thread are now locked: rewording and resending will be refused " +
-        "until a person reviews the thread and clears the lock (content_filter_lock_clearance with a reason).",
+        "TextGrid's spam filter blocked this text. It did not reach the seller.",
       hard_block: true,
       operator_override_allowed: false,
     };
@@ -2469,6 +2612,9 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
   const audit_result = await createQueueRowImpl(manual_input, {
     ...deps,
     supabase,
+    // Server fact: this path claims and sends the row now. Queue, scheduled and
+    // automatic replies call createInboxSendNowQueueRow without it.
+    immediate_operator_send: true,
   });
 
   const queue_row_id =
@@ -2476,6 +2622,12 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
     audit_result?.queue_item_id ||
     audit_result?.queue_id ||
     null;
+
+  // The same tap arrived twice: answer with the first one's outcome. No claim,
+  // no provider call.
+  if (audit_result?.idempotent_replay === true) {
+    return { ...audit_result, action: "send-now", queue_audit_id: queue_row_id };
+  }
 
   if (!audit_result.ok) {
     return {
@@ -2967,6 +3119,7 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
       ok: true,
       status: 200,
       action: "send-now",
+      provider_attempted: true,
       queue_created: true,
       queue_inserted: true,
       queue_row_id: queue_row_id,
@@ -3013,9 +3166,15 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
     provider_failure_text
   );
 
+  // Refused by our own send seam before the network (template placeholder, no
+  // provider configured, no sender): the carrier never saw it.
+  const refused_before_provider =
+    !send_result && ["content_blocked", "provider_configuration_missing", "missing_routing"].includes(mapped_failure.reason);
+
   return {
     ok: false,
     status: mapped_failure.hard_block ? 423 : 500,
+    provider_attempted: !refused_before_provider,
     action: "send-now",
     error: mapped_failure.reason,
     reason: mapped_failure.reason,

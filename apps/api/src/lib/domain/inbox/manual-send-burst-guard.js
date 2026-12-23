@@ -50,6 +50,15 @@
 // suite enforces it (same rule as final-dispatch-gate.js finalGateFactsApply,
 // because legacy suites drive this path with partial fakes).
 //
+// THE OWNER (founder decision F5 2026-12-21, restated 2026-12-23). An immediate
+// manual send by the server-verified owner (owner-send-principal.js) is not
+// refused by any of the three controls and needs no reason. When a lock existed
+// the row says so by itself (metadata.owner_sent_past_lock, with the blocked
+// row's id) and the dispatch check lets exactly that row through. It is not a
+// clearance: the thread stays locked for everyone else. The history must still
+// be readable, because the lock could not be recorded otherwise. Opt-out,
+// suppression and legal blocks are separate checks and apply to the owner too.
+//
 // No row is written for a refused attempt; that is what "no silent
 // reword-and-resend" means here: the operator gets the reason, not a new row.
 
@@ -189,6 +198,9 @@ function looksContentFiltered(value) {
   if (CONTENT_FILTER_TOKENS.some((t) => text.includes(t))) return true;
   return lower(value).includes("content filter");
 }
+
+/** Row metadata: the owner sent this row while the thread was locked. Server-written. */
+export const OWNER_PAST_LOCK_MARKER = "owner_sent_past_lock";
 
 /** Did TextGrid's content filter block this row (at send time or by receipt)? */
 export function isContentFilterFailureRow(row = {}) {
@@ -343,6 +355,19 @@ export function contentFilterLockOf(rows = []) {
   return { locked: false };
 }
 
+/** Does this row record the owner sending past exactly this lock? */
+function ownerSentPastLock(row, lock) {
+  if (!row || typeof row !== "object" || isContentFilterFailureRow(row)) return false;
+  const marker = objectOf(objectOf(row.metadata)[OWNER_PAST_LOCK_MARKER]);
+  return Boolean(
+    clean(marker.actor) &&
+      clean(lock?.blocked_row_id) &&
+      clean(marker.blocked_row_id) === clean(lock.blocked_row_id) &&
+      clean(row.queue_key) &&
+      clean(marker.queue_key) === clean(row.queue_key)
+  );
+}
+
 /**
  * DISPATCH-TIME lock check (final-dispatch-gate.js, every path: queue runner,
  * Cockpit, internal send-now, manual send, automation). Pure.
@@ -353,9 +378,13 @@ export function contentFilterLockOf(rows = []) {
  * clearance row, not the older row's. The row being dispatched counts as
  * history (a cleared row is itself the clearance that unlocks the thread).
  *
+ * `owner_send` (the server-verified owner is the one sending) lets a row through
+ * a lock only when that row itself records the owner sending past THAT block.
+ * A newer block, a row copied from another one, or any other sender: refused.
+ *
  * @returns {null | { reason, content_filter_lock }}
  */
-export function contentFilterDispatchRefusal({ row = null, rows = [] } = {}) {
+export function contentFilterDispatchRefusal({ row = null, rows = [], owner_send = false } = {}) {
   const history = Array.isArray(rows) ? [...rows] : [];
   const row_id = clean(row?.id);
   if (row && typeof row === "object" && (!row_id || !history.some((r) => clean(r?.id) === row_id))) {
@@ -363,6 +392,7 @@ export function contentFilterDispatchRefusal({ row = null, rows = [] } = {}) {
   }
   const lock = contentFilterLockOf(history);
   if (lock.locked) {
+    if (owner_send === true && ownerSentPastLock(row, lock)) return null;
     return { reason: "content_filter_locked", content_filter_lock: lock };
   }
   const created = ms(row?.created_at);
@@ -407,14 +437,16 @@ function refusal(reason, detail, extra = {}) {
  * internal send-now) or the schedule. Round 4 gated them on an
  * `immediate_manual` flag, so a queue-reply / auto-reply / schedule-reply
  * written with scheduled_for = now went round both (review task_e46cf83a).
- * There is no longer any argument that switches them off; an
- * `immediate_manual` passed by an old caller is ignored.
+ * An `immediate_manual` passed by an old caller is ignored. The one exemption is
+ * `owner_send`: the caller has established, from the server principal, that the
+ * verified owner is making an immediate manual send. It is never read from input.
  *
  * @param {object} args
  * @param {Array}   args.rows            the thread's send_queue history
  * @param {string}  args.message_body    the body about to be written
  * @param {object}  args.config          loadManualBurstConfig() result
  * @param {object}  args.clearance       buildContentFilterLockClearance() result
+ * @param {boolean} args.owner_send      the server-verified owner's immediate send
  * @param {string}  args.now             ISO instant
  */
 export function evaluateManualSendBurst({
@@ -422,11 +454,24 @@ export function evaluateManualSendBurst({
   message_body = "",
   config = MANUAL_BURST_DEFAULTS,
   clearance = { requested: false },
+  owner_send = false,
   now = new Date().toISOString(),
 } = {}) {
   const now_ms = ms(now);
   const history = Array.isArray(rows) ? rows : [];
   let cleared_lock = null;
+
+  if (owner_send === true) {
+    const lock = contentFilterLockOf(history);
+    return {
+      ok: true,
+      reason: null,
+      guard_version: MANUAL_BURST_GUARD_VERSION,
+      content_filter_lock_cleared: false,
+      owner_send: true,
+      ...(lock.locked ? { owner_past_lock: lock } : {}),
+    };
+  }
 
   {
     // 2. CONTENT-FILTER LOCK first: it is the most specific reason, and the
@@ -440,9 +485,10 @@ export function evaluateManualSendBurst({
       if (!clearance?.ok) {
         return refusal(
           MANUAL_BURST_REASONS.CONTENT_FILTER_LOCKED,
-          `TextGrid's content filter blocked the last message on this thread (from ${maskPhone(lock.blocked_from_phone_number)} at ${lock.blocked_at || "unknown time"}). ` +
-            "Manual sends to this thread are locked: rewording and resending is not allowed. " +
-            "A person must review the thread and clear the lock (content_filter_lock_clearance with a reason) before another manual send.",
+          "LeadCommand stopped this text. It was not sent. " +
+            `TextGrid's spam filter blocked the last text on this conversation (from ${maskPhone(lock.blocked_from_phone_number)}), ` +
+            "so LeadCommand has locked it: rewording and resending is not allowed. " +
+            "A person must review the thread and clear the lock before another text can go out.",
           { content_filter_lock: lock, clearance_required: true }
         );
       }
@@ -462,9 +508,10 @@ export function evaluateManualSendBurst({
       const failed = counted.filter(({ row }) => !["sent", "delivered"].includes(lower(row?.queue_status))).length;
       return refusal(
         MANUAL_BURST_REASONS.ATTEMPT_CAP,
-        `This thread already had ${counted.length} outbound attempt(s) in the last ${config.attempt_window_minutes} minutes ` +
+        "LeadCommand stopped this text. It was not sent. " +
+          `This conversation already had ${counted.length} outbound attempt(s) in the last ${config.attempt_window_minutes} minutes ` +
           `(${failed} failed or in flight; failed attempts count). The limit is ${config.attempt_cap}. ` +
-          `Manual sends to this thread are stopped until ${retry_after}.`,
+          `Manual texts to it are stopped until ${retry_after}.`,
         {
           attempt_cap: {
             cap: config.attempt_cap,
@@ -489,8 +536,9 @@ export function evaluateManualSendBurst({
     if (similarity >= SIMILARITY_THRESHOLD) {
       return refusal(
         MANUAL_BURST_REASONS.DUPLICATE,
-        `A message ${similarity === 1 ? "with the same text" : "with nearly the same text"} was already attempted on this thread ` +
-          `in the last ${config.duplicate_window_minutes} minutes (status ${lower(row?.queue_status) || "unknown"}). Nothing was sent.`,
+        "LeadCommand stopped this text. It was not sent. " +
+          `A text ${similarity === 1 ? "with the same words" : "with nearly the same words"} was already tried on this conversation ` +
+          `in the last ${config.duplicate_window_minutes} minutes.`,
         {
           duplicate: {
             matched_row_id: clean(row?.id) || null,
@@ -558,7 +606,7 @@ export async function readThreadSendHistory({ supabase, thread_key, to_phone_num
  * Read + decide. Fails closed: history that cannot be read refuses.
  */
 export async function runManualSendBurstGuard(
-  { thread_key, to_phone_number, message_body, clearance = { requested: false }, now = new Date().toISOString() } = {},
+  { thread_key, to_phone_number, message_body, clearance = { requested: false }, owner_send = false, now = new Date().toISOString() } = {},
   { supabase, getSystemValue = null, live_reads = true, readHistory = readThreadSendHistory } = {}
 ) {
   const config = await loadManualBurstConfig({ getSystemValue });
@@ -566,11 +614,11 @@ export async function runManualSendBurstGuard(
   if (!history?.ok) {
     return refusal(
       MANUAL_BURST_REASONS.HISTORY_UNREADABLE,
-      "This thread's send history could not be read, so the attempt limit, duplicate check and content-filter lock cannot be checked. Nothing was sent.",
+      "LeadCommand stopped this text. It was not sent. LeadCommand could not read this conversation's send history, so its safety checks could not run.",
       { history_error: history?.error || "unknown", config }
     );
   }
-  const verdict = evaluateManualSendBurst({ rows: history.rows, message_body, config, clearance, now });
+  const verdict = evaluateManualSendBurst({ rows: history.rows, message_body, config, clearance, owner_send: owner_send === true, now });
   return { ...verdict, config, history_rows_read: history.rows.length, history_skipped: history.skipped === true };
 }
 

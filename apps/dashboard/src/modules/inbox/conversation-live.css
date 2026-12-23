@@ -647,6 +647,14 @@
   border-color: rgba(248, 113, 113, 0.24) !important;
   cursor: help !important;
 }
+/* Why a text failed or was stopped, readable without hovering. */
+.nx-msg__failure {
+  margin-top: 4px;
+  max-width: 36ch;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #f87171;
+}
 
 .nx-premium-inbox .nx-workspace-pane-surface--sms-thread .nx-conv-live .nx-msg__translate button {
   color: var(--nx-live-accent) !important;

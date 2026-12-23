@@ -758,6 +758,11 @@ export async function runInboxAction({
         message_event_id: sendResult.message_event_id || null,
         provider_message_id: sendResult.provider_message_id || sendResult.provider_message_sid || null,
         delivery_status_display: sendResult.delivery_status_display || null,
+        // Who stopped it: false means LeadCommand refused before any carrier
+        // call, so the dashboard never shows it as a text that was sent.
+        provider_attempted: sendResult.provider_attempted === true,
+        idempotent_replay: sendResult.idempotent_replay === true,
+        outcome_pending: sendResult.outcome_pending === true,
         hard_block: sendResult.hard_block === true,
         operator_override_allowed: sendResult.operator_override_allowed === true,
         repeat_ask_override_allowed: sendResult.repeat_ask_override_allowed === true,
@@ -792,6 +797,7 @@ export async function runInboxAction({
       message_event_id: sendResult.message_event_id || null,
       provider_message_id: sendResult.provider_message_id || sendResult.provider_message_sid || null,
       delivery_status_display: sendResult.delivery_status_display || 'sent',
+      idempotent_replay: sendResult.idempotent_replay === true,
       diagnostics: {
         send_now_proof: sendResult.proof || null,
         queue_send_result: sendResult.diagnostics?.queue_send_result || null,

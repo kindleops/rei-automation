@@ -124,7 +124,9 @@ export async function sendComposerMessage({
       ? 'Message Sent'
       : result.outcomeUnknown
         ? 'Send Not Confirmed'
-        : 'Send Failed',
+        : result.stoppedByLeadCommand
+          ? 'Not Sent'
+          : 'Send Failed',
     detail: result.ok
       ? (result.confirmedAfterTransportError
         ? 'Confirmed on the server after the connection dropped.'
@@ -134,7 +136,7 @@ export async function sendComposerMessage({
       : (result.errorMessage ?? 'Could not queue message for send'),
     severity: result.ok
       ? 'success'
-      : result.outcomeUnknown
+      : result.outcomeUnknown || result.stoppedByLeadCommand
         ? 'warning'
         : 'critical',
   })

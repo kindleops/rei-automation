@@ -496,7 +496,9 @@ export function decideFinalDispatch(facts = {}) {
     if (!cf || cf.error || !Array.isArray(cf.rows)) push(GATE_REASONS.CONTENT_FILTER_HISTORY_UNREADABLE);
     else {
       const subject = Object.keys(row).length ? row : null;
-      const lock = contentFilterDispatchRefusal({ row: subject, rows: cf.rows });
+      // The owner's own manual send passes the lock it is recorded against
+      // (metadata.owner_sent_past_lock); never on the automated path.
+      const lock = contentFilterDispatchRefusal({ row: subject, rows: cf.rows, owner_send: !automated && facts.owner_send === true });
       if (lock?.reason === "content_filter_locked") push(GATE_REASONS.CONTENT_FILTER_LOCKED);
       else if (lock) push(GATE_REASONS.CONTENT_FILTER_BLOCK_AFTER_ROW);
     }
@@ -808,6 +810,7 @@ export async function evaluateFinalDispatchGate(input = {}, deps = {}) {
       thread_key: input.thread_key,
       claim_token: input.claim_token,
       operator_action_id: input.operator_action_id,
+      owner_send: path === "manual" && input.owner_send === true,
       contact_window: input.contact_window ?? null,
       in_session_reply: input.in_session_reply === true,
       operator_attended: input.operator_attended === true,

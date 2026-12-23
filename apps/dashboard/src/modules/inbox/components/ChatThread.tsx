@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { createPortal } from 'react-dom'
 import type { ThreadMessage } from '../../../lib/data/inboxData'
 import type { InboxWorkflowThread } from '../../../lib/data/inboxWorkflowData'
+import { describeFailedMessage } from '../../../lib/data/send-failure-wording'
 import { Icon } from '../../../shared/icons'
 import { InboxStreetViewThumb } from './InboxStreetViewThumb'
 import { formatCurrency, formatMessageDateTime, formatPercent } from '../../../shared/formatters'
@@ -1439,6 +1440,7 @@ export const ChatThread = ({
             const isMessageTranslated = Boolean(threadTranslations?.[msg.id])
 
             const receiptMeta = deliveryBadgeMeta(deliveryBadge)
+            const failure = isOutbound && deliveryBadge === 'failed' ? describeFailedMessage(msg.error) : null
 
             return (
               <div key={msg.id} className={cls('nx-msg-lane', isOutbound ? 'is-outbound' : 'is-inbound')}>
@@ -1485,10 +1487,10 @@ export const ChatThread = ({
                       <>
                         <span
                           className={cls('nx-msg__receipt', `is-${deliveryBadge}`)}
-                          title={deliveryBadge === 'failed' && msg.error ? String(msg.error) : undefined}
+                          title={failure?.text ?? undefined}
                         >
                           <span aria-hidden="true">{receiptMeta.icon}</span>
-                          <span>{receiptMeta.label}</span>
+                          <span>{failure?.stoppedByLeadCommand ? 'Not sent' : receiptMeta.label}</span>
                         </span>
 
                         {isScheduled && queueId && msg.developerMeta?.origin !== 'automation_queue' && (
@@ -1509,13 +1511,15 @@ export const ChatThread = ({
                         )}
 
                         {deliveryBadge === 'failed' && !deskMode && (
-                          <button type="button" className="nx-retry-btn" onClick={() => onThreadAction?.(thread.id, 'retry_send')} title="Retry send">
+                          <button type="button" className="nx-retry-btn" onClick={() => onThreadAction?.(thread.id, 'retry_send', { messageId: msg.id })} title="Retry send">
                             <Icon name="refresh-cw" />
                           </button>
                         )}
                       </>
                     )}
                   </div>
+
+                  {failure?.text ? <div className="nx-msg__failure">{failure.text}</div> : null}
 
                   {!isOutbound ? (() => {
                     const steps = buildAutomationTrail(msg.metadata)
@@ -1549,7 +1553,7 @@ export const ChatThread = ({
 
                   <div className="nx-bubble-hover-actions">
                     {isFailed && isOutbound && !deskMode && (
-                      <button type="button" title="Retry send" className="nx-bubble-action" onClick={() => onThreadAction?.(thread.id, 'retry_send')}>
+                      <button type="button" title="Retry send" className="nx-bubble-action" onClick={() => onThreadAction?.(thread.id, 'retry_send', { messageId: msg.id })}>
                         <Icon name="refresh-cw" />
                       </button>
                     )}

@@ -25,6 +25,7 @@ import { classifyTextGridProviderError } from '@/lib/domain/messaging/textgrid-p
 import { assertNoEmDash } from '@/lib/domain/messaging/outbound-content-guard.js';
 import { COMMUNICATION_TYPES } from '@/lib/domain/communications/logical-communication-key.js';
 import { evaluateFinalDispatchGate } from '@/lib/domain/queue/final-dispatch-gate.js';
+import { isVerifiedOwnerPrincipal } from '@/lib/domain/inbox/owner-send-principal.js';
 
 const logger = child({ module: 'domain.communications.manual_dispatch' });
 
@@ -106,6 +107,9 @@ export async function dispatchManualOperatorSend(input = {}) {
             from: input.message?.from || null,
             thread_key: input.thread_key || null,
             operator_action_id,
+            // Only the content-filter lock reads this, and only for a row that
+            // records the owner sending past it. From the server principal.
+            owner_send: isVerifiedOwnerPrincipal(operator),
             now: input.now,
           },
           {
