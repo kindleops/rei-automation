@@ -311,7 +311,7 @@ export function createGatewayExecution({ supabase, env = process.env, textgridLo
     const messages = await loadThreadHistory(supabase, lead.phone)
     const pv = agentTextPurposeVerdict({ purpose, inReplyTo, messages, target, policy, now: at })
     if (!pv.ok) return refuse('refused', pv.code, { rule: code(pv.evidence?.rule, 60) })
-    const g = await evaluateAgentTextContactGuards({ supabase, lead, target, purpose, prospect, property, now: at, holdChecker, answers: pv.answers })
+    const g = await evaluateAgentTextContactGuards({ supabase, lead, target, purpose, prospect, property, now: at, holdChecker, answers: pv.answers, messages })
     // outside the window: refused with the next permitted time (nothing is scheduled; the agent asks again then)
     if (!g.ok) return refuse('refused', g.code, { reason: code(g.evidence?.reason, 60), next_permitted_at: g.evidence?.next_permitted_at || null })
     // 4. the content, judged again on the thread as it is NOW (deterministic; the exact body, never changed)

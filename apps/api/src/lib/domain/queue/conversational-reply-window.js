@@ -31,6 +31,14 @@ export const CONVERSATIONAL_REPLY_WINDOW_KEY = "conversational_reply_window_minu
 export const DEFAULT_CONVERSATIONAL_REPLY_WINDOW_MINUTES = 30;
 /** Hard ceiling: a mis-set value can never turn "in session" into "all night". */
 export const MAX_CONVERSATIONAL_REPLY_WINDOW_MINUTES = 120;
+/**
+ * Founder decision 2026-12-23 ("Yes build it, 12 hours"): a direct AGENT answer (agent_text, in_reply_to the thread's
+ * latest inbound) goes out at any hour while that inbound is at most this old and nothing carrier-reached has followed
+ * it. Applies ONLY to agent_text answers (reply-timing.js evaluateReplyTiming({ agentAnswer: true })); first touches,
+ * follow-ups, templates and every other reply keep the 30-minute window / the recipient-local 08:00-21:00 rule.
+ */
+export const AGENT_ANSWER_WINDOW_HOURS = 12;
+export const AGENT_ANSWER_WINDOW_MINUTES = AGENT_ANSWER_WINDOW_HOURS * 60;
 export const CONTACT_WINDOW_BYPASS_IN_SESSION = "in_session_reply";
 export const CONVERSATIONAL_REPLY_WINDOW_VERSION = "conversational_reply_window.v1.2026-10-10";
 
@@ -39,10 +47,10 @@ const lower = (v) => clean(v).toLowerCase();
 const meta = (row) => (row && typeof row.metadata === "object" && !Array.isArray(row.metadata) ? row.metadata : {});
 
 /** A system_control value → window minutes. Blank / invalid / ≤0 → default; capped. */
-export function resolveConversationalReplyWindowMinutes(value) {
+export function resolveConversationalReplyWindowMinutes(value, ceiling = MAX_CONVERSATIONAL_REPLY_WINDOW_MINUTES) {
   const n = Math.trunc(Number(clean(value)));
   if (!Number.isFinite(n) || n <= 0) return DEFAULT_CONVERSATIONAL_REPLY_WINDOW_MINUTES;
-  return Math.min(n, MAX_CONVERSATIONAL_REPLY_WINDOW_MINUTES);
+  return Math.min(n, ceiling);
 }
 
 /** Read the window from system_control (read-only). Any failure → the code default. */
@@ -162,8 +170,9 @@ export function evaluateConversationalReply({
   now = null,
   window_minutes = DEFAULT_CONVERSATIONAL_REPLY_WINDOW_MINUTES,
   inbound_basis = "inbound_received_at",
+  window_ceiling_minutes = MAX_CONVERSATIONAL_REPLY_WINDOW_MINUTES,
 } = {}) {
-  const window = resolveConversationalReplyWindowMinutes(window_minutes);
+  const window = resolveConversationalReplyWindowMinutes(window_minutes, window_ceiling_minutes);
   if (is_outreach) return verdict(false, "outreach_touch", { window_minutes: window });
   if (!is_reply) return verdict(false, "not_a_reply", { window_minutes: window });
   const inbound_id = clean(inbound_message_event_id) || null;
@@ -193,11 +202,20 @@ export function evaluateConversationalReply({
   return verdict(true, CONTACT_WINDOW_BYPASS_IN_SESSION, base);
 }
 
+/** An agent_text ANSWER row (queue_agent_text, purpose reply/qualification/negotiation/appointment): the gateway stamps both markers. */
+export function isAgentTextAnswerRow(row = {}) {
+  const m = meta(row);
+  return Boolean(clean(m.agent_text_intent_id)) && lower(m.send_kind || row.send_kind) === "agent_text_answer";
+}
+
 /** Send-time: is this queue row an in-session reply right now? */
 export function evaluateInSessionReply(row = {}, { now = new Date().toISOString(), window_minutes = DEFAULT_CONVERSATIONAL_REPLY_WINDOW_MINUTES } = {}) {
   if (!row || typeof row !== "object") return verdict(false, "not_a_reply", { window_minutes: resolveConversationalReplyWindowMinutes(window_minutes) });
   const m = meta(row);
   const inbound = resolveInboundReceivedAt(row);
+  // founder 2026-12-23: an agent_text answer keeps the 12 h window at dispatch too (the gateway proved it answers the latest
+  // inbound with nothing carrier-reached after it; the agent-text row gate cancels the row if anything was sent since)
+  const agent = isAgentTextAnswerRow(row);
   return evaluateConversationalReply({
     is_reply: isReplyShape(row),
     is_outreach: isOutreachTouch(row),
@@ -206,7 +224,8 @@ export function evaluateInSessionReply(row = {}, { now = new Date().toISOString(
     inbound_basis: inbound.basis,
     queued_at: clean(m.conversational_reply?.queued_at) || clean(row.created_at) || clean(m.created_at) || null,
     now,
-    window_minutes,
+    window_minutes: agent ? AGENT_ANSWER_WINDOW_MINUTES : window_minutes,
+    ...(agent ? { window_ceiling_minutes: AGENT_ANSWER_WINDOW_MINUTES } : {}),
   });
 }
 

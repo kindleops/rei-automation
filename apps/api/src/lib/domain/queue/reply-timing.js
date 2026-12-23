@@ -21,7 +21,7 @@
 // then mailing evidence; property / stored zones only narrow; unknown ⇒ the conservative continental
 // intersection (11:00–21:00 Eastern). The category (classifyMessagingCategory) and the verdict
 // (evaluateMessagingWindow) are that module's too.
-import { evaluateConversationalReply, evaluateInSessionReply, DEFAULT_CONVERSATIONAL_REPLY_WINDOW_MINUTES } from './conversational-reply-window.js'
+import { evaluateConversationalReply, evaluateInSessionReply, DEFAULT_CONVERSATIONAL_REPLY_WINDOW_MINUTES, AGENT_ANSWER_WINDOW_MINUTES } from './conversational-reply-window.js'
 import {
   CONTACT_HOURS, UNKNOWN_ZONE_FALLBACK, RECIPIENT_WINDOW_POLICY_VERSION, MESSAGING_CATEGORIES, normalizeZones, localHoursOpen, nextLocalOpen,
   resolveRecipientWindowZones, recipientEvidenceFromRow, classifyMessagingCategory, evaluateMessagingWindow,
@@ -53,19 +53,23 @@ export function resolveRecipientZones({ recipientPhone = null, propertyGeography
  * conversational_reply_window_minutes, default 30); a caller may only shorten it (a margin).
  * @returns {{ version: string, lawful: boolean, basis: 'in_session'|'local_hours'|null, in_session: boolean, local_hours_open: boolean, session_reason: string|null, zones: string[], next_permitted_at: string|null }}
  */
-export function evaluateReplyTiming({ purpose = 'reply', at, queuedAt = null, inboundId = null, inboundAt = null, zones = [], jurisdictions = [], sessionMinutes = DEFAULT_CONVERSATIONAL_REPLY_WINDOW_MINUTES, hours = CONTACT_HOURS, restrictions = undefined } = {}) {
+export function evaluateReplyTiming({ purpose = 'reply', at, queuedAt = null, inboundId = null, inboundAt = null, zones = [], jurisdictions = [], sessionMinutes = DEFAULT_CONVERSATIONAL_REPLY_WINDOW_MINUTES, hours = CONTACT_HOURS, restrictions = undefined, agentAnswer = false } = {}) {
   const ms = Date.parse(clean(at))
   if (!Number.isFinite(ms)) {
     const zs = normalizeZones(zones)
     return { version: REPLY_TIMING_VERSION, lawful: false, basis: null, in_session: false, local_hours_open: false, session_reason: 'invalid_instant', zones: zs.length ? zs : [...UNKNOWN_ZONE_FALLBACK], next_permitted_at: null }
   }
   let session = { in_session: false, reason: purpose === 'reply' ? 'session_disabled' : 'outreach_touch' }
+  // founder 2026-12-23: an agent_text ANSWER to the latest unanswered inbound is in session for AGENT_ANSWER_WINDOW_MINUTES
+  // (12 h); the caller proves "answers the latest inbound and nothing carrier-reached followed it" before setting agentAnswer
+  const ceiling = purpose === 'reply' && agentAnswer === true ? AGENT_ANSWER_WINDOW_MINUTES : DEFAULT_CONVERSATIONAL_REPLY_WINDOW_MINUTES * 4
+  if (purpose === 'reply' && agentAnswer === true) sessionMinutes = AGENT_ANSWER_WINDOW_MINUTES
   if (purpose === 'reply' && Number(sessionMinutes) > 0) {
     session = evaluateConversationalReply({
       is_reply: true, is_outreach: false, inbound_message_event_id: inboundId, inbound_received_at: inboundAt,
       queued_at: clean(queuedAt) || new Date(ms).toISOString(), now: new Date(ms).toISOString(),
       // the existing window's own cap applies; a caller can only shorten it
-      window_minutes: Math.min(Number(sessionMinutes), DEFAULT_CONVERSATIONAL_REPLY_WINDOW_MINUTES * 4),
+      window_minutes: Math.min(Number(sessionMinutes), ceiling), window_ceiling_minutes: ceiling,
     })
   }
   // THE category (owner ruling 2026-10-18): only an in-session reply is an active seller conversation;

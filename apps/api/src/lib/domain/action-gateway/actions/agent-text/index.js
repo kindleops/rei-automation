@@ -175,7 +175,7 @@ export const QUEUE_AGENT_TEXT_LOGIC = Object.freeze({
     const at = iso(now())
     const pv = agentTextPurposeVerdict({ purpose: input.purpose, inReplyTo: input.in_reply_to_message_id || null, messages, target: st.target || null, policy, now: at })
     if (!pv.ok) return deny(pv.code, pv.evidence)
-    const g = await evaluateAgentTextContactGuards({ supabase: reads.client, lead, target: st.target || null, purpose: input.purpose, prospect, property, now: at, holdChecker: (a) => services.holdCheck(a), answers: pv.answers })
+    const g = await evaluateAgentTextContactGuards({ supabase: reads.client, lead, target: st.target || null, purpose: input.purpose, prospect, property, now: at, holdChecker: (a) => services.holdCheck(a), answers: pv.answers, messages })
     if (!g.ok) return deny(g.code, g.evidence)
     // the day caps (the worker's reservation is the binding check)
     const cap = agentTextCapVerdict({ usage: st.usage || {}, policy, purpose: input.purpose })

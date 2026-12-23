@@ -116,7 +116,7 @@ export async function evaluateAgentTextRowGate(row = {}, { readActivation, loadR
   // the recipient-local window NOW (the zones stamped at enqueue); closed ⇒ cancelled with the next permitted time
   const answer = Boolean(clean(at.in_reply_to_message_id))
   const timing = evaluateReplyTiming({ purpose: answer ? 'reply' : clean(at.purpose) === 'first_touch' ? 'campaign' : 'followup', at: now, zones: rowRecipientZones(row) || [],
-    ...(answer ? { inboundId: clean(at.in_reply_to_message_id), inboundAt: clean(at.inbound_received_at) || null, queuedAt: clean(row.created_at) || now } : {}) })
+    ...(answer ? { agentAnswer: true, inboundId: clean(at.in_reply_to_message_id), inboundAt: clean(at.inbound_received_at) || null, queuedAt: clean(row.created_at) || now } : {}) })
   if (timing.lawful !== true) return { applies: true, action: 'cancel', reason: 'agent_text_outside_recipient_window_at_send', next_permitted_at: timing.next_permitted_at || null }
   return { applies: true, action: 'proceed', reason: 'agent_text_gate_open', timing }
 }

@@ -117,10 +117,19 @@ export function agentTextGuardRow({ lead, target = null, purpose }) {
 }
 
 /** The recipient-local window for this text NOW (answer: the conversational reply rule; first touch: campaign; else follow-up). */
-export function agentTextWindow({ phone, property = null, purpose, now, answers = null }) {
+/** Nothing carrier-reached (any outbound row in the thread history) after the inbound `answers`. Unknown ⇒ false (fail closed). */
+export function noOutboundSince(messages, answers) {
+  if (!Array.isArray(messages) || !answers) return false
+  const i = messages.findIndex((m) => clean(m?.id) === clean(answers.id))
+  return i >= 0 && !messages.slice(i + 1).some((m) => m?.direction === 'outbound')
+}
+
+export function agentTextWindow({ phone, property = null, purpose, now, answers = null, messages = null }) {
   const zr = resolveRecipientZones({ recipientPhone: phone, propertyGeography: property ? { state: property.property_address_state || null, zip: property.property_address_zip || null } : null })
   const answer = AGENT_TEXT_ANSWER_PURPOSES.includes(purpose)
-  const timing = evaluateReplyTiming({ purpose: answer ? 'reply' : purpose === 'first_touch' ? 'campaign' : 'followup', at: now, zones: zr.zones, jurisdictions: zr.jurisdictions,
+  // founder 2026-12-23: an answer to the latest unanswered inbound with no carrier-reached outbound after it has the 12 h window
+  const agentAnswer = answer && Boolean(answers) && noOutboundSince(messages, answers)
+  const timing = evaluateReplyTiming({ purpose: answer ? 'reply' : purpose === 'first_touch' ? 'campaign' : 'followup', at: now, zones: zr.zones, jurisdictions: zr.jurisdictions, agentAnswer,
     ...(answer && answers ? { inboundId: clean(answers.id), inboundAt: answers.at || null, queuedAt: now } : {}) })
   return { timing, zones: zr }
 }
@@ -129,7 +138,7 @@ export function agentTextWindow({ phone, property = null, purpose, now, answers 
  * The contact guards after the holds and the thread's permission (callers run those first, in the pool read's order):
  * the AI send scope (when a policy is handed in), the send-time contact guard, the pre-send eligibility engine, the window.
  */
-export async function evaluateAgentTextContactGuards({ supabase, lead, target = null, purpose, aiPolicy = null, prospect = null, property = null, now, holdChecker = null, answers = null, window = true }) {
+export async function evaluateAgentTextContactGuards({ supabase, lead, target = null, purpose, aiPolicy = null, prospect = null, property = null, now, holdChecker = null, answers = null, messages = null, window = true }) {
   if (!lead?.phone) return deny('LEAD_NOT_FOUND')
   // the scope itself is judged by the callers first; here only when a policy is handed in
   if (aiPolicy) {
@@ -152,7 +161,7 @@ export async function evaluateAgentTextContactGuards({ supabase, lead, target = 
   const pe = evaluatePreSendEligibility(contact, purpose === 'first_touch' ? {} : { allow_identity_unknown: true })
   if (!pe.eligible) return deny('PRESEND_INELIGIBLE', { reason: pe.reason, block_reason: pe.block_reason })
   if (!window) return { ok: true, code: null, evidence: { purpose, guard: 'clear', presend: pe.reason } }
-  const { timing, zones } = agentTextWindow({ phone: lead.phone, property, purpose, now, answers })
+  const { timing, zones } = agentTextWindow({ phone: lead.phone, property, purpose, now, answers, messages })
   if (timing.lawful !== true) return deny('OUTSIDE_RECIPIENT_WINDOW', { next_permitted_at: timing.next_permitted_at || null, zones: timing.zones })
   return { ok: true, code: null, evidence: { purpose, guard: 'clear', presend: pe.reason, window: timing.basis || 'lawful', zones: timing.zones }, timing, zones }
 }
