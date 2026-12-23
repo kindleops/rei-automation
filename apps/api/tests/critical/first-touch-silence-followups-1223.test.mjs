@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import {
   evaluateFirstTouchCandidate, buildFirstTouchScheduleContext, runFirstTouchSilencePass, resolveFirstTouchMode, resolveHeldStates,
   resolveBackfillSince, firstTouchCadence, heldJurisdictionOf, campaignExclusionOf, firstTouchLive, recheckFirstTouchIntent, firstTouchAnchorOf,
-  FIRST_TOUCH_KIND, FIRST_TOUCH_SILENCE_VERSION, resolveAnchorRenderContext, fillableTemplates, templatePlaceholders, renderPlanFor, FIRST_TOUCH_MODE_KEY, FIRST_TOUCH_REPORT_KEY, FIRST_TOUCH_CURSOR_KEY, FIRST_TOUCH_FOLLOWUP_USE_CASE, CANDIDATES_RPC,
+  FIRST_TOUCH_KIND, FIRST_TOUCH_SILENCE_VERSION, resolveAnchorRenderContext, fillableTemplates, templatePlaceholders, renderPlanFor, greetingNameOf, FIRST_TOUCH_MODE_KEY, FIRST_TOUCH_REPORT_KEY, FIRST_TOUCH_CURSOR_KEY, FIRST_TOUCH_FOLLOWUP_USE_CASE, CANDIDATES_RPC,
 } from '../../src/lib/domain/followups/first-touch-silence.js'
 import { materializeClaimedIntent, evaluateFollowUpIntentRowGate, createFollowUpLifecycleDeps, MATERIALIZE_CODES as M } from '../../src/lib/domain/followups/followup-lifecycle.js'
 import { resolveFollowUpPlan, scheduleFollowUp, STAGE_NO_REPLY_FOLLOWUP_INTENT } from '../../src/lib/domain/seller-flow/seller-followup-scheduler.js'
@@ -483,22 +483,74 @@ const aprilAnchor = (o = {}) => ({ id: ANCHOR, seller_first_name: null, agent_na
   message_body: 'Hi Maria, this is Helen. I invest in Tulsa. Are you still the owner of 41 Elm St?',
   metadata: { seller_name: 'MARIA LOPEZ', agent_persona: 'Helen Carter', agent_first_name: 'Helen', property_address: '41 Elm St' }, ...o })
 
-test('render context: an April-shaped anchor (values only in metadata) resolves name, agent and address in the fixed precedence; entity names never become a first name', () => {
-  assert.deepEqual(resolveAnchorRenderContext({ anchor: aprilAnchor(), property: { property_address_city: 'Tulsa' } }),
-    { seller_first_name: 'Maria', agent_name: 'Helen', property_address: '41 Elm St', property_city: 'Tulsa' })
-  // columns win over metadata
-  assert.equal(resolveAnchorRenderContext({ anchor: aprilAnchor({ seller_first_name: 'Rosa', agent_name: 'Sam' }) }).seller_first_name, 'Rosa')
-  assert.equal(resolveAnchorRenderContext({ anchor: aprilAnchor({ seller_first_name: 'Rosa', agent_name: 'Sam' }) }).agent_name, 'Sam')
-  // template_variables, then personalization, then named keys
-  assert.equal(resolveAnchorRenderContext({ anchor: aprilAnchor({ metadata: { template_variables: { seller_first_name: 'Ana' }, personalization: { seller_first_name: 'Eva' }, seller_name: 'Lia Moss' } }) }).seller_first_name, 'Ana')
-  assert.equal(resolveAnchorRenderContext({ anchor: aprilAnchor({ metadata: { personalization: { seller_first_name: 'Eva' }, seller_name: 'Lia Moss' } }) }).seller_first_name, 'Eva')
-  // an entity is skipped, the owner record is the last resort
-  const entity = resolveAnchorRenderContext({ anchor: aprilAnchor({ metadata: { seller_name: 'ACME HOLDINGS LLC' } }), property: { owner_1_firstname: 'Ruth', property_address: '9 Pine Rd' } })
-  assert.equal(entity.seller_first_name, 'Ruth')
+const NOBODY = 'Do you still own 41 Elm St? This is Helen, a local investor.' // a touch 1 without a greeting name
+test('render context: an April-shaped anchor (values only in metadata) resolves name, agent and address; without a greeting, the fixed precedence; entity names never become a first name', () => {
+  const ctx = resolveAnchorRenderContext({ anchor: aprilAnchor(), property: { property_address_city: 'Tulsa' } })
+  assert.deepEqual([ctx.seller_first_name, ctx.agent_name, ctx.property_address, ctx.property_city, ctx.greeting_name_used, ctx.address_mismatch], ['Maria', 'Helen', '41 Elm St', 'Tulsa', true, false])
+  // without a greeting name: columns → template_variables → personalization → named keys → owner records
+  assert.equal(resolveAnchorRenderContext({ anchor: aprilAnchor({ message_body: NOBODY, seller_first_name: 'Rosa', agent_name: 'Sam' }) }).seller_first_name, 'Rosa')
+  assert.equal(resolveAnchorRenderContext({ anchor: aprilAnchor({ message_body: NOBODY, seller_first_name: 'Rosa', agent_name: 'Sam' }) }).agent_name, 'Sam')
+  assert.equal(resolveAnchorRenderContext({ anchor: aprilAnchor({ message_body: NOBODY, metadata: { template_variables: { seller_first_name: 'Ana' }, personalization: { seller_first_name: 'Eva' }, seller_name: 'Lia Moss', property_address: '41 Elm St' } }) }).seller_first_name, 'Ana')
+  assert.equal(resolveAnchorRenderContext({ anchor: aprilAnchor({ message_body: NOBODY, metadata: { personalization: { seller_first_name: 'Eva' }, seller_name: 'Lia Moss', property_address: '41 Elm St' } }) }).seller_first_name, 'Eva')
+  const entity = resolveAnchorRenderContext({ anchor: aprilAnchor({ message_body: 'Do you still own 9 Pine Rd?', metadata: { seller_name: 'ACME HOLDINGS LLC' } }), property: { owner_1_firstname: 'RUTH', property_address: '9 Pine Rd' } })
+  assert.equal(entity.seller_first_name, 'Ruth', 'an entity is skipped; the owner record last; ALL-CAPS title-cased')
   assert.equal(entity.property_address, '9 Pine Rd')
+  assert.equal(entity.greeting_name_used, false)
   // the agent the seller SAW (signed in the touch-1 body) when nothing else names it
-  assert.equal(resolveAnchorRenderContext({ anchor: aprilAnchor({ metadata: { seller_name: 'Maria Lopez' } }) }).agent_name, 'Helen')
+  assert.equal(resolveAnchorRenderContext({ anchor: aprilAnchor({ metadata: { seller_name: 'Maria Lopez', property_address: '41 Elm St' } }) }).agent_name, 'Helen')
   assert.deepEqual(templatePlaceholders('{{ seller_first_name }} {{city}} {{first_name}} {{agent_name}}'), ['seller_first_name', 'property_city', 'agent_name'])
+})
+
+test('review 55379719 (1): the greeting touch 1 actually used IS the name (May-shaped column rewritten after the send, null column, owner record differs); no greeting ⇒ the chain', () => {
+  const may = resolveAnchorRenderContext({ anchor: aprilAnchor({ seller_first_name: 'Robert', message_body: 'Hey MARIA, this is Helen. Do you still own 41 Elm St?' }), owner: { display_name: 'Lopez Carlos' } })
+  assert.deepEqual([may.seller_first_name, may.greeting_name_used], ['Maria', true], 'the column says Robert; touch 1 said MARIA')
+  const nullCol = resolveAnchorRenderContext({ anchor: aprilAnchor({ seller_first_name: null, metadata: { property_address: '41 Elm St' }, message_body: 'Hola Lucía, soy Helen. ¿Sigue siendo usted el dueño de 41 Elm St?' }) })
+  assert.equal(nullCol.seller_first_name, 'Lucía')
+  const olá = resolveAnchorRenderContext({ anchor: aprilAnchor({ message_body: 'Olá João, aqui é Helen. Você ainda é o dono de 41 Elm St?' }) })
+  assert.equal(olá.seller_first_name, 'João')
+  const april = resolveAnchorRenderContext({ anchor: aprilAnchor({ seller_first_name: null, message_body: 'Hi there, this is Helen. Do you still own 41 Elm St?' }), owner: { display_name: 'Carlos Ruiz' } })
+  assert.deepEqual([april.seller_first_name, april.greeting_name_used], ['Maria', false], '"Hi there" greets no name: the chain (metadata seller_name) decides')
+  assert.equal(greetingNameOf('Hi ACME HOLDINGS LLC, do you still own it?'), null, 'an entity greeting is never cut down to a first name')
+  assert.equal(greetingNameOf('Hi Maria this is Helen'), 'Maria')
+  assert.equal(greetingNameOf('Hello JOSE, this is Helen'), 'Jose')
+  assert.equal(greetingNameOf('Do you still own it?'), null)
+  assert.equal(greetingNameOf('Hello 123 Main, …'), null)
+})
+
+test('review 55379719 (2)(3): the address is the one touch 1 showed (street part of a full address); none shown ⇒ address_mismatch_touch1; a {{property_city}} template is not fillable when the address already names the city', () => {
+  const full = resolveAnchorRenderContext({ anchor: aprilAnchor({ metadata: { seller_name: 'Maria Lopez' } }), property: { property_address_full: '41 Elm St, Tulsa, OK 74101' } })
+  assert.equal(full.property_address, '41 Elm St')
+  const firstShown = resolveAnchorRenderContext({ anchor: aprilAnchor({ property_address: '41 Elm Street', metadata: { property_address: '41 Elm St' } }) })
+  assert.equal(firstShown.property_address, '41 Elm St', 'the column was not what touch 1 showed: the next candidate that appears wins')
+  const other = resolveAnchorRenderContext({ anchor: aprilAnchor({ message_body: 'Hi Maria, this is Helen. Do you still own 43 Elm St?' }) })
+  assert.deepEqual([other.property_address, other.address_mismatch], [null, true], 'a different house number is never sent')
+  const rp = renderPlanFor(cand({ anchor_id: 'x1' }), { language: 'English' }, { facts: { anchors: new Map([['x1', aprilAnchor({ id: 'x1', message_body: 'Hi Maria, this is Helen. Do you still own 43 Elm St?' })]]) }, templates: S1F })
+  assert.deepEqual(rp, { ok: false, reason: 'address_mismatch_touch1' })
+  const withCity = fillableTemplates(S1F, { language: 'English', context: { seller_first_name: 'Maria', agent_name: 'Helen', property_address: '123 Main St, Tampa, FL 33602', property_city: 'Tampa' } }).map((t) => t.template_id)
+  assert.deepEqual(withCity, ['511102', '511103', '511104'], 'never "…Tampa, FL 33602 in Tampa…"')
+})
+
+test('review 55379719 (4): the chosen copy is rendered through the REAL chain at plan time; a failure excludes render_failed:<reason> (dry_run and live alike)', async () => {
+  const facts = { anchors: new Map([['x1', aprilAnchor({ id: 'x1' })]]) }
+  const ok = renderPlanFor(cand({ anchor_id: 'x1' }), { language: 'English' }, { facts, templates: S1F, validateBody: (await import('../../src/lib/domain/followups/followup-lifecycle.js')).validateMaterializedBody })
+  assert.equal(ok.ok, true)
+  assert.deepEqual(ok.templates.map((t) => t.template_id), ['511102', '511103', '511104'])
+  const bad = renderPlanFor(cand({ anchor_id: 'x1' }), { language: 'English' }, { facts, templates: S1F, validateBody: () => ({ ok: false, reason: 'body_too_long' }) })
+  assert.deepEqual(bad, { ok: false, reason: 'render_failed:validate:body_too_long' })
+  const dashed = [{ ...S1F[1], template_body: '{{seller_first_name}} — just circling back on {{property_address}}?' }]
+  const dash = renderPlanFor(cand({ anchor_id: 'x1' }), { language: 'English' }, { facts, templates: dashed, validateBody: (await import('../../src/lib/domain/followups/followup-lifecycle.js')).validateMaterializedBody })
+  assert.equal(dash.ok, true, 'the sanitizer normalizes the dash before validation (same chain as the resolver)')
+  for (const mode of ['dry_run', 'live']) {
+    const rows = [cand({ thread_key: '+13125550101', anchor_id: 'x1', delivered_at: '2026-04-27T16:00:00.000Z' })]
+    const sb = chainSupabase({ system_control: { followup_first_touch_backfill_since: '2026-04-22T00:00:00Z', [FIRST_TOUCH_MODE_KEY]: mode }, sms_templates: S1F, campaign_autopilot_policy: [POLICY], send_queue: [aprilAnchor({ id: 'x1' })] }, { onRpc: () => rows })
+    const writes = []
+    const scheduled = []
+    await runFirstTouchSilencePass({ supabase: sb, now: NOW, writeValues: async (p) => writes.push(p), lifecycleLiveImpl: async () => true, validateBodyImpl: () => ({ ok: false, reason: 'body_too_long' }), scheduleImpl: async (...a) => { scheduled.push(a); return { ok: true, followup_created: true } } })
+    const report = writes.at(-1)[FIRST_TOUCH_REPORT_KEY]
+    assert.equal(report.reasons['render_failed:validate:body_too_long'], 1, mode)
+    assert.equal(report.eligible, 0)
+    assert.equal(scheduled.length, 0)
+  }
 })
 
 test('template choice: every placeholder fillable; no agent name ⇒ only templates without {{agent_name}} (EN 511102 / ES es-3); nothing fillable ⇒ none', () => {
@@ -534,6 +586,7 @@ test('planner: an April-shaped anchor plans with its resolved context + fillable
   assert.equal(report.reasons.no_fillable_template, 1)
   assert.equal(report.eligible, 2)
   assert.equal(report.eligible_without_agent_name, 1)
+  assert.equal(report.eligible_greeting_name_used, 2)
   const en = scheduled[0].ctx
   assert.deepEqual([en.seller_first_name, en.agent_name, en.property_address], ['Maria', 'Helen', '41 Elm St'])
   assert.deepEqual(en.first_touch_silence.fillable_template_ids, ['511102', '511103', '511104'])
@@ -561,7 +614,7 @@ test('planner: an April-shaped anchor plans with its resolved context + fillable
 })
 
 test('after the fix: a v1 plan (planned before the render context existed) is superseded at materialization / dispatch and re-planned; a v1 not_executable intent is re-planned under a new key', async () => {
-  const v1 = ftIntent({ row_spec: { ...ftIntent().row_spec, metadata: { ...ftIntent().row_spec.metadata, first_touch_silence: { anchor_queue_row_id: ANCHOR, version: 'first-touch-silence.v1' } } } })
+  const v1 = ftIntent({ row_spec: { ...ftIntent().row_spec, metadata: { ...ftIntent().row_spec.metadata, first_touch_silence: { anchor_queue_row_id: ANCHOR, version: 'first-touch-silence.v2' } } } })
   const r = await recheckFirstTouchIntent(v1, { supabase: recheckDb(), now: NOW })
   assert.deepEqual([r.ok, r.superseded, r.reason], [false, true, 'first_touch_plan_stale'])
   const calls = { transitions: [], enqueued: [] }

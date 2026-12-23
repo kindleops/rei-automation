@@ -43,10 +43,14 @@ import { NEVER_AUTOPILOT_CAMPAIGN_IDS, excludedFlagOf } from '../campaigns/campa
 import { resolveFollowUpPolicyForStage } from '../seller-flow/followup-policy-registry.js'
 import { confidentFirstName } from '../seller-flow/no-response-followup.js'
 import { personaValue, extractSignedPersonaName } from '../outbound/outbound-persona.js'
+import { personalizeTemplate } from '../../sms/personalize_template.js'
+import { prepareRenderedSmsForQueue } from '../../sms/sanitize.js'
 
 // v2 (2026-12-23 live incident: 50 of 50 materialized April intents had no renderable template): the plan carries
-// the anchor's resolved render context and the fillable template ids; a v1 plan is superseded and re-planned
-export const FIRST_TOUCH_SILENCE_VERSION = 'first-touch-silence.v2'
+// the anchor's resolved render context and the fillable template ids. v3 (review of 55379719): the name and the
+// address are the ones touch 1 actually showed; the chosen copy is rendered at plan time. An older plan is
+// superseded and re-planned
+export const FIRST_TOUCH_SILENCE_VERSION = 'first-touch-silence.v3'
 export const FIRST_TOUCH_KIND = 'first_touch_silence'
 export const FIRST_TOUCH_SOURCE = 'first_touch_silence'
 export const FIRST_TOUCH_MODE_KEY = 'followup_first_touch_mode'
@@ -198,11 +202,48 @@ export function templatePlaceholders(body = '') {
   const alias = { first_name: 'seller_first_name', city: 'property_city' }
   return [...new Set([...String(body).matchAll(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g)].map((m) => alias[m[1].toLowerCase()] || m[1].toLowerCase()))]
 }
+const titleCaps = (n) => (n && n.length > 1 && n === n.toUpperCase() ? n.charAt(0) + n.slice(1).toLowerCase() : n)
+const GREETING_RE = /^\s*(?:hi|hey|hello|hola|ol[aá])[\s,]+([^,.!?;:¡¿\n]+)/i
 /**
- * Pure. The anchor's render context, each value in a FIXED precedence: the anchor's columns →
- * metadata.template_variables → metadata.personalization → named metadata keys → the property / owner records
- * (→ for the agent, the name the seller actually saw signed in the touch-1 body). A seller first name must be a
- * confident person first name (never an entity, never a guess); an agent name is a persona first name.
+ * Pure. The first name touch 1 greeted the seller with ("Hi Maria, …" → Maria), or null (no greeting, or the
+ * greeting addressed no person: "Hi there", "Hi ACME HOLDINGS LLC"). The greeted phrase (up to the first
+ * punctuation, at most 4 words) must pass confidentFirstName as a whole, so an entity greeting is never cut down
+ * to a "first name"; its first word is the name.
+ */
+export function greetingNameOf(body = '') {
+  const m = GREETING_RE.exec(String(body ?? ''))
+  if (!m) return null
+  const phrase = clean(m[1]).split(/\s+/).slice(0, 4).join(' ')
+  return titleCaps(confidentFirstName(phrase))
+}
+const norm = (v) => clean(v).toLowerCase().replace(/\s+/g, ' ')
+const streetPart = (v) => clean(String(v ?? '').split(',')[0])
+/**
+ * Pure. The address as touch 1 showed it: the first candidate (in the fixed precedence) that appears in the
+ * touch-1 text, as the full string or its street part (before the first comma). null when none appears.
+ */
+export function touchAddressOf(body = '', candidates = []) {
+  const text = norm(body)
+  if (!text) return null
+  for (const c of candidates) {
+    for (const form of [clean(c), streetPart(c)]) {
+      if (form && text.includes(norm(form))) return form
+    }
+  }
+  return null
+}
+/**
+ * Pure. The anchor's render context, consistent with what touch 1 showed the seller:
+ *   seller_first_name  the name touch 1 greeted ("Hi/Hey/Hello/Hola/Olá <Name>") when it is a confident person
+ *                      first name — whatever the columns / owner records say now. Only when touch 1 greeted no
+ *                      name: the fixed precedence (columns → metadata.template_variables → metadata.personalization
+ *                      → named metadata keys → properties / master_owners), confident names only, ALL-CAPS
+ *                      title-cased. greeting_name_used tells which.
+ *   property_address   the first candidate (same precedence; full-address fallbacks by their street part) that
+ *                      APPEARS in the touch-1 text; none appears ⇒ address_mismatch = true (the thread is excluded)
+ *   agent_name         columns → template_variables → personalization → named metadata keys → the name signed in
+ *                      the touch-1 body (a persona first name; never a guess)
+ *   property_city      template_variables → personalization → metadata → properties
  * @param {{ anchor: object, property?: object|null, owner?: object|null }} a
  */
 export function resolveAnchorRenderContext({ anchor = {}, property = null, owner = null } = {}) {
@@ -212,32 +253,38 @@ export function resolveAnchorRenderContext({ anchor = {}, property = null, owner
   const pc = objOf(m.property_context)
   const p = objOf(property)
   const o = objOf(owner)
-  let seller_first_name = null
-  for (const v of [anchor.seller_first_name, tv.seller_first_name, tv.first_name, tv.owner_first_name, pz.seller_first_name, pz.first_name,
-    m.seller_first_name, m.seller_name, m.seller_display_name, p.owner_1_firstname, o.display_name]) {
-    seller_first_name = confidentFirstName(v)
-    // an ALL-CAPS record name ("MARIA LOPEZ") is greeted as a person writes it ("Maria")
-    if (seller_first_name && seller_first_name.length > 1 && seller_first_name === seller_first_name.toUpperCase()) {
-      seller_first_name = seller_first_name.charAt(0) + seller_first_name.slice(1).toLowerCase()
+  const body = clean(anchor.message_body) || clean(anchor.rendered_message)
+  let seller_first_name = greetingNameOf(body)
+  const greeting_name_used = Boolean(seller_first_name)
+  if (!seller_first_name) {
+    for (const v of [anchor.seller_first_name, tv.seller_first_name, tv.first_name, tv.owner_first_name, pz.seller_first_name, pz.first_name,
+      m.seller_first_name, m.seller_name, m.seller_display_name, p.owner_1_firstname, o.display_name]) {
+      seller_first_name = titleCaps(confidentFirstName(v))
+      if (seller_first_name) break
     }
-    if (seller_first_name) break
   }
   let agent_name = null
   for (const v of [anchor.agent_name, tv.agent_name, tv.agent_first_name, pz.agent_name, pz.agent_first_name,
-    m.agent_name, m.agent_first_name, m.selected_agent_display_name, m.agent_persona, extractSignedPersonaName(anchor.message_body || '')]) {
+    m.agent_name, m.agent_first_name, m.selected_agent_display_name, m.agent_persona, extractSignedPersonaName(body)]) {
     const pv = personaValue(v)
     if (pv?.first_name) { agent_name = pv.first_name; break }
   }
-  const property_address = firstClean([anchor.property_address, tv.property_address, pz.property_address, m.property_address, pc.address, p.property_address, p.property_address_full])
+  const addressCandidates = [anchor.property_address, tv.property_address, pz.property_address, m.property_address, pc.address, p.property_address, p.property_address_full]
+  const property_address = touchAddressOf(body, addressCandidates)
+  const address_mismatch = !property_address && addressCandidates.some((c) => clean(c))
   const property_city = firstClean([anchor.property_city, tv.property_city, tv.city, pz.property_city, m.property_city, pc.city, p.property_address_city])
-  return { seller_first_name, agent_name, property_address, property_city }
+  return { seller_first_name, agent_name, property_address, property_city, greeting_name_used, address_mismatch }
 }
+
 /** Pure. The approved templates (in the anchor's language, not yet sent on the thread) whose EVERY placeholder is filled. */
 export function fillableTemplates(templates = [], { language, context = {}, alreadySent = [] } = {}) {
   const sent = new Set((alreadySent || []).map(clean))
   return (templates || [])
     .filter((t) => lower(t.language) === lower(language) && clean(t.template_body) && !sent.has(clean(t.template_id)))
     .filter((t) => templatePlaceholders(t.template_body).every((name) => clean(context[name])))
+    // "…123 Main St, Tampa, FL 33602 in Tampa…": a {{property_city}} template is not fillable when the address
+    // already names the city
+    .filter((t) => !templatePlaceholders(t.template_body).includes('property_city') || !norm(context.property_address).includes(norm(context.property_city)))
     .sort((a, b) => clean(a.template_id).localeCompare(clean(b.template_id)))
 }
 
@@ -376,7 +423,7 @@ export async function loadRenderFacts(supabase, candidates = []) {
   const threads = [...new Set(candidates.map((c) => clean(c.thread_key)).filter(Boolean))]
   const read = async (q) => { const r = await q; if (r?.error) throw r.error; return Array.isArray(r?.data) ? r.data : [] }
   const [anchors, props, owners, sent] = await Promise.all([
-    ids.length ? read(supabase.from('send_queue').select('id,seller_first_name,agent_name,property_address,message_body,metadata').in('id', ids).limit(ids.length)) : [],
+    ids.length ? read(supabase.from('send_queue').select('id,seller_first_name,agent_name,property_address,message_body,rendered_message,metadata').in('id', ids).limit(ids.length)) : [],
     propIds.length ? read(supabase.from('properties').select('property_id,property_address,property_address_full,property_address_city,owner_1_firstname').in('property_id', propIds).limit(propIds.length)) : [],
     ownerIds.length ? read(supabase.from('master_owners').select('master_owner_id,display_name').in('master_owner_id', ownerIds).limit(ownerIds.length)) : [],
     threads.length ? read(supabase.from('send_queue').select('thread_key,template_id,queue_status,metadata').in('thread_key', threads).eq('type', 'followup').limit(5000)) : [],
@@ -395,13 +442,44 @@ export async function loadRenderFacts(supabase, candidates = []) {
   }
 }
 
-/** Pure. The render plan for one eligible candidate, or null when no approved template is fillable. */
-export function renderPlanFor(c = {}, plan = {}, { facts, templates = [] } = {}) {
+/**
+ * Render ONE template with the REAL renderer chain the resolver and the materializer use (personalizeTemplate →
+ * prepareRenderedSmsForQueue → the materializer's body validation). Pure but for the injected validator.
+ * @returns {{ ok: boolean, body?: string, reason?: string }}
+ */
+export function renderCheck(template = {}, context = {}, { validateBody = null } = {}) {
+  const personalization = {
+    seller_first_name: context.seller_first_name || null, first_name: context.seller_first_name || null, owner_name: context.seller_first_name || null,
+    agent_name: context.agent_name || null, property_address: context.property_address || null,
+    property_city: context.property_city || null, city: context.property_city || null,
+  }
+  const rendered = personalizeTemplate(template.template_body, personalization)
+  if (!rendered?.ok || !clean(rendered.text)) return { ok: false, reason: `personalize:${clean(rendered?.reason) || 'failed'}` }
+  const prepared = prepareRenderedSmsForQueue({ rendered_message_text: rendered.text, template_id: template.template_id, template_source: 'sms_templates' })
+  if (!prepared?.ok || !clean(prepared.text)) return { ok: false, reason: `prepare:${clean(prepared?.reason) || 'failed'}` }
+  if (typeof validateBody === 'function') {
+    const v = validateBody(prepared.text)
+    if (!v?.ok) return { ok: false, reason: `validate:${clean(v?.reason) || 'failed'}` }
+  }
+  return { ok: true, body: prepared.text }
+}
+
+/**
+ * Pure (but for the injected body validator). The render plan for one rule-eligible candidate:
+ *   { ok: true, context, templates }         every listed template is fillable AND renders through the real chain
+ *   { ok: false, reason }                    address_mismatch_touch1 | no_fillable_template | render_failed:<reason>
+ */
+export function renderPlanFor(c = {}, plan = {}, { facts, templates = [], validateBody = null } = {}) {
   const anchor = facts?.anchors?.get(clean(c.anchor_id))
-  if (!anchor) return null
+  if (!anchor) return { ok: false, reason: 'no_fillable_template' }
   const context = resolveAnchorRenderContext({ anchor, property: facts.properties?.get(clean(c.property_id)) || null, owner: facts.owners?.get(clean(c.master_owner_id)) || null })
+  if (context.address_mismatch) return { ok: false, reason: 'address_mismatch_touch1' }
   const list = fillableTemplates(templates, { language: plan.language, context, alreadySent: facts.sentBy?.get(clean(c.thread_key)) || [] })
-  return list.length ? { context, templates: list } : null
+  if (!list.length) return { ok: false, reason: 'no_fillable_template' }
+  const rendered = list.map((t) => ({ t, r: renderCheck(t, context, { validateBody }) }))
+  const good = rendered.filter((x) => x.r.ok).map((x) => x.t)
+  if (!good.length) return { ok: false, reason: `render_failed:${clean(rendered[0].r.reason).slice(0, 60)}` }
+  return { ok: true, context, templates: good }
 }
 
 const parseJson = (raw) => { if (raw && typeof raw === 'object') return raw; try { return JSON.parse(clean(raw) || 'null') } catch { return null } }
@@ -449,6 +527,8 @@ export async function runFirstTouchSilencePass(deps = {}) {
     return m.scheduleFollowUp(m.STAGE_NO_REPLY_FOLLOWUP_INTENT, ...a)
   })
   const page = { examined: 0, eligible: 0, planned: 0 }
+  // the materializer's own body validation (lazy: the lifecycle module imports this one)
+  const validateBody = deps.validateBodyImpl || (await import('./followup-lifecycle.js')).validateMaterializedBody
   const verdicts = rows.map((c) => ({ c, v: evaluateFirstTouchCandidate(c, { now, cadence, heldStates, policy, approvedLanguages, backfillSince: since }) }))
   // the render context of every rule-eligible candidate, in one batch (an unreadable read plans nothing)
   let facts
@@ -463,9 +543,11 @@ export async function runFirstTouchSilencePass(deps = {}) {
     let v = verdict
     let render = null
     if (v.eligible) {
-      render = renderPlanFor(c, v.plan, { facts, templates })
-      // a thread no approved template can be rendered for is excluded HERE (counted), never planned-then-not_executable
-      if (!render) v = { eligible: false, reason: 'no_fillable_template' }
+      const rp = renderPlanFor(c, v.plan, { facts, templates, validateBody })
+      // a thread whose copy cannot be rendered exactly as touch 1 spoke to it is excluded HERE (counted), in dry_run
+      // and live alike: never planned-then-not_executable
+      if (rp.ok) render = rp
+      else v = { eligible: false, reason: rp.reason }
     }
     bump(cursor.reasons, tallyKey(v.reason))
     if (!v.eligible) continue
@@ -473,6 +555,7 @@ export async function runFirstTouchSilencePass(deps = {}) {
     cursor.eligible += 1
     if (v.plan.due_now) cursor.eligible_due_now += 1
     if (render && !render.context.agent_name) bump(cursor, 'eligible_without_agent_name')
+    if (render?.context.greeting_name_used) bump(cursor, 'eligible_greeting_name_used')
     bump(cursor.eligible_by_language, v.plan.language)
     bump(cursor.eligible_by_step, v.plan.step_label)
     if (mode !== 'live') continue
