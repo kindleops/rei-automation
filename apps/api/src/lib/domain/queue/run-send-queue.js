@@ -216,6 +216,20 @@ export async function runSendQueue(
     };
   }
 
+  // FIRST-TOUCH SILENCE PLANNER (founder 2026-12-23): one page of the planner pass (sellers who never answered
+  // touch 1 → a lifecycle intent each, or a counted reason). Only while system_control.followup_first_touch_mode
+  // is dry_run (counts only) or live (absent = off). Runs before the materialization so a due intent it plans is
+  // materialized in this same run. Never blocks or fails the run.
+  if (!dry_run && deps.firstTouchPlanner !== false) {
+    try {
+      const planner = deps.runFirstTouchSilencePass || (await import("@/lib/domain/followups/first-touch-silence.js")).runFirstTouchSilencePass;
+      const pass = await planner({ supabase });
+      if (pass?.code && pass.code !== "FIRST_TOUCH_OFF") log_info("first_touch_silence.planner_page", { code: pass.code, mode: pass.mode || null, ...(pass.page || {}) });
+    } catch (planner_error) {
+      log_warn("first_touch_silence.planner_page_failed", { message: planner_error?.message || "unknown" });
+    }
+  }
+
   // FOLLOW-UP LIFECYCLE (owner P0 2026-10-17): materialize due follow-ups (rendered from the approved
   // template, validated, eligibility re-checked) into NONEMPTY send-ready rows BEFORE this run selects
   // claimable rows. Only while system_control.followup_execution_mode = live (absent = off); bounded

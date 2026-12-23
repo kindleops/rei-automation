@@ -31,6 +31,7 @@ import { WORKFORCE_FLAG, WORKFORCE_MODEL_INTERPRET_FLAG, workforceEnabled, model
 // off unless the row is exactly 'enabled'
 import { MANUAL_SEND_MODE_KEY, normalizeManualSendMode, MANUAL_SEND_MODE_ENABLED } from '../../src/lib/domain/queue/manual-send-authority.js'
 import { AGENT_TEXT_SWITCH_KEY, AGENT_TEXT_POLICY_KEY, agentTextSwitchOn } from '../../src/lib/domain/outreach/agent-text.js'
+import { FIRST_TOUCH_MODE_KEY, resolveFirstTouchMode } from '../../src/lib/domain/followups/first-touch-silence.js'
 import { DEV_FORCE_SEND_FLAG, DEV_FORCE_SEND_FLAG_VALUE, isDevForceSendExplicitlyAllowed } from '../../src/app/api/dev/force-send/route.js'
 // launch condition 7: the AGNTEI supervisor heartbeat key. Not a switch: without it no beat verifies, so every
 // automated send refuses (born CLOSED). It never turns anything on by being absent.
@@ -71,6 +72,8 @@ const NEW_SYSTEM_CONTROL_KEYS = Object.freeze({
   [SENDER_CONTINUITY_RELEASE_MODE_KEY]: (raw) => resolveSenderContinuityReleaseMode(raw) === 'live',
   // link #32 (owner correction 2026-10-29): the agents' own texts — only the literal 'true' (action_gateway.agent_text_refusal)
   [AGENT_TEXT_SWITCH_KEY]: (raw) => agentTextSwitchOn(raw),
+  // founder 2026-12-23: the first-touch silence follow-up planner (dry_run counts only; live plans)
+  [FIRST_TOUCH_MODE_KEY]: (raw) => resolveFirstTouchMode(raw) !== 'off',
 })
 // a brake, not a feature: absent = not stopped (every feature it brakes is itself off above)
 const BRAKES = Object.freeze(['queue_emergency_stop_at'])

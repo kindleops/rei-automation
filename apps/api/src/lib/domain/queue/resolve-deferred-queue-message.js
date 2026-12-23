@@ -20,6 +20,7 @@ import { filterTemplatesForProperty, isTemplateCompatibleWithProperty, canonical
 import { loadPropertyAssetRecord } from "@/lib/domain/queue/template-asset-guard.js";
 import {
   isNoResponseFollowUpRow,
+  loadThreadSentTemplateIds,
   resolveNoResponseFollowUpMessage,
 } from "@/lib/domain/seller-flow/no-response-followup.js";
 import {
@@ -215,6 +216,14 @@ export async function resolveDeferredQueueMessage(input_row = {}, deps = {}) {
       error: error?.message || "template_lookup_failed",
     });
     return { ok: false, resolved: false, reason: "template_lookup_failed" };
+  }
+
+  // A stage no-reply follow-up never repeats copy this seller already received (founder 2026-12-23: the
+  // first-touch silence chain sends up to three S1F follow-ups; each must be a different template).
+  // An unreadable history fails open to "none" (the step's use case already differs from the anchor's).
+  if (intent === "stage_no_reply" && templates.length > 0) {
+    const already_sent = await loadThreadSentTemplateIds(supabase, queue_row.thread_key || queue_row.to_phone_number);
+    if (already_sent.size > 0) templates = templates.filter((t) => !already_sent.has(clean(t.template_id || t.id)));
   }
 
   // Asset eligibility before any ordering: a nurture follow-up about a

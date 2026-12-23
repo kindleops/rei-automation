@@ -182,6 +182,27 @@ async function loadOutboundEvent(supabase, provider_message_sid) {
 }
 
 /**
+ * Is the delivered row a campaign touch 1 (ownership_check) or a first-touch silence follow-up? Those
+ * anchors are planned by the first-touch silence planner only. Unreadable ⇒ false (the generic path then
+ * runs exactly as before: it never plans for these anchors anyway, their events carry no use case).
+ */
+export async function isFirstTouchFamilyAnchor(supabase, queue_id) {
+  if (!clean(queue_id) || !supabase?.from) return false;
+  try {
+    const { data, error } = await supabase
+      .from("send_queue")
+      .select("type,touch_number,use_case_template,metadata")
+      .eq("id", queue_id)
+      .maybeSingle();
+    if (error || !data) return false;
+    if (lower(data.type) === "followup") return lower(data.metadata?.followup_kind) === "first_touch_silence";
+    return Number(data.touch_number) === 1 && lower(data.use_case_template) === "ownership_check";
+  } catch {
+    return false;
+  }
+}
+
+/**
  * rc-8.5.21 v3 (RT-33 / RT-45 / RT-46): a follow-up the system SHOULD own but cannot plan is never
  * silent. It is recorded as a HELD follow-up intent (the lifecycle's one record: state held + the reason,
  * the originating delivered anchor as its cause, the review requirement) — the supervisor's
@@ -699,6 +720,19 @@ async function scheduleFollowUpAfterDeliveryRun({
     const provenance = event_metadata.automation_provenance || {};
     const declared_followup_intent =
       clean(provenance.followup_intent) || clean(event_metadata.followup_intent) || null;
+
+    // founder 2026-12-23: while the first-touch silence planner is on (followup_first_touch_mode dry_run |
+    // live), a delivered campaign touch 1 / first-touch silence follow-up belongs to that planner
+    // (domain/followups/first-touch-silence.js); this trigger never starts a second chain for it.
+    let first_touch_mode = "off";
+    try {
+      first_touch_mode = lower(await getSystemValueImpl("followup_first_touch_mode")) || "off";
+    } catch {
+      first_touch_mode = "off";
+    }
+    if (["dry_run", "live"].includes(first_touch_mode) && (await isFirstTouchFamilyAnchor(supabase, outbound.queue_id))) {
+      return { ok: true, scheduled: false, reason: "owned_by_first_touch_silence", mode, thread_key: outbound.thread_key };
+    }
 
     const sent_at = outbound.sent_at || outbound.event_timestamp;
     const [inbound_after, outbound_after, pending_rows, lead_state] = await Promise.all([

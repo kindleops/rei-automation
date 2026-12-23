@@ -1,0 +1,316 @@
+// FIRST-TOUCH SILENCE FOLLOW-UPS (founder 2026-12-23: "Yes, turn them on"). A seller who never answered the
+// campaign's first text (touch 1, use case ownership_check) gets the approved S1F follow-up copy
+// (ownership_check_follow_up), on the ownership-stage cadence of the ONE follow-up policy registry
+// (followup-policy-registry.js: ownership_confirmation = no-reply delay 3 days, at most 3 automated follow-ups).
+//
+// WHY A PLANNER. Production never planned a single one: the delivery trigger (delivery-triggered-followup.js)
+// derives the stage plan from message_events.metadata template_use_case, which no campaign touch-1 event has ever
+// carried (0 of ~13.8k), the anchor row's language never reached the follow-up (a never-replied thread has no
+// seller reply to read it from, so every one would hold language_unknown), and the stage path re-used the
+// first-touch pool instead of the S1F copy. Nothing re-read the delivered backlog either (the missed-delivery
+// sweep looks back 48 h).
+//
+// HOW. One pass over the read-only candidate reader (PROPOSED_20261223120000_first_touch_followup_candidates.sql:
+// the thread's latest delivered touch 1 / first-touch follow-up + every exclusion fact), keyset-paged by
+// thread_key, one page per queue run (run-send-queue.js, beside the lifecycle materialization). The pure evaluator
+// decides; a live pass plans each eligible thread through the ONE writer (seller-followup-scheduler.scheduleFollowUp
+// → the follow-up lifecycle intent, idempotent per anchor). The lifecycle materializes it (render from the approved
+// template in the seller's language, the send-time contact guard, holds, sender health, the recipient-local
+// window, ≤ 2 texts per rolling 24 h) and the queue processor dispatches it under every brake.
+//
+// EXCLUSIONS (each a reason in the report): any seller reply at any time (a responder belongs to the agents);
+// anything we sent after the anchor; the opt-out / suppression lists; a suppressed, blocked, archived, terminal,
+// non-owner or legal-hold thread; an active automation hold (agents' operator holds included); a thread an AGNTEI
+// agent holds (action_gateway.lead_assignments, not released) or the AGNTEI supervisor locked; a campaign the
+// campaign autopilot policy excludes (excluded_campaign_ids + NEVER_AUTOPILOT_CAMPAIGN_IDS, excluded_flags such as
+// vacant); a held jurisdiction (default FL, Fla. Stat. 501.059 hold: property state, owner mailing state or a
+// Florida area code); the chain complete; an anchor before the explicit backfill instant; a language without
+// approved S1F copy; an unknown / unhealthy sender (thread continuity: never another number).
+//
+// SWITCHES (system_control, read fresh every pass; absent / invalid fails closed):
+//   followup_first_touch_mode            off (default) | dry_run (report only, writes nothing else) | live
+//   followup_first_touch_backfill_since  ISO instant: anchors delivered before it are never planned (required)
+//   followup_first_touch_held_states     JSON array of state codes held (absent ⇒ ["FL"]; [] lifts every hold)
+//   followup_execution_mode = live       required for live (the lifecycle is the only writer that can send)
+// Report: followup_first_touch_report (the last completed pass); progress: followup_first_touch_cursor.
+// Rollback: followup_first_touch_mode = 'off' (the materializer and the dispatch gate re-read it too).
+import { NEVER_AUTOPILOT_CAMPAIGN_IDS, excludedFlagOf } from '../campaigns/campaign-autopilot-policy.js'
+import { resolveFollowUpPolicyForStage } from '../seller-flow/followup-policy-registry.js'
+
+export const FIRST_TOUCH_SILENCE_VERSION = 'first-touch-silence.v1'
+export const FIRST_TOUCH_KIND = 'first_touch_silence'
+export const FIRST_TOUCH_SOURCE = 'first_touch_silence'
+export const FIRST_TOUCH_MODE_KEY = 'followup_first_touch_mode'
+export const FIRST_TOUCH_MODES = Object.freeze(['off', 'dry_run', 'live'])
+export const FIRST_TOUCH_BACKFILL_SINCE_KEY = 'followup_first_touch_backfill_since'
+export const FIRST_TOUCH_HELD_STATES_KEY = 'followup_first_touch_held_states'
+export const FIRST_TOUCH_REPORT_KEY = 'followup_first_touch_report'
+export const FIRST_TOUCH_CURSOR_KEY = 'followup_first_touch_cursor'
+export const FIRST_TOUCH_ANCHOR_USE_CASE = 'ownership_check'
+export const FIRST_TOUCH_FOLLOWUP_USE_CASE = 'ownership_check_follow_up'
+export const FIRST_TOUCH_STAGE = 'ownership_confirmation'
+export const CANDIDATES_RPC = 'followup_first_touch_candidates'
+/** Technical paging of the read-only candidate scan (one page per queue run). Not a send limit. */
+export const CANDIDATE_PAGE_SIZE = 500
+export const DEFAULT_HELD_STATES = Object.freeze(['FL'])
+/** Florida area codes (Fla. Stat. 501.059 protects Florida recipients; the number may sit outside the property state). */
+export const FL_AREA_CODES = Object.freeze(['239', '305', '321', '324', '352', '386', '407', '448', '561', '645', '656', '689', '727', '728', '754', '772', '786', '813', '850', '863', '904', '941', '954'])
+const AREA_CODES_BY_STATE = Object.freeze({ FL: FL_AREA_CODES })
+
+const clean = (v) => String(v ?? '').trim()
+const lower = (v) => clean(v).toLowerCase()
+const toMs = (v) => { const t = Date.parse(clean(v)); return Number.isFinite(t) ? t : null }
+const HOUR_MS = 3_600_000
+
+const BLOCKED_CONTACTABILITY = new Set(['opted_out', 'opt_out', 'dnc', 'do_not_contact', 'do_not_text', 'invalid', 'invalid_number', 'provider_blacklisted', 'wrong_number', 'wrong_person', 'suppressed', 'blocked', 'no_contact'])
+const CLOSED_DISPOSITIONS = new Set(['opt_out', 'opted_out', 'stop', 'dnc', 'do_not_contact', 'wrong_number', 'wrong_person', 'not_owner', 'non_owner', 'property_specific_non_owner', 'former_owner', 'former_owner_respondent', 'sold', 'sold_property', 'suppressed', 'unqualified', 'declined_unverified', 'ownership_declined_unverified', 'hostile_or_legal', 'dead', 'closed', 'not_interested'])
+const TERMINAL_STAGES = new Set(['closed', 'dead', 'closed_lost'])
+const TERMINAL_THREAD_STATUSES = new Set(['opted_out', 'opt_out', 'dnc', 'do_not_contact', 'wrong_number', 'wrong_person', 'dead', 'suppressed', 'closed_lost', 'not_owner'])
+const UNHEALTHY_SENDER = new Set(['disabled', 'inactive', 'failed', 'blocked', 'retired', 'paused', 'suspended', 'cooling', 'cooldown', 'quarantined'])
+
+// ── switches (pure) ──────────────────────────────────────────────────────────
+export function resolveFirstTouchMode(raw) {
+  const v = lower(raw).replace(/[-\s]+/g, '_')
+  return FIRST_TOUCH_MODES.includes(v) ? v : 'off'
+}
+/** Absent / blank / unparseable ⇒ the default hold (FL). An explicit [] lifts every hold. */
+export function resolveHeldStates(raw) {
+  if (raw === null || raw === undefined || clean(raw) === '') return [...DEFAULT_HELD_STATES]
+  let v = raw
+  if (typeof v === 'string') { try { v = JSON.parse(v) } catch { return [...DEFAULT_HELD_STATES] } }
+  if (!Array.isArray(v)) return [...DEFAULT_HELD_STATES]
+  const out = v.map((s) => clean(s).toUpperCase()).filter((s) => /^[A-Z]{2}$/.test(s))
+  if (out.length !== v.length) return [...DEFAULT_HELD_STATES]
+  return [...new Set(out)]
+}
+export function resolveBackfillSince(raw) {
+  const ms = toMs(raw)
+  return ms == null ? null : new Date(ms).toISOString()
+}
+/** The ownership-stage cadence from THE registry (no number of its own). */
+export function firstTouchCadence() {
+  const { policy } = resolveFollowUpPolicyForStage(FIRST_TOUCH_STAGE)
+  const days = Number(policy?.no_reply_delay_days)
+  return {
+    enabled: policy?.enabled === true && Number.isFinite(days) && days > 0,
+    delay_hours: Number.isFinite(Number(policy?.no_reply_delay_hours)) ? Number(policy.no_reply_delay_hours) : days * 24,
+    max_followups: Number(policy?.max_automated_followups) || 0,
+  }
+}
+
+/** The state codes a thread's evidence names (property state, owner mailing state, area code). Pure. */
+export function heldJurisdictionOf(c = {}, heldStates = DEFAULT_HELD_STATES) {
+  const held = new Set((heldStates || []).map((s) => clean(s).toUpperCase()))
+  if (!held.size) return null
+  for (const st of [clean(c.property_state).toUpperCase(), clean(c.mailing_state).toUpperCase()]) if (st && held.has(st)) return st
+  const digits = clean(c.thread_key).replace(/\D/g, '')
+  const npa = digits.length === 11 && digits.startsWith('1') ? digits.slice(1, 4) : digits.length === 10 ? digits.slice(0, 3) : ''
+  if (npa) for (const st of held) if ((AREA_CODES_BY_STATE[st] || []).includes(npa)) return st
+  return null
+}
+
+/** Is this campaign excluded by the campaign autopilot policy (ids, never-autopilot ids, excluded flags)? Pure. */
+export function campaignExclusionOf(c = {}, policy = null) {
+  const id = lower(c.campaign_id)
+  if (!id) return null
+  const ids = new Set([...(policy?.excluded_campaign_ids || []), ...NEVER_AUTOPILOT_CAMPAIGN_IDS].map(lower))
+  if (ids.has(id)) return 'campaign_excluded'
+  const flag = policy ? excludedFlagOf(policy, { id: c.campaign_id, name: c.campaign_name, metadata: c.campaign_metadata || {} }) : null
+  return flag ? `campaign_excluded_flag:${lower(flag).replace(/[^a-z0-9_]/g, '_').slice(0, 30)}` : null
+}
+
+/**
+ * Every rule for one candidate (a row of followup_first_touch_candidates). Pure.
+ * @returns {{ eligible: boolean, reason: string, plan?: object }}
+ */
+export function evaluateFirstTouchCandidate(c = {}, {
+  now = new Date(), cadence = firstTouchCadence(), heldStates = DEFAULT_HELD_STATES, policy = null,
+  approvedLanguages = [], backfillSince = null,
+} = {}) {
+  const no = (reason) => ({ eligible: false, reason })
+  if (!cadence.enabled) return no('stage_followups_disabled')
+  const kind = clean(c.anchor_kind)
+  if (kind !== 'touch_1' && kind !== 'first_touch_followup') return no('anchor_not_first_touch')
+  if (!clean(c.thread_key) || !clean(c.anchor_id)) return no('anchor_incomplete')
+  if (c.any_inbound === true) return no('seller_replied')
+  if (c.newer_outbound === true) return no('newer_outbound')
+  if (c.on_suppression_list === true) return no('phone_suppressed')
+  if (c.automation_suppressed === true) return no('automation_suppressed')
+  if (c.is_suppressed === true) return no('thread_suppressed')
+  if (BLOCKED_CONTACTABILITY.has(lower(c.contactability_status))) return no(`contact_blocked:${lower(c.contactability_status)}`)
+  if (CLOSED_DISPOSITIONS.has(lower(c.disposition))) return no(`disposition_closed:${lower(c.disposition)}`)
+  if (TERMINAL_STAGES.has(lower(c.lifecycle_stage))) return no(`terminal_stage:${lower(c.lifecycle_stage)}`)
+  if (TERMINAL_THREAD_STATUSES.has(lower(c.thread_status))) return no(`thread_terminal:${lower(c.thread_status)}`)
+  if (c.legal_hold === true) return no('legal_hold')
+  if (c.archived === true) return no('thread_archived')
+  if (c.automation_hold === true) return no('automation_hold')
+  if (c.agent_assigned === true) return no('agntei_agent_owned')
+  if (c.supervisor_locked === true) return no('supervisor_locked')
+  const campaign = campaignExclusionOf(c, policy)
+  if (campaign) return no(campaign)
+  const st = heldJurisdictionOf(c, heldStates)
+  if (st) return no(`held_jurisdiction:${st}`)
+  const step = Math.max(0, Number(c.prior_followups) || 0)
+  if (step >= cadence.max_followups) return no('chain_complete')
+  if (c.planned_for_anchor === true) return no('already_planned')
+  const delivered_ms = toMs(c.delivered_at) ?? toMs(c.sent_at)
+  if (delivered_ms == null) return no('anchor_delivered_at_missing')
+  const since_ms = toMs(backfillSince)
+  if (since_ms == null) return no('backfill_since_missing')
+  if (kind === 'touch_1' && delivered_ms < since_ms) return no('before_backfill_since')
+  const language = clean(c.language)
+  if (!language) return no('language_unknown')
+  if (!(approvedLanguages || []).some((l) => lower(l) === lower(language))) return no(`language_no_approved_copy:${language.replace(/[^A-Za-z ()-]/g, '').slice(0, 40)}`)
+  if (c.sender_found !== true || !clean(c.from_phone_number)) return no('sender_unknown')
+  const sh = [lower(c.sender_status), lower(c.sender_health)].find((s) => UNHEALTHY_SENDER.has(s))
+  if (sh) return no(`sender_unhealthy:${sh}`)
+  const now_ms = now instanceof Date ? now.getTime() : toMs(now) ?? Date.now()
+  const due_ms = delivered_ms + cadence.delay_hours * HOUR_MS
+  return {
+    eligible: true,
+    reason: 'first_touch_silence_eligible',
+    plan: { step, step_label: `fu${step + 1}`, anchor_at: new Date(delivered_ms).toISOString(), due_at: new Date(due_ms).toISOString(), due_now: due_ms <= now_ms, language, delay_hours: cadence.delay_hours },
+  }
+}
+
+/** The scheduleFollowUp context for an eligible candidate (the lifecycle intent's row spec). Pure. */
+export function buildFirstTouchScheduleContext(c = {}, plan = {}) {
+  const pick = (v) => clean(v) || null
+  return {
+    source: FIRST_TOUCH_SOURCE,
+    writer: FIRST_TOUCH_SOURCE,
+    followup_kind: FIRST_TOUCH_KIND,
+    stage: FIRST_TOUCH_STAGE,
+    stage_no_reply_hours: plan.delay_hours,
+    followup_anchor_at: plan.anchor_at,
+    followup_use_case: FIRST_TOUCH_FOLLOWUP_USE_CASE,
+    // one intent per delivered anchor: a replayed pass collapses onto the same intent (lifecycle intent key)
+    followup_dedupe_scope: `first_touch:${clean(c.anchor_id)}`,
+    skip_email_lane: true,
+    language: plan.language,
+    seller_first_name: pick(c.seller_first_name),
+    property_address: pick(c.property_address),
+    agent_name: pick(c.agent_name),
+    from_phone_number: pick(c.from_phone_number),
+    textgrid_number_id: pick(c.textgrid_number_id),
+    timezone: pick(c.timezone),
+    market: pick(c.market),
+    property_id: pick(c.property_id),
+    master_owner_id: pick(c.master_owner_id),
+    first_touch_silence: {
+      version: FIRST_TOUCH_SILENCE_VERSION,
+      anchor_queue_row_id: clean(c.anchor_id),
+      anchor_kind: clean(c.anchor_kind),
+      anchor_campaign_id: pick(c.campaign_id),
+      step: plan.step,
+      step_label: plan.step_label,
+      anchor_at: plan.anchor_at,
+    },
+  }
+}
+
+// ── reads ────────────────────────────────────────────────────────────────────
+async function readValue(supabase, key) {
+  const r = await supabase.from('system_control').select('value').eq('key', key).maybeSingle()
+  if (r?.error) throw r.error
+  return r?.data?.value ?? null
+}
+/** Is the first-touch planner live right now? Fresh read; unreadable ⇒ false (fail closed). */
+export async function firstTouchLive({ supabase = null, readSwitch = null } = {}) {
+  try {
+    const raw = typeof readSwitch === 'function' ? await readSwitch(FIRST_TOUCH_MODE_KEY) : supabase?.from ? await readValue(supabase, FIRST_TOUCH_MODE_KEY) : null
+    return resolveFirstTouchMode(raw) === 'live'
+  } catch {
+    return false
+  }
+}
+async function loadPolicy(supabase) {
+  const r = await supabase.from('campaign_autopilot_policy').select('*').order('seq', { ascending: false }).limit(1)
+  if (r?.error) throw r.error
+  return (Array.isArray(r?.data) ? r.data[0] : null) || { excluded_campaign_ids: [], excluded_flags: [] }
+}
+async function loadApprovedLanguages(supabase) {
+  const r = await supabase.from('sms_templates').select('language').eq('use_case', FIRST_TOUCH_FOLLOWUP_USE_CASE).eq('is_active', true).eq('safe_for_auto_reply', true).limit(200)
+  if (r?.error) throw r.error
+  return [...new Set((r?.data || []).map((t) => clean(t.language)).filter(Boolean))]
+}
+
+const parseJson = (raw) => { if (raw && typeof raw === 'object') return raw; try { return JSON.parse(clean(raw) || 'null') } catch { return null } }
+const bump = (o, k, n = 1) => { o[k] = (o[k] || 0) + n }
+const tallyKey = (reason) => clean(reason).slice(0, 80) || 'unknown'
+
+/**
+ * ONE page of the planner pass. Never throws (a failure is a code in the result).
+ * @param {{ supabase: object, now?: Date, pageSize?: number, scheduleImpl?: Function, lifecycleLiveImpl?: Function, writeValues?: Function }} deps
+ */
+export async function runFirstTouchSilencePass(deps = {}) {
+  const { supabase } = deps
+  const now = deps.now instanceof Date ? deps.now : new Date()
+  if (!supabase?.from || typeof supabase.rpc !== 'function') return { code: 'FIRST_TOUCH_UNWIRED' }
+  let mode
+  try { mode = resolveFirstTouchMode(await readValue(supabase, FIRST_TOUCH_MODE_KEY)) } catch { return { code: 'FIRST_TOUCH_SWITCH_UNREADABLE' } }
+  if (mode === 'off') return { code: 'FIRST_TOUCH_OFF', mode }
+  const writeValues = deps.writeValues || (async (pairs) => {
+    const at = now.toISOString()
+    const rows = Object.entries(pairs).map(([key, value]) => ({ key, value: typeof value === 'string' ? value : JSON.stringify(value), updated_at: at }))
+    const r = await supabase.from('system_control').upsert(rows, { onConflict: 'key' })
+    if (r?.error) throw r.error
+  })
+  let since, heldStates, policy, approvedLanguages, cursor
+  try {
+    since = resolveBackfillSince(await readValue(supabase, FIRST_TOUCH_BACKFILL_SINCE_KEY))
+    heldStates = resolveHeldStates(await readValue(supabase, FIRST_TOUCH_HELD_STATES_KEY))
+    policy = await loadPolicy(supabase)
+    approvedLanguages = await loadApprovedLanguages(supabase)
+    cursor = parseJson(await readValue(supabase, FIRST_TOUCH_CURSOR_KEY)) || {}
+  } catch (error) {
+    return { code: 'FIRST_TOUCH_CONFIG_UNREADABLE', mode, error: clean(error?.message).slice(0, 120) }
+  }
+  if (!since) return { code: 'FIRST_TOUCH_BACKFILL_SINCE_MISSING', mode }
+  if (mode === 'live') {
+    const lifecycleLive = deps.lifecycleLiveImpl || (async () => (await import('./followup-lifecycle.js')).lifecycleLive({ supabase }))
+    if (!(await lifecycleLive())) return { code: 'FIRST_TOUCH_LIFECYCLE_NOT_LIVE', mode }
+  }
+  // a pass is bound to its mode: a mode change starts a fresh pass (a dry-run tally never leaks into a live one)
+  if (cursor.mode !== mode || !clean(cursor.pass_started_at)) cursor = { mode, after: '', pass_started_at: now.toISOString(), pages: 0, examined: 0, reasons: {}, eligible: 0, eligible_due_now: 0, eligible_by_language: {}, eligible_by_step: {}, planned: 0, replayed: 0, plan_refused: {} }
+  const pageSize = Number(deps.pageSize) > 0 ? Math.floor(Number(deps.pageSize)) : CANDIDATE_PAGE_SIZE
+  const r = await supabase.rpc(CANDIDATES_RPC, { p_after_thread_key: clean(cursor.after), p_limit: pageSize, p_thread_key: null })
+  if (r?.error) return { code: 'FIRST_TOUCH_CANDIDATES_UNREADABLE', mode, error: clean(r.error.message).slice(0, 120) }
+  const rows = Array.isArray(r?.data) ? r.data : []
+  const cadence = firstTouchCadence()
+  const schedule = deps.scheduleImpl || (async (...a) => {
+    const m = await import('../seller-flow/seller-followup-scheduler.js')
+    return m.scheduleFollowUp(m.STAGE_NO_REPLY_FOLLOWUP_INTENT, ...a)
+  })
+  const page = { examined: 0, eligible: 0, planned: 0 }
+  for (const c of rows) {
+    page.examined += 1
+    cursor.examined += 1
+    const v = evaluateFirstTouchCandidate(c, { now, cadence, heldStates, policy, approvedLanguages, backfillSince: since })
+    bump(cursor.reasons, tallyKey(v.reason))
+    if (!v.eligible) continue
+    page.eligible += 1
+    cursor.eligible += 1
+    if (v.plan.due_now) cursor.eligible_due_now += 1
+    bump(cursor.eligible_by_language, v.plan.language)
+    bump(cursor.eligible_by_step, v.plan.step_label)
+    if (mode !== 'live') continue
+    let s
+    try { s = await schedule(clean(c.thread_key), buildFirstTouchScheduleContext(c, v.plan), supabase) } catch (error) { s = { ok: false, reason: `schedule_threw:${clean(error?.message).slice(0, 40)}` } }
+    if (s?.ok && s.followup_created) { page.planned += 1; cursor.planned += 1 } else if (s?.idempotent_replay || s?.reason === 'duplicate_followup_exists') cursor.replayed += 1
+    else bump(cursor.plan_refused, clean(s?.reason).slice(0, 60) || 'unknown')
+  }
+  cursor.pages += 1
+  const done = rows.length < pageSize
+  try {
+    if (done) {
+      const report = { ...cursor, after: undefined, version: FIRST_TOUCH_SILENCE_VERSION, pass_completed_at: now.toISOString(), backfill_since: since, held_states: heldStates, approved_languages: approvedLanguages, cadence }
+      await writeValues({ [FIRST_TOUCH_REPORT_KEY]: report, [FIRST_TOUCH_CURSOR_KEY]: { mode, after: '', pass_started_at: '' } })
+    } else {
+      await writeValues({ [FIRST_TOUCH_CURSOR_KEY]: { ...cursor, after: clean(rows[rows.length - 1].thread_key) } })
+    }
+  } catch (error) {
+    return { code: 'FIRST_TOUCH_PROGRESS_WRITE_FAILED', mode, page, error: clean(error?.message).slice(0, 120) }
+  }
+  return { code: done ? 'FIRST_TOUCH_PASS_COMPLETE' : 'FIRST_TOUCH_PAGE_DONE', mode, page }
+}

@@ -1,0 +1,281 @@
+// FIRST-TOUCH SILENCE FOLLOW-UPS (founder 2026-12-23 "Yes, turn them on"): sellers who never answered the campaign's
+// touch 1 get the approved S1F follow-up, on the ownership-stage cadence of the ONE policy registry, through the
+// follow-up lifecycle. Table tests over every exclusion, the planner pass in each mode, the lifecycle writer
+// contract (kind, use case, due, language, anchor identity), the kill switch at materialization and at dispatch,
+// and the no-repeat rule of the stage resolver.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+import {
+  evaluateFirstTouchCandidate, buildFirstTouchScheduleContext, runFirstTouchSilencePass, resolveFirstTouchMode, resolveHeldStates,
+  resolveBackfillSince, firstTouchCadence, heldJurisdictionOf, campaignExclusionOf, firstTouchLive,
+  FIRST_TOUCH_KIND, FIRST_TOUCH_MODE_KEY, FIRST_TOUCH_REPORT_KEY, FIRST_TOUCH_CURSOR_KEY, FIRST_TOUCH_FOLLOWUP_USE_CASE, CANDIDATES_RPC,
+} from '../../src/lib/domain/followups/first-touch-silence.js'
+import { materializeClaimedIntent, evaluateFollowUpIntentRowGate, MATERIALIZE_CODES as M } from '../../src/lib/domain/followups/followup-lifecycle.js'
+import { resolveFollowUpPlan, scheduleFollowUp, STAGE_NO_REPLY_FOLLOWUP_INTENT } from '../../src/lib/domain/seller-flow/seller-followup-scheduler.js'
+import { resolveDeferredQueueMessage } from '../../src/lib/domain/queue/resolve-deferred-queue-message.js'
+import { NEVER_AUTOPILOT_CAMPAIGN_IDS } from '../../src/lib/domain/campaigns/campaign-autopilot-policy.js'
+
+const NOW = new Date('2026-12-23T18:00:00.000Z')
+const SINCE = '2026-10-02T00:00:00.000Z'
+const POLICY = { excluded_campaign_ids: ['a99fe089-6fe5-4123-a78b-5f7319fee690'], excluded_flags: ['vacant'] }
+const LANGS = ['English', 'Spanish']
+const cand = (o = {}) => ({
+  anchor_id: '22222222-2222-4222-8222-222222222222', thread_key: '+13125550101', anchor_kind: 'touch_1', anchor_type: 'outbound', anchor_use_case: 'ownership_check',
+  delivered_at: '2026-12-10T16:00:00.000Z', sent_at: '2026-12-10T15:59:50.000Z', provider_message_id: 'SM1', campaign_id: 'cbc2a5d3-b4d4-4297-a168-1ac69e643ee0',
+  campaign_name: 'SFR - Minneapolis, Houston', campaign_status: 'completed', campaign_metadata: {}, language: 'English', property_state: 'IL', mailing_state: 'IL',
+  from_phone_number: '+13125550199', textgrid_number_id: 'tg1', property_id: 'p1', master_owner_id: 'm1', seller_first_name: 'Dana', property_address: '12 Oak St',
+  agent_name: 'Helen', timezone: 'America/Chicago', market: 'Chicago, IL', prior_followups: 0, any_inbound: false, newer_outbound: false, on_suppression_list: false,
+  automation_suppressed: false, thread_found: true, is_suppressed: false, contactability_status: '', disposition: '', lifecycle_stage: '', thread_status: '',
+  archived: false, legal_hold: false, automation_hold: false, agent_assigned: false, supervisor_locked: false, sender_status: 'active', sender_health: 'unverified',
+  sender_found: true, planned_for_anchor: false, ...o,
+})
+const evalOf = (o = {}, opts = {}) => evaluateFirstTouchCandidate(cand(o), { now: NOW, policy: POLICY, approvedLanguages: LANGS, backfillSince: SINCE, ...opts })
+
+test('switches fail closed: mode off unless dry_run | live; held states default FL; [] lifts; backfill instant parsed or null', () => {
+  for (const raw of [undefined, null, '', 'on', 'true', 'LIVE!']) assert.equal(resolveFirstTouchMode(raw), 'off')
+  assert.equal(resolveFirstTouchMode(' Live '), 'live')
+  assert.equal(resolveFirstTouchMode('dry-run'), 'dry_run')
+  for (const raw of [undefined, null, '', 'garbage', '{"a":1}', '["FL","Florida"]']) assert.deepEqual(resolveHeldStates(raw), ['FL'])
+  assert.deepEqual(resolveHeldStates('[]'), [])
+  assert.deepEqual(resolveHeldStates('["fl","tx"]'), ['FL', 'TX'])
+  assert.equal(resolveBackfillSince('nope'), null)
+  assert.equal(resolveBackfillSince('2026-10-02'), '2026-10-02T00:00:00.000Z')
+})
+
+test('cadence comes from THE registry (ownership_confirmation): 72 h after the delivered touch, at most 3 follow-ups', () => {
+  const c = firstTouchCadence()
+  assert.deepEqual(c, { enabled: true, delay_hours: 72, max_followups: 3 })
+  const v = evalOf()
+  assert.equal(v.eligible, true)
+  assert.equal(v.plan.due_at, '2026-12-13T16:00:00.000Z')
+  assert.equal(v.plan.due_now, true)
+  assert.equal(v.plan.step_label, 'fu1')
+  const fresh = evalOf({ delivered_at: '2026-12-22T16:00:00.000Z' })
+  assert.equal(fresh.eligible, true)
+  assert.equal(fresh.plan.due_now, false, 'a touch delivered < 72 h ago is planned for later, never sent early')
+  assert.equal(evalOf({ prior_followups: 2, anchor_kind: 'first_touch_followup' }).plan.step_label, 'fu3')
+  assert.equal(evalOf({ prior_followups: 3, anchor_kind: 'first_touch_followup' }).reason, 'chain_complete')
+})
+
+test('every exclusion is a named reason (EN / ES alike); nothing excluded is ever eligible', () => {
+  const table = [
+    [{ any_inbound: true }, 'seller_replied'],
+    [{ newer_outbound: true }, 'newer_outbound'],
+    [{ on_suppression_list: true }, 'phone_suppressed'],
+    [{ automation_suppressed: true }, 'automation_suppressed'],
+    [{ is_suppressed: true }, 'thread_suppressed'],
+    [{ contactability_status: 'opted_out' }, 'contact_blocked:opted_out'],
+    [{ contactability_status: 'invalid_number' }, 'contact_blocked:invalid_number'],
+    [{ contactability_status: 'wrong_number' }, 'contact_blocked:wrong_number'],
+    [{ disposition: 'wrong_number' }, 'disposition_closed:wrong_number'],
+    [{ disposition: 'opt_out' }, 'disposition_closed:opt_out'],
+    [{ disposition: 'not_owner' }, 'disposition_closed:not_owner'],
+    [{ disposition: 'sold' }, 'disposition_closed:sold'],
+    [{ disposition: 'declined_unverified' }, 'disposition_closed:declined_unverified'],
+    [{ lifecycle_stage: 'dead' }, 'terminal_stage:dead'],
+    [{ thread_status: 'dnc' }, 'thread_terminal:dnc'],
+    [{ legal_hold: true }, 'legal_hold'],
+    [{ archived: true }, 'thread_archived'],
+    [{ automation_hold: true }, 'automation_hold'],
+    [{ agent_assigned: true }, 'agntei_agent_owned'],
+    [{ supervisor_locked: true }, 'supervisor_locked'],
+    [{ campaign_id: 'a99fe089-6fe5-4123-a78b-5f7319fee690' }, 'campaign_excluded'],
+    [{ campaign_id: '8852771a-7738-4be3-bac8-abfb3846089b', campaign_name: 'Entity Graph · Properties · flags: Vacant Home · sms_eligible +1' }, 'campaign_excluded_flag:vacant'],
+    [{ property_state: 'FL' }, 'held_jurisdiction:FL'],
+    [{ mailing_state: 'FL' }, 'held_jurisdiction:FL'],
+    [{ thread_key: '+13055550101' }, 'held_jurisdiction:FL'],
+    [{ thread_key: '+19045550101' }, 'held_jurisdiction:FL'],
+    [{ planned_for_anchor: true }, 'already_planned'],
+    [{ delivered_at: null, sent_at: null }, 'anchor_delivered_at_missing'],
+    [{ delivered_at: '2026-09-30T16:00:00.000Z' }, 'before_backfill_since'],
+    [{ language: '' }, 'language_unknown'],
+    [{ language: 'Vietnamese' }, 'language_no_approved_copy:Vietnamese'],
+    [{ sender_found: false }, 'sender_unknown'],
+    [{ sender_health: 'cooling' }, 'sender_unhealthy:cooling'],
+    [{ sender_status: 'paused' }, 'sender_unhealthy:paused'],
+    [{ anchor_kind: 'manual_reply' }, 'anchor_not_first_touch'],
+  ]
+  for (const [o, reason] of table) {
+    for (const language of ['English', 'Spanish']) {
+      const v = evalOf({ language, ...o })
+      assert.equal(v.eligible, false, JSON.stringify(o))
+      assert.equal(v.reason, reason, JSON.stringify(o))
+    }
+  }
+  assert.equal(evalOf({ language: 'Spanish' }).eligible, true)
+  assert.equal(evalOf({ language: 'Spanish' }, { approvedLanguages: ['English'] }).reason, 'language_no_approved_copy:Spanish', 'Spanish waits for approved Spanish S1F copy')
+  assert.equal(evalOf({}, { backfillSince: null }).reason, 'backfill_since_missing')
+  assert.equal(evalOf({ property_state: 'FL' }, { heldStates: [] }).eligible, true, 'an explicit [] lifts the hold')
+  assert.equal(evalOf({ delivered_at: '2026-09-30T16:00:00.000Z', anchor_kind: 'first_touch_followup', prior_followups: 1 }).eligible, true, 'the backfill instant bounds touch-1 anchors, never a chain already started')
+  assert.equal(evalOf({ campaign_id: NEVER_AUTOPILOT_CAMPAIGN_IDS[0] }, { policy: { excluded_campaign_ids: [], excluded_flags: [] } }).reason, 'campaign_excluded', 'the never-autopilot list holds even with an empty policy')
+  assert.equal(heldJurisdictionOf(cand({ thread_key: '+16125550101' })), null)
+  assert.equal(campaignExclusionOf(cand({ campaign_id: null }), POLICY), null)
+})
+
+test('the writer contract: one lifecycle intent per anchor, kind first_touch_silence, S1F use case, due = delivered + 72 h, the anchor language and render context', async () => {
+  const v = evalOf({ language: 'Spanish' })
+  const ctx = buildFirstTouchScheduleContext(cand({ language: 'Spanish' }), v.plan)
+  assert.equal(ctx.followup_kind, FIRST_TOUCH_KIND)
+  assert.equal(ctx.followup_use_case, FIRST_TOUCH_FOLLOWUP_USE_CASE)
+  assert.equal(ctx.followup_dedupe_scope, 'first_touch:22222222-2222-4222-8222-222222222222')
+  assert.equal(ctx.language, 'Spanish')
+  const plan = resolveFollowUpPlan(STAGE_NO_REPLY_FOLLOWUP_INTENT, { stage: ctx.stage, stage_no_reply_hours: ctx.stage_no_reply_hours, anchor_at: ctx.followup_anchor_at })
+  assert.equal(plan.scheduled_for, '2026-12-13T16:00:00.000Z')
+
+  const rpcs = []
+  const sb = chainSupabase({ system_control: { followup_execution_mode: 'live' } }, { onRpc: (fn, args) => { rpcs.push({ fn, args }); return { ok: true, replay: false, intent: { id: 'i1', state: 'planned', due_at: args.p.due_at } } } })
+  const r = await scheduleFollowUp(STAGE_NO_REPLY_FOLLOWUP_INTENT, '+13125550101', ctx, sb)
+  assert.equal(r.ok, true)
+  assert.equal(r.lifecycle, true)
+  const p = rpcs.find((x) => x.fn === 'followup_intent_plan').args.p
+  assert.equal(p.kind, FIRST_TOUCH_KIND)
+  assert.equal(p.intent, 'stage_no_reply')
+  assert.equal(p.use_case, FIRST_TOUCH_FOLLOWUP_USE_CASE)
+  assert.equal(p.due_at, '2026-12-13T16:00:00.000Z')
+  assert.equal(p.row_spec.language, 'Spanish')
+  assert.equal(p.row_spec.seller_first_name, 'Dana')
+  assert.equal(p.row_spec.from_phone_number, '+13125550199')
+  assert.equal(p.row_spec.metadata.first_touch_silence.anchor_queue_row_id, '22222222-2222-4222-8222-222222222222')
+  assert.equal(p.row_spec.touch_number, undefined, 'never a campaign touch')
+  assert.equal(p.row_spec.campaign_id, undefined, 'never bound to the (completed) campaign')
+  const again = buildFirstTouchScheduleContext(cand({ language: 'Spanish' }), v.plan)
+  assert.equal(again.followup_dedupe_scope, ctx.followup_dedupe_scope, 'a replayed pass is the same intent key')
+})
+
+test('planner pass: off reads nothing else; dry_run counts and never plans; live needs the lifecycle; live plans only the eligible; a completed pass writes the report', async () => {
+  const rows = [cand(), cand({ thread_key: '+13125550102', anchor_id: 'a2', any_inbound: true }), cand({ thread_key: '+13125550103', anchor_id: 'a3', agent_assigned: true }), cand({ thread_key: '+13125550104', anchor_id: 'a4', language: 'Spanish' })]
+  const off = chainSupabase({ system_control: {} }, { onRpc: () => { throw new Error('must not read candidates') } })
+  assert.equal((await runFirstTouchSilencePass({ supabase: off, now: NOW })).code, 'FIRST_TOUCH_OFF')
+
+  const scheduled = []
+  const scheduleImpl = async (thread_key, ctx) => { scheduled.push({ thread_key, ctx }); return { ok: true, followup_created: true } }
+  const writes = []
+  const writeValues = async (pairs) => { writes.push(pairs) }
+  const base = { followup_first_touch_backfill_since: SINCE }
+  const dry = chainSupabase({ system_control: { ...base, [FIRST_TOUCH_MODE_KEY]: 'dry_run' }, sms_templates: LANGS.map((language) => ({ language })), campaign_autopilot_policy: [POLICY] }, { onRpc: (fn) => { assert.equal(fn, CANDIDATES_RPC); return rows } })
+  const d = await runFirstTouchSilencePass({ supabase: dry, now: NOW, scheduleImpl, writeValues })
+  assert.equal(d.code, 'FIRST_TOUCH_PASS_COMPLETE')
+  assert.equal(scheduled.length, 0, 'dry_run never plans')
+  const report = writes.at(-1)[FIRST_TOUCH_REPORT_KEY]
+  assert.equal(report.mode, 'dry_run')
+  assert.equal(report.examined, 4)
+  assert.equal(report.eligible, 2)
+  assert.deepEqual(report.eligible_by_language, { English: 1, Spanish: 1 })
+  assert.equal(report.reasons.seller_replied, 1)
+  assert.equal(report.reasons.agntei_agent_owned, 1)
+  assert.deepEqual(writes.at(-1)[FIRST_TOUCH_CURSOR_KEY], { mode: 'dry_run', after: '', pass_started_at: '' })
+
+  const missing = chainSupabase({ system_control: { [FIRST_TOUCH_MODE_KEY]: 'live' } }, { onRpc: () => rows })
+  assert.equal((await runFirstTouchSilencePass({ supabase: missing, now: NOW, scheduleImpl, writeValues })).code, 'FIRST_TOUCH_BACKFILL_SINCE_MISSING')
+
+  const live = chainSupabase({ system_control: { ...base, [FIRST_TOUCH_MODE_KEY]: 'live' }, sms_templates: LANGS.map((language) => ({ language })), campaign_autopilot_policy: [POLICY] }, { onRpc: () => rows })
+  assert.equal((await runFirstTouchSilencePass({ supabase: live, now: NOW, scheduleImpl, writeValues, lifecycleLiveImpl: async () => false })).code, 'FIRST_TOUCH_LIFECYCLE_NOT_LIVE')
+  assert.equal(scheduled.length, 0)
+  const l = await runFirstTouchSilencePass({ supabase: live, now: NOW, scheduleImpl, writeValues, lifecycleLiveImpl: async () => true })
+  assert.equal(l.code, 'FIRST_TOUCH_PASS_COMPLETE')
+  assert.deepEqual(scheduled.map((s) => s.thread_key).sort(), ['+13125550101', '+13125550104'])
+  assert.equal(writes.at(-1)[FIRST_TOUCH_REPORT_KEY].planned, 2)
+
+  // a full page is a partial pass: the cursor advances to the page's last thread, nothing is reported yet
+  writes.length = 0
+  const p = await runFirstTouchSilencePass({ supabase: dry, now: NOW, scheduleImpl, writeValues, pageSize: 4 })
+  assert.equal(p.code, 'FIRST_TOUCH_PAGE_DONE')
+  assert.equal(writes.at(-1)[FIRST_TOUCH_CURSOR_KEY].after, '+13125550104')
+  assert.equal(writes.at(-1)[FIRST_TOUCH_REPORT_KEY], undefined)
+
+  // unreadable exclusions fail closed
+  const broken = chainSupabase({ system_control: { ...base, [FIRST_TOUCH_MODE_KEY]: 'live' }, sms_templates: LANGS.map((language) => ({ language })) }, { onRpc: () => rows, failTables: ['campaign_autopilot_policy'] })
+  assert.equal((await runFirstTouchSilencePass({ supabase: broken, now: NOW, scheduleImpl, writeValues, lifecycleLiveImpl: async () => true })).code, 'FIRST_TOUCH_CONFIG_UNREADABLE')
+})
+
+test('kill switch: with followup_first_touch_mode off a first-touch intent is never materialized (no attempt spent) and its row never dispatches; other kinds are untouched', async () => {
+  const transitions = []
+  const enqueued = []
+  const mk = (ftMode) => ({
+    now: () => '2026-12-23T18:00:00.000Z',
+    readSwitch: async (k) => (k === 'followup_execution_mode' ? 'live' : k === FIRST_TOUCH_MODE_KEY ? ftMode : null),
+    transition: async (t) => { transitions.push(t); return { ok: true } },
+    loadThread: async () => ({ is_suppressed: false, last_inbound_at: null }),
+    holdCheck: async () => ({ held: false }), guard: async () => ({ blocked: false }), alreadySent: async () => false, languageFor: async () => 'English',
+    enqueue: async (row) => { enqueued.push(row); return { ok: true } },
+  })
+  const intent = { id: '33333333-3333-4333-8333-333333333333', kind: FIRST_TOUCH_KIND, thread_key: '+13125550101', state: 'materializing', lease_token: 't', attempts: 1, due_at: '2026-12-13T16:00:00.000Z', created_at: '2026-12-23T17:00:00.000Z', row_spec: { to_phone_number: '+13125550101', language: 'English', metadata: { intent: 'stage_no_reply', followup_use_case: FIRST_TOUCH_FOLLOWUP_USE_CASE } } }
+  for (const ftMode of [null, 'off', 'dry_run']) {
+    transitions.length = 0
+    const r = await materializeClaimedIntent(intent, mk(ftMode))
+    assert.equal(r.code, M.RETRY)
+    assert.equal(transitions[0].reason, 'deferred:first_touch_off')
+    assert.equal(transitions[0].refund, true)
+  }
+  assert.equal(enqueued.length, 0)
+  assert.equal(await firstTouchLive({ readSwitch: async () => { throw new Error('unreadable') } }), false)
+
+  const gateDeps = (ftMode, kind = FIRST_TOUCH_KIND) => ({
+    now: () => '2026-12-23T18:00:00.000Z',
+    readSwitch: async (k) => (k === FIRST_TOUCH_MODE_KEY ? ftMode : null),
+    loadIntent: async () => ({ id: 'i1', kind, state: 'ready', send_queue_id: 'q1', thread_key: '+13125550101', created_at: '2026-12-23T17:00:00.000Z' }),
+    loadThread: async () => ({ last_inbound_at: null }),
+    sentTexts: async () => [],
+  })
+  const row = { id: 'q1', message_body: 'Hey Dana, this is Helen again. Following up on 12 Oak St, are you the owner?', to_phone_number: '+13125550101', metadata: { followup_intent_id: 'i1' } }
+  const off = await evaluateFollowUpIntentRowGate(row, gateDeps('off'))
+  assert.equal(off.action, 'defer')
+  assert.equal(off.reason, 'first_touch_off')
+  assert.equal((await evaluateFollowUpIntentRowGate(row, gateDeps('live'))).action, 'proceed')
+  assert.equal((await evaluateFollowUpIntentRowGate(row, gateDeps('off', 'not_interested_nurture'))).action, 'proceed', 'other follow-up kinds ignore this switch')
+})
+
+test('stage no-reply copy never repeats a template this seller already received (FU2 / FU3 use a different S1F template)', async () => {
+  const templates = [
+    { template_id: '511103', use_case: FIRST_TOUCH_FOLLOWUP_USE_CASE, language: 'English', is_active: true, safe_for_auto_reply: true, template_body: "Hey {{seller_first_name}}, it's {{agent_name}} checking back on {{property_address}}. Do you still own it?" },
+    { template_id: '511104', use_case: FIRST_TOUCH_FOLLOWUP_USE_CASE, language: 'English', is_active: true, safe_for_auto_reply: true, template_body: 'Hey {{seller_first_name}}, this is {{agent_name}} again. Following up on {{property_address}}, are you the owner?' },
+  ]
+  const sb = (sent) => ({
+    from(table) {
+      const rows = table === 'sms_templates' ? templates : table === 'send_queue' ? sent.map((template_id) => ({ template_id, queue_status: 'delivered' })) : []
+      const chain = { select: () => chain, eq: () => chain, in: () => chain, order: () => chain, maybeSingle: async () => ({ data: null, error: null }), limit: async () => ({ data: rows, error: null }) }
+      return chain
+    },
+  })
+  const row = { id: null, thread_key: '+13125550101', to_phone_number: '+13125550101', use_case_template: FIRST_TOUCH_FOLLOWUP_USE_CASE, language: 'English', seller_first_name: 'Dana', property_address: '12 Oak St', agent_name: 'Helen', message_body: '', metadata: { deferred_message_resolution: true, intent: 'stage_no_reply', followup_use_case: FIRST_TOUCH_FOLLOWUP_USE_CASE } }
+  const first = await resolveDeferredQueueMessage(row, { supabase: sb([]) })
+  assert.equal(first.resolved, true)
+  const second = await resolveDeferredQueueMessage(row, { supabase: sb([first.template_id]) })
+  assert.equal(second.resolved, true)
+  assert.notEqual(second.template_id, first.template_id)
+  const none = await resolveDeferredQueueMessage(row, { supabase: sb(['511103', '511104']) })
+  assert.equal(none.resolved, false, 'every approved variant already sent: no follow-up rather than a repeat')
+})
+
+// ── a chainable in-memory Supabase (tables: arrays or { key: value } for system_control) ──
+function chainSupabase(tables = {}, { onRpc = () => null, failTables = [] } = {}) {
+  return {
+    rpc: async (fn, args) => {
+      try { return { data: await onRpc(fn, args), error: null } } catch (error) { throw error }
+    },
+    from(table) {
+      const filters = {}
+      const rowsOf = () => {
+        if (failTables.includes(table)) return { data: null, error: { message: `${table} unreadable` } }
+        if (table === 'system_control') {
+          const kv = tables.system_control || {}
+          const key = filters.key
+          return { data: key in kv ? { value: kv[key] } : null, error: null }
+        }
+        const t = tables[table]
+        return { data: Array.isArray(t) ? t : [], error: null }
+      }
+      const chain = {
+        select: () => chain, eq: (c, v) => { filters[c] = v; return chain }, in: () => chain, or: () => chain, gte: () => chain, lte: () => chain, gt: () => chain,
+        order: () => chain, limit: async () => rowsOf(), maybeSingle: async () => {
+          const r = rowsOf()
+          return { data: Array.isArray(r.data) ? r.data[0] || null : r.data, error: r.error }
+        },
+        upsert: async () => ({ error: null }), insert: async () => ({ error: null }), update: () => chain,
+        then: (res, rej) => Promise.resolve(rowsOf()).then(res, rej),
+      }
+      return chain
+    },
+  }
+}

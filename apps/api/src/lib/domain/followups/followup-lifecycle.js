@@ -43,6 +43,7 @@ import { propertyAddressIndex, questionsOf } from '../conversation-ai/property-f
 import { bareNoAnswer } from '../conversation-ai/answers.js'
 import { isBareNotInterested, isOwnershipConfirmation } from '../classification/ownership-answer-forms.js'
 import { resolveThreadContinuity } from '../conversation-ai/persona-continuity.js'
+import { FIRST_TOUCH_KIND, firstTouchLive } from './first-touch-silence.js'
 
 export const FOLLOWUP_LIFECYCLE_VERSION = 'followup-lifecycle.v1'
 export const LIFECYCLE_MODE_KEY = 'followup_execution_mode' // the same switch as 8.5.21-A (no new key)
@@ -524,6 +525,11 @@ export async function materializeClaimedIntent(intent, deps = {}) {
     return settle(intent, deps, { to: S.PLANNED, reason: 'deferred:lifecycle_off', refund: true, retry_at: iso(now + 15 * 60_000) })
   }
   if (!Object.keys(spec).length || !to_phone) return settle(intent, deps, { to: S.NOT_EXECUTABLE, reason: 'row_spec_missing' })
+  // 0b. founder 2026-12-23: a first-touch silence follow-up exists only while its own switch is live
+  //     (followup_first_touch_mode = 'off' is the one-statement rollback): untouched, no attempt spent
+  if (clean(intent.kind) === FIRST_TOUCH_KIND && !(await firstTouchLive({ supabase: deps.supabase, readSwitch: deps.readSwitch }))) {
+    return settle(intent, deps, { to: S.PLANNED, reason: 'deferred:first_touch_off', refund: true, retry_at: iso(now + 15 * 60_000) })
+  }
 
   // 1. the conversation moved on / the thread is suppressed
   const thread = await deps.loadThread(thread_key)
@@ -774,6 +780,11 @@ export async function evaluateFollowUpIntentRowGate(row = {}, deps = {}) {
   if (clean(intent.send_queue_id) !== clean(row.id)) return { applies: true, action: 'cancel', reason: 'followup_intent_not_bound_to_row' }
   if (![S.READY, S.DISPATCHED].includes(intent.state)) return { applies: true, action: 'cancel', reason: `followup_intent_${intent.state}` }
   if (!clean(row.message_body || row.message_text)) return { applies: true, action: 'cancel', reason: 'empty_message_body' }
+  // founder 2026-12-23: a first-touch silence follow-up sends only while followup_first_touch_mode = live
+  if (clean(intent.kind) === FIRST_TOUCH_KIND && !(await firstTouchLive({ supabase: deps.supabase, readSwitch: deps.readSwitch }))) {
+    const at = deps.now ? toMs(deps.now()) : Date.now()
+    return { applies: true, action: 'defer', reason: 'first_touch_off', defer_until: iso(at + 15 * 60_000) }
+  }
   // the automation-hold registry at the last second (Hartford / Maxwell / operator holds): a hold PAUSES the
   // row (the intent becomes held, visible); its release resumes it. A lookup failure defers.
   if (typeof deps.holdCheck === 'function') {
