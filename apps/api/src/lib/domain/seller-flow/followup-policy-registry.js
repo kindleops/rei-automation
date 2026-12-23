@@ -102,4 +102,15 @@ export function resolveFollowUpPolicyForStage(stage) {
   };
 }
 
+/**
+ * Use cases whose copy only makes sense after the seller went SILENT ("just following up on my earlier
+ * text…"): written for scheduled follow-ups (first-touch silence, founder 2026-12-23), never an answer to a
+ * message the seller just sent. The inbound auto-reply pools exclude them even when they are approved
+ * (safe_for_auto_reply = true is what the follow-up resolver needs).
+ */
+export const SILENCE_ONLY_USE_CASES = Object.freeze(new Set(["ownership_check_follow_up"]));
+export function isSilenceOnlyUseCase(use_case) {
+  return SILENCE_ONLY_USE_CASES.has(String(use_case ?? "").trim().toLowerCase());
+}
+
 export default FOLLOWUP_POLICY_BY_STAGE;

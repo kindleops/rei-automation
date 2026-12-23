@@ -1,4 +1,5 @@
 import { normalizePhone as normalizePhoneForPropertyDnc } from "@/lib/utils/phones.js";
+import { isSilenceOnlyUseCase } from "@/lib/domain/seller-flow/followup-policy-registry.js";
 import { resolvePropertyScopedRemoval, recordPropertyDoNotContact } from "@/lib/domain/seller-flow/property-scoped-removal.js";
 import { resolveDeclineFollowupPolicy, NO_FOLLOWUP_NEXT_ACTION } from "@/lib/domain/seller-flow/decline-followup-policy.js";
 import { getDefaultSupabaseClient } from "@/lib/supabase/default-client.js";
@@ -2100,6 +2101,8 @@ export async function selectSafeAutoReplyTemplate({
     }
 
     const route_candidates = (Array.isArray(data) ? data : [])
+      // silence-only follow-up copy (S1F) is never an answer to an inbound, approved or not
+      .filter((row) => !isSilenceOnlyUseCase(row.use_case))
       .filter((row) => {
         const matches = normalizeTemplateMatchValues(row);
         return matches.some((value) => allowed_matches.includes(value));

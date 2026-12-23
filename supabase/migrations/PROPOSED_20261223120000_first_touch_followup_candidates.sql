@@ -12,9 +12,11 @@
 --    SECURITY DEFINER (it reads action_gateway.lead_assignments and calls action_gateway.thread_ref_of, which
 --    service_role cannot), search_path pg_catalog, pg_temp, every relation schema-qualified; EXECUTE for
 --    service_role only.
--- 2. public.followup_intent_claim_except(...) — the lifecycle claim (followup_intent_claim, unchanged) with a kind
---    exclusion: while followup_first_touch_mode is not live the materializer claims through it with
---    ['first_touch_silence'], so those intents never consume the per-run claim budget of callbacks / nurtures.
+-- 2. public.followup_intent_claim_except(...) — the lifecycle claim (followup_intent_claim, unchanged) with kind
+--    filters (p_exclude_kinds / p_only_kinds). Fresh replies and live conversations come first (founder rule):
+--    while followup_first_touch_mode is live the materializer claims every OTHER kind first and fills only the
+--    remaining slots of the run with first_touch_silence (ordering, not a cap); while it is not live
+--    first_touch_silence is not claimed at all.
 -- 3. Partial indexes for the anchor scan (send_queue, ~34k rows) and the AGNTEI-ownership lookups
 --    (action_gateway.lead_assignments, ~6.4k rows), built non-concurrently inside the transaction: a brief SHARE
 --    lock on each table (well under a second at these sizes); lock_timeout 5 s makes it fail rather than queue
@@ -198,7 +200,7 @@ grant execute on function public.followup_first_touch_candidates(text, integer, 
 
 -- ── 2. the claim with a kind exclusion (followup_intent_claim, otherwise identical) ──
 create function public.followup_intent_claim_except(p_worker text, p_limit integer default 25, p_lead_seconds integer default 1800,
-  p_lease_seconds integer default 300, p_intent_id uuid default null, p_exclude_kinds text[] default null)
+  p_lease_seconds integer default 300, p_intent_id uuid default null, p_exclude_kinds text[] default null, p_only_kinds text[] default null)
 returns setof public.followup_intents
 language plpgsql
 security definer
@@ -215,6 +217,7 @@ begin
      where (state = 'planned' or (state = 'materializing' and lease_until < now()))
        and attempts >= max_attempts and (p_intent_id is null or id = p_intent_id)
        and (p_exclude_kinds is null or kind <> all (p_exclude_kinds))
+       and (p_only_kinds is null or kind = any (p_only_kinds))
     returning thread_key
   loop
     perform public.followup_intent_project(v_thread);
@@ -228,6 +231,7 @@ begin
        and attempts < max_attempts
        and (p_intent_id is null or id = p_intent_id)
        and (p_exclude_kinds is null or kind <> all (p_exclude_kinds))
+       and (p_only_kinds is null or kind = any (p_only_kinds))
      order by due_at, id
      limit greatest(1, least(coalesce(p_limit, 25), 200))
      for update skip locked
@@ -239,8 +243,8 @@ begin
     from c where f.id = c.id
   returning f.*;
 end $fn$;
-revoke all on function public.followup_intent_claim_except(text, integer, integer, integer, uuid, text[]) from public, anon, authenticated;
-grant execute on function public.followup_intent_claim_except(text, integer, integer, integer, uuid, text[]) to service_role;
+revoke all on function public.followup_intent_claim_except(text, integer, integer, integer, uuid, text[], text[]) from public, anon, authenticated;
+grant execute on function public.followup_intent_claim_except(text, integer, integer, integer, uuid, text[], text[]) to service_role;
 
 -- ── 3. supporting partial index (non-concurrent, brief lock: see header) ────
 set local lock_timeout = '5s';
@@ -260,7 +264,7 @@ declare n integer;
 begin
   select count(*) into n from public.followup_first_touch_candidates('', 50, null);
   if n < 1 then raise exception 'postcondition: followup_first_touch_candidates returned no rows as service_role'; end if;
-  if not has_function_privilege('service_role', 'public.followup_intent_claim_except(text,integer,integer,integer,uuid,text[])', 'execute') then
+  if not has_function_privilege('service_role', 'public.followup_intent_claim_except(text,integer,integer,integer,uuid,text[],text[])', 'execute') then
     raise exception 'postcondition: service_role cannot execute followup_intent_claim_except';
   end if;
 end $$;

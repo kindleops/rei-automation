@@ -259,6 +259,13 @@ export function followUpIntentKey({ thread_key, property_id = null, kind, due_at
   return `fi1.${crypto.createHash('sha256').update(`${FOLLOWUP_LIFECYCLE_VERSION}|${clean(thread_key)}|${clean(property_id)}|${clean(kind)}|${basis}`).digest('hex').slice(0, 40)}`
 }
 
+/** PostgREST "function not found" (PGRST202) or Postgres undefined_function (42883): the function is not installed. */
+export function isMissingFunctionError(error) {
+  const code = clean(error?.code)
+  if (code === 'PGRST202' || code === '42883') return true
+  return /could not find the function|function .* does not exist/i.test(clean(error?.message))
+}
+
 async function rpc(supabase, fn, args) {
   if (!supabase || typeof supabase.rpc !== 'function') throw Object.assign(new Error('followup_lifecycle_no_client'), { code: 'NO_CLIENT', transient: true })
   const r = await supabase.rpc(fn, args)
@@ -935,21 +942,25 @@ export function createFollowUpLifecycleDeps({ supabase, readSwitch = null, holdC
     supabase, readSwitch, now, worker,
     async claim({ worker: w, limit, lead_seconds, lease_seconds, intent_id = null }) {
       const args = { p_worker: w, p_limit: limit, p_lead_seconds: lead_seconds, p_lease_seconds: lease_seconds, p_intent_id: intent_id }
-      // founder 2026-12-23: while followup_first_touch_mode is not live, first-touch silence intents are not
-      // claimed at all (they never use the per-run budget of callbacks / nurtures). The excluding claim ships
-      // with PROPOSED_20261223120000_first_touch_followup_candidates.sql; without it no such intent can exist
-      // (the planner's reader is in the same file), so the plain claim is the fallback.
-      let data
-      if (!(await firstTouchLive({ supabase, readSwitch }))) {
-        try {
-          data = await rpc(supabase, 'followup_intent_claim_except', { ...args, p_exclude_kinds: [FIRST_TOUCH_KIND] })
-        } catch {
-          data = await rpc(supabase, 'followup_intent_claim', args)
-        }
-      } else {
-        data = await rpc(supabase, 'followup_intent_claim', args)
+      const rows = (data) => (Array.isArray(data) ? data : data ? [data] : [])
+      if (intent_id) return rows(await rpc(supabase, 'followup_intent_claim', args)) // a named intent (operator / dispatch run)
+      // founder 2026-12-23 (fresh replies and live conversations first): every OTHER kind is claimed first;
+      // first_touch_silence only fills the slots left in this run (ordering, never a cap), and is not claimed
+      // at all while followup_first_touch_mode is not live. The kind-filtered claim ships with
+      // PROPOSED_20261223120000_first_touch_followup_candidates.sql; only when that function is MISSING (no
+      // first-touch intent can exist without that file) is the plain claim the fallback. Any other error throws
+      // (the caller defers the run).
+      let others
+      try {
+        others = rows(await rpc(supabase, 'followup_intent_claim_except', { ...args, p_exclude_kinds: [FIRST_TOUCH_KIND], p_only_kinds: null }))
+      } catch (error) {
+        if (isMissingFunctionError(error)) return rows(await rpc(supabase, 'followup_intent_claim', args))
+        throw error
       }
-      return Array.isArray(data) ? data : data ? [data] : []
+      const room = Math.max(0, (Number(limit) || 25) - others.length)
+      if (!room || !(await firstTouchLive({ supabase, readSwitch }))) return others
+      const firstTouch = rows(await rpc(supabase, 'followup_intent_claim_except', { ...args, p_limit: room, p_exclude_kinds: null, p_only_kinds: [FIRST_TOUCH_KIND] }))
+      return [...others, ...firstTouch]
     },
     async transition({ id, token, to, reason, retry_at = null, refund = false, detail = {} }) {
       return obj(await rpc(supabase, 'followup_intent_transition', { p_id: id, p_token: token, p_to: to, p_reason: reason, p_retry_at: retry_at, p_refund_attempt: refund, p_detail: detail, p_actor: 'materializer' }))

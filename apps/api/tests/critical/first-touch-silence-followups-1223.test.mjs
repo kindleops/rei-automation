@@ -15,6 +15,8 @@ import { materializeClaimedIntent, evaluateFollowUpIntentRowGate, createFollowUp
 import { resolveFollowUpPlan, scheduleFollowUp, STAGE_NO_REPLY_FOLLOWUP_INTENT } from '../../src/lib/domain/seller-flow/seller-followup-scheduler.js'
 import { resolveDeferredQueueMessage } from '../../src/lib/domain/queue/resolve-deferred-queue-message.js'
 import { NEVER_AUTOPILOT_CAMPAIGN_IDS } from '../../src/lib/domain/campaigns/campaign-autopilot-policy.js'
+import { isSilenceOnlyUseCase } from '../../src/lib/domain/seller-flow/followup-policy-registry.js'
+import { selectSafeAutoReplyTemplate } from '../../src/lib/domain/seller-flow/apply-inbound-automation-decision.js'
 
 const NOW = new Date('2026-12-23T18:00:00.000Z')
 const SINCE = '2026-10-02T00:00:00.000Z'
@@ -381,16 +383,85 @@ test('dispatch gate: the same re-check at the last second (exclusion ⇒ cancel,
   assert.equal((await evaluateFollowUpIntentRowGate(row, deps(recheckDb()))).action, 'proceed')
 })
 
-test('claim: while the planner is not live first-touch intents are not claimed (the excluding claim), live claims everything; a missing excluding claim falls back', async () => {
-  for (const [mode, expected] of [['off', 'followup_intent_claim_except'], ['dry_run', 'followup_intent_claim_except'], ['live', 'followup_intent_claim']]) {
-    const seen = []
-    const sb = chainSupabase({ system_control: { [FIRST_TOUCH_MODE_KEY]: mode } }, { onRpc: (fn, args) => { seen.push({ fn, args }); return [] } })
-    await createFollowUpLifecycleDeps({ supabase: sb }).claim({ worker: 'w', limit: 25, lead_seconds: 1800, lease_seconds: 300 })
-    assert.equal(seen[0].fn, expected, mode)
-    if (expected === 'followup_intent_claim_except') assert.deepEqual(seen[0].args.p_exclude_kinds, [FIRST_TOUCH_KIND])
+// in-memory followup_intent_claim / _except (kind filters, due_at order, limit)
+function claimDb(intents, { mode = 'live', exceptError = null } = {}) {
+  const calls = []
+  const pool = intents.map((i) => ({ ...i }))
+  const sb = chainSupabase({ system_control: { [FIRST_TOUCH_MODE_KEY]: mode } }, { onRpc: (fn, args) => {
+    calls.push({ fn, args })
+    if (fn === 'followup_intent_claim_except' && exceptError) throw exceptError
+    const due = pool.filter((i) => i.state === 'planned' && (!args.p_exclude_kinds || !args.p_exclude_kinds.includes(i.kind)) && (!args.p_only_kinds || args.p_only_kinds.includes(i.kind)))
+      .sort((a, b) => a.due_at.localeCompare(b.due_at) || a.id.localeCompare(b.id)).slice(0, args.p_limit)
+    for (const i of due) i.state = 'materializing'
+    return due
+  } })
+  return { sb, calls }
+}
+const backlog = () => [
+  ...Array.from({ length: 100 }, (_, n) => ({ id: `ft${String(n).padStart(3, '0')}`, kind: FIRST_TOUCH_KIND, state: 'planned', due_at: `2026-10-${String(1 + (n % 28)).padStart(2, '0')}T12:00:00Z` })),
+  { id: 'cb1', kind: 'seller_requested_callback', state: 'planned', due_at: '2026-12-23T17:00:00Z' },
+  { id: 'nu1', kind: 'not_interested_nurture', state: 'planned', due_at: '2026-12-23T17:05:00Z' },
+  { id: 'nu2', kind: 'not_interested_nurture', state: 'planned', due_at: '2026-12-23T17:10:00Z' },
+]
+
+test('claim order (fresh replies and live conversations first): 100 overdue first-touch intents never hold back 3 due callbacks / nurtures; first-touch only fills the remaining slots', async () => {
+  const { sb, calls } = claimDb(backlog(), { mode: 'live' })
+  const claimed = await createFollowUpLifecycleDeps({ supabase: sb }).claim({ worker: 'w', limit: 25, lead_seconds: 1800, lease_seconds: 300 })
+  assert.deepEqual(claimed.slice(0, 3).map((i) => i.id), ['cb1', 'nu1', 'nu2'], 'the 3 are claimed in the first run, ahead of older first-touch due dates')
+  assert.equal(claimed.length, 25, 'ordering, not a cap: the run is still filled')
+  assert.equal(claimed.filter((i) => i.kind === FIRST_TOUCH_KIND).length, 22)
+  assert.deepEqual(calls.map((c) => [c.fn, c.args.p_exclude_kinds, c.args.p_only_kinds, c.args.p_limit]), [
+    ['followup_intent_claim_except', [FIRST_TOUCH_KIND], null, 25],
+    ['followup_intent_claim_except', null, [FIRST_TOUCH_KIND], 22],
+  ])
+  // a full run of other kinds leaves no slot: first-touch waits for the next run
+  const many = claimDb([...backlog(), ...Array.from({ length: 30 }, (_, n) => ({ id: `nx${n}`, kind: 'not_interested_nurture', state: 'planned', due_at: '2026-12-23T16:00:00Z' }))], { mode: 'live' })
+  const full = await createFollowUpLifecycleDeps({ supabase: many.sb }).claim({ worker: 'w', limit: 25, lead_seconds: 1800, lease_seconds: 300 })
+  assert.equal(full.filter((i) => i.kind === FIRST_TOUCH_KIND).length, 0)
+  assert.equal(many.calls.length, 1)
+})
+
+test('claim while the planner is not live: first-touch intents are never claimed (no budget used); off / dry_run alike', async () => {
+  for (const mode of [null, 'off', 'dry_run']) {
+    const { sb, calls } = claimDb(backlog(), { mode })
+    const claimed = await createFollowUpLifecycleDeps({ supabase: sb }).claim({ worker: 'w', limit: 25, lead_seconds: 1800, lease_seconds: 300 })
+    assert.deepEqual(claimed.map((i) => i.id), ['cb1', 'nu1', 'nu2'], String(mode))
+    assert.equal(calls.length, 1)
   }
-  const seen = []
-  const sb = chainSupabase({ system_control: {} }, { onRpc: (fn) => { seen.push(fn); if (fn === 'followup_intent_claim_except') throw new Error('Could not find the function'); return [] } })
-  await createFollowUpLifecycleDeps({ supabase: sb }).claim({ worker: 'w', limit: 25, lead_seconds: 1800, lease_seconds: 300 })
-  assert.deepEqual(seen, ['followup_intent_claim_except', 'followup_intent_claim'])
+})
+
+test('claim fallback only when the kind-filtered claim is MISSING (PGRST202 / 42883); any other error defers the run (throws)', async () => {
+  for (const exceptError of [Object.assign(new Error('Could not find the function public.followup_intent_claim_except'), { code: 'PGRST202' }), Object.assign(new Error('function does not exist'), { code: '42883' })]) {
+    const { sb, calls } = claimDb(backlog(), { mode: 'live', exceptError })
+    await createFollowUpLifecycleDeps({ supabase: sb }).claim({ worker: 'w', limit: 25, lead_seconds: 1800, lease_seconds: 300 })
+    assert.deepEqual(calls.map((c) => c.fn), ['followup_intent_claim_except', 'followup_intent_claim'], exceptError.code)
+  }
+  for (const exceptError of [Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' }), new Error('fetch failed')]) {
+    const { sb, calls } = claimDb(backlog(), { mode: 'live', exceptError })
+    await assert.rejects(createFollowUpLifecycleDeps({ supabase: sb }).claim({ worker: 'w', limit: 25, lead_seconds: 1800, lease_seconds: 300 }))
+    assert.deepEqual(calls.map((c) => c.fn), ['followup_intent_claim_except'], 'never the unfiltered claim on a transient error')
+  }
+})
+
+test('A3: approved S1F copy (safe_for_auto_reply) is never an inbound auto-reply, in either auto-reply pool', async () => {
+  assert.equal(isSilenceOnlyUseCase('ownership_check_follow_up'), true)
+  assert.equal(isSilenceOnlyUseCase(' Ownership_Check_Follow_Up '), true)
+  assert.equal(isSilenceOnlyUseCase('ownership_check'), false)
+  assert.equal(isSilenceOnlyUseCase('consider_selling_follow_up'), false)
+  const s1f = { template_id: '511104', id: 'u-511104', use_case: FIRST_TOUCH_FOLLOWUP_USE_CASE, stage_code: 'S1F', stage_label: 'Stage 1 Follow-Up', template_name: 'ownership_check_follow_up_S1F_English_511104',
+    language: 'English', reply_mode: 'auto', property_type_scope: 'Follow-Up', allowed_property_groups: null, prohibited_property_groups: null, is_active: true, safe_for_auto_reply: true,
+    template_body: 'Hey {{seller_first_name}}, this is {{agent_name}} again. Following up on {{property_address}}, are you the owner?' }
+  const db = chainSupabase({ sms_templates: [s1f] })
+  const r = await selectSafeAutoReplyTemplate({
+    supabaseClient: db,
+    classification: { primary_intent: 'unclear', language: 'English' },
+    decision: { route_hint: FIRST_TOUCH_FOLLOWUP_USE_CASE, allowed_template_stages: [FIRST_TOUCH_FOLLOWUP_USE_CASE, 'S1F'] },
+    context: { summary: { language_preference: 'English' } },
+  })
+  assert.equal(r.template, null, 'even when a route names it, the S1F row is not a candidate')
+  // the source of both pools applies the predicate (the legacy plan pool reads by exact use case)
+  const fs = await import('node:fs')
+  const src = (f) => fs.readFileSync(new URL(`../../src/lib/domain/seller-flow/${f}`, import.meta.url), 'utf8')
+  assert.match(src('apply-inbound-automation-decision.js'), /filter\(\(row\) => !isSilenceOnlyUseCase\(row\.use_case\)\)/)
+  assert.match(src('resolve-seller-auto-reply-plan.js'), /!isSilenceOnlyUseCase\(t\.use_case\)/)
 })

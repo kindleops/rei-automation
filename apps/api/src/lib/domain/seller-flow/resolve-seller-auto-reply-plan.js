@@ -1,4 +1,5 @@
 import { hasSupabaseConfig, supabase } from "@/lib/supabase/client.js";
+import { isSilenceOnlyUseCase } from "@/lib/domain/seller-flow/followup-policy-registry.js";
 import { includesAnyWholeWord } from "@/lib/domain/compliance/whole-word.js";
 import { warn } from "@/lib/logging/logger.js";
 import crypto from "crypto";
@@ -453,7 +454,8 @@ export async function resolveSellerAutoReplyPlan(input = {}) {
       if (tmplErr) throw tmplErr;
 
       const eligible = (candidates || []).filter(
-        (t) => t.safe_for_auto_reply !== false // null is treated as eligible until column is backfilled
+        // null is treated as eligible until column is backfilled; silence-only follow-up copy never answers an inbound
+        (t) => t.safe_for_auto_reply !== false && !isSilenceOnlyUseCase(t.use_case)
       );
 
       // Prefer exact language; English is acceptable fallback
