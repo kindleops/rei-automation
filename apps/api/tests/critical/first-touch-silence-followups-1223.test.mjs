@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import {
   evaluateFirstTouchCandidate, buildFirstTouchScheduleContext, runFirstTouchSilencePass, resolveFirstTouchMode, resolveHeldStates,
   resolveBackfillSince, firstTouchCadence, heldJurisdictionOf, campaignExclusionOf, firstTouchLive, recheckFirstTouchIntent, firstTouchAnchorOf,
-  FIRST_TOUCH_KIND, FIRST_TOUCH_MODE_KEY, FIRST_TOUCH_REPORT_KEY, FIRST_TOUCH_CURSOR_KEY, FIRST_TOUCH_FOLLOWUP_USE_CASE, CANDIDATES_RPC,
+  FIRST_TOUCH_KIND, FIRST_TOUCH_SILENCE_VERSION, resolveAnchorRenderContext, fillableTemplates, templatePlaceholders, renderPlanFor, FIRST_TOUCH_MODE_KEY, FIRST_TOUCH_REPORT_KEY, FIRST_TOUCH_CURSOR_KEY, FIRST_TOUCH_FOLLOWUP_USE_CASE, CANDIDATES_RPC,
 } from '../../src/lib/domain/followups/first-touch-silence.js'
 import { materializeClaimedIntent, evaluateFollowUpIntentRowGate, createFollowUpLifecycleDeps, MATERIALIZE_CODES as M } from '../../src/lib/domain/followups/followup-lifecycle.js'
 import { resolveFollowUpPlan, scheduleFollowUp, STAGE_NO_REPLY_FOLLOWUP_INTENT } from '../../src/lib/domain/seller-flow/seller-followup-scheduler.js'
@@ -32,6 +32,16 @@ const cand = (o = {}) => ({
   archived: false, legal_hold: false, automation_hold: false, agent_assigned: false, supervisor_locked: false, sender_status: 'active', sender_health: 'unverified',
   sender_found: true, planned_for_anchor: false, closed_for_anchor: 0, property_sold: false, thread_campaigns: [], ...o,
 })
+// the approved S1F copy as production holds it (EN 511101–511104, ES es-1..es-3)
+const S1F = [
+  ['511101', 'English', '{{seller_first_name}}, just following up on my earlier text about {{property_address}} in {{property_city}}, are you the owner there?'],
+  ['511102', 'English', '{{seller_first_name}}, just circling back on {{property_address}}, are you the owner there?'],
+  ['511103', 'English', "Hey {{seller_first_name}}, it's {{agent_name}} checking back on {{property_address}}. Do you still own it?"],
+  ['511104', 'English', 'Hey {{seller_first_name}}, this is {{agent_name}} again. Following up on {{property_address}}, are you the owner?'],
+  ['lc-ownership-check-follow-up-es-1', 'Spanish', 'Hola {{seller_first_name}}, soy {{agent_name}} otra vez. ¿Es usted el dueño de {{property_address}}?'],
+  ['lc-ownership-check-follow-up-es-2', 'Spanish', 'Hola {{seller_first_name}}, soy {{agent_name}}. Solo le doy seguimiento a mi mensaje sobre {{property_address}}. ¿Sigue siendo usted el dueño?'],
+  ['lc-ownership-check-follow-up-es-3', 'Spanish', 'Hola {{seller_first_name}}, le escribo otra vez sobre {{property_address}}. ¿Es usted el propietario?'],
+].map(([template_id, language, template_body]) => ({ template_id, language, template_body, use_case: 'ownership_check_follow_up', is_active: true, safe_for_auto_reply: true, quarantine_state: 'active', property_type_scope: 'Follow-Up' }))
 const evalOf = (o = {}, opts = {}) => evaluateFirstTouchCandidate(cand(o), { now: NOW, policy: POLICY, approvedLanguages: LANGS, backfillSince: SINCE, ...opts })
 
 test('switches fail closed: mode off unless dry_run | live; held states default FL; [] lifts; backfill instant parsed or null', () => {
@@ -120,7 +130,8 @@ test('every exclusion is a named reason (EN / ES alike); nothing excluded is eve
 
 test('the writer contract: one lifecycle intent per anchor, kind first_touch_silence, S1F use case, due = delivered + 72 h, the anchor language and render context', async () => {
   const v = evalOf({ language: 'Spanish' })
-  const ctx = buildFirstTouchScheduleContext(cand({ language: 'Spanish' }), v.plan)
+  const RENDER = { context: { seller_first_name: 'Dana', agent_name: 'Helen', property_address: '12 Oak St', property_city: null }, templates: [{ template_id: 'lc-ownership-check-follow-up-es-1' }] }
+  const ctx = buildFirstTouchScheduleContext(cand({ language: 'Spanish' }), v.plan, RENDER)
   assert.equal(ctx.followup_kind, FIRST_TOUCH_KIND)
   assert.equal(ctx.followup_use_case, FIRST_TOUCH_FOLLOWUP_USE_CASE)
   assert.equal(ctx.followup_dedupe_scope, 'first_touch:22222222-2222-4222-8222-222222222222')
@@ -144,7 +155,7 @@ test('the writer contract: one lifecycle intent per anchor, kind first_touch_sil
   assert.equal(p.row_spec.metadata.first_touch_silence.anchor_queue_row_id, '22222222-2222-4222-8222-222222222222')
   assert.equal(p.row_spec.touch_number, undefined, 'never a campaign touch')
   assert.equal(p.row_spec.campaign_id, undefined, 'never bound to the (completed) campaign')
-  const again = buildFirstTouchScheduleContext(cand({ language: 'Spanish' }), v.plan)
+  const again = buildFirstTouchScheduleContext(cand({ language: 'Spanish' }), v.plan, RENDER)
   assert.equal(again.followup_dedupe_scope, ctx.followup_dedupe_scope, 'a replayed pass is the same intent key')
   assert.equal(buildFirstTouchScheduleContext(cand({ closed_for_anchor: 1 }), v.plan).followup_dedupe_scope, 'first_touch:22222222-2222-4222-8222-222222222222:r1', 'after an intent closed unsent, a new plan is a new key')
   assert.equal(firstTouchAnchorOf({ row_spec: p.row_spec }), '22222222-2222-4222-8222-222222222222')
@@ -160,7 +171,8 @@ test('planner pass: off reads nothing else; dry_run counts and never plans; live
   const writes = []
   const writeValues = async (pairs) => { writes.push(pairs) }
   const base = { followup_first_touch_backfill_since: SINCE }
-  const dry = chainSupabase({ system_control: { ...base, [FIRST_TOUCH_MODE_KEY]: 'dry_run' }, sms_templates: LANGS.map((language) => ({ language })), campaign_autopilot_policy: [POLICY] }, { onRpc: (fn) => { assert.equal(fn, CANDIDATES_RPC); return rows } })
+  const anchorRows = rows.map((r) => ({ id: r.anchor_id, seller_first_name: 'Dana', agent_name: 'Helen', property_address: '12 Oak St', message_body: 'Hi Dana, this is Helen. Do you still own 12 Oak St?', metadata: {} }))
+  const dry = chainSupabase({ system_control: { ...base, [FIRST_TOUCH_MODE_KEY]: 'dry_run' }, sms_templates: S1F, campaign_autopilot_policy: [POLICY], send_queue: anchorRows }, { onRpc: (fn) => { assert.equal(fn, CANDIDATES_RPC); return rows } })
   const d = await runFirstTouchSilencePass({ supabase: dry, now: NOW, scheduleImpl, writeValues })
   assert.equal(d.code, 'FIRST_TOUCH_PASS_COMPLETE')
   assert.equal(scheduled.length, 0, 'dry_run never plans')
@@ -176,7 +188,7 @@ test('planner pass: off reads nothing else; dry_run counts and never plans; live
   const missing = chainSupabase({ system_control: { [FIRST_TOUCH_MODE_KEY]: 'live' } }, { onRpc: () => rows })
   assert.equal((await runFirstTouchSilencePass({ supabase: missing, now: NOW, scheduleImpl, writeValues })).code, 'FIRST_TOUCH_BACKFILL_SINCE_MISSING')
 
-  const live = chainSupabase({ system_control: { ...base, [FIRST_TOUCH_MODE_KEY]: 'live' }, sms_templates: LANGS.map((language) => ({ language })), campaign_autopilot_policy: [POLICY] }, { onRpc: () => rows })
+  const live = chainSupabase({ system_control: { ...base, [FIRST_TOUCH_MODE_KEY]: 'live' }, sms_templates: S1F, campaign_autopilot_policy: [POLICY], send_queue: anchorRows }, { onRpc: () => rows })
   assert.equal((await runFirstTouchSilencePass({ supabase: live, now: NOW, scheduleImpl, writeValues, lifecycleLiveImpl: async () => false })).code, 'FIRST_TOUCH_LIFECYCLE_NOT_LIVE')
   assert.equal(scheduled.length, 0)
   const l = await runFirstTouchSilencePass({ supabase: live, now: NOW, scheduleImpl, writeValues, lifecycleLiveImpl: async () => true })
@@ -192,7 +204,7 @@ test('planner pass: off reads nothing else; dry_run counts and never plans; live
   assert.equal(writes.at(-1)[FIRST_TOUCH_REPORT_KEY], undefined)
 
   // unreadable exclusions fail closed
-  const broken = chainSupabase({ system_control: { ...base, [FIRST_TOUCH_MODE_KEY]: 'live' }, sms_templates: LANGS.map((language) => ({ language })) }, { onRpc: () => rows, failTables: ['campaign_autopilot_policy'] })
+  const broken = chainSupabase({ system_control: { ...base, [FIRST_TOUCH_MODE_KEY]: 'live' }, sms_templates: S1F }, { onRpc: () => rows, failTables: ['campaign_autopilot_policy'] })
   assert.equal((await runFirstTouchSilencePass({ supabase: broken, now: NOW, scheduleImpl, writeValues, lifecycleLiveImpl: async () => true })).code, 'FIRST_TOUCH_CONFIG_UNREADABLE')
 })
 
@@ -292,11 +304,11 @@ function chainSupabase(tables = {}, { onRpc = () => null, failTables = [] } = {}
 const ANCHOR = '22222222-2222-4222-8222-222222222222'
 const ftIntent = (o = {}) => ({ id: '44444444-4444-4444-8444-444444444444', kind: FIRST_TOUCH_KIND, thread_key: '+13125550101', property_id: 'p1', master_owner_id: 'm1', state: 'materializing', lease_token: 't', attempts: 1, materialize_seq: 1,
   due_at: '2026-12-13T16:00:00.000Z', created_at: '2026-12-23T17:00:00.000Z',
-  row_spec: { to_phone_number: '+13125550101', from_phone_number: '+13125550199', language: 'English', seller_first_name: 'Dana', use_case_template: FIRST_TOUCH_FOLLOWUP_USE_CASE, metadata: { intent: 'stage_no_reply', followup_use_case: FIRST_TOUCH_FOLLOWUP_USE_CASE, first_touch_silence: { anchor_queue_row_id: ANCHOR } } }, ...o })
+  row_spec: { to_phone_number: '+13125550101', from_phone_number: '+13125550199', language: 'English', seller_first_name: 'Dana', use_case_template: FIRST_TOUCH_FOLLOWUP_USE_CASE, metadata: { intent: 'stage_no_reply', followup_use_case: FIRST_TOUCH_FOLLOWUP_USE_CASE, first_touch_silence: { anchor_queue_row_id: ANCHOR, version: FIRST_TOUCH_SILENCE_VERSION } } }, ...o })
 // the DB as the re-check sees it: config rows + the reader's ONE row for the thread (after planning: o changes it)
 const recheckDb = (o = {}, { rpcError = false, rows = null, held = undefined } = {}) => chainSupabase({
   system_control: { [FIRST_TOUCH_MODE_KEY]: 'live', followup_execution_mode: 'live', followup_first_touch_backfill_since: SINCE, ...(held === undefined ? {} : { followup_first_touch_held_states: held }) },
-  sms_templates: LANGS.map((language) => ({ language })), campaign_autopilot_policy: [POLICY],
+  sms_templates: S1F, campaign_autopilot_policy: [POLICY],
 }, { onRpc: (fn, args) => {
   if (rpcError) throw new Error('reader down')
   assert.equal(fn, CANDIDATES_RPC)
@@ -464,4 +476,100 @@ test('A3: approved S1F copy (safe_for_auto_reply) is never an inbound auto-reply
   const src = (f) => fs.readFileSync(new URL(`../../src/lib/domain/seller-flow/${f}`, import.meta.url), 'utf8')
   assert.match(src('apply-inbound-automation-decision.js'), /filter\(\(row\) => !isSilenceOnlyUseCase\(row\.use_case\)\)/)
   assert.match(src('resolve-seller-auto-reply-plan.js'), /!isSilenceOnlyUseCase\(t\.use_case\)/)
+})
+
+// ── live incident 2026-12-23 10:37Z: 50 of 50 materialized April intents 'unfillable_placeholder' ──
+const aprilAnchor = (o = {}) => ({ id: ANCHOR, seller_first_name: null, agent_name: null, property_address: null,
+  message_body: 'Hi Maria, this is Helen. I invest in Tulsa. Are you still the owner of 41 Elm St?',
+  metadata: { seller_name: 'MARIA LOPEZ', agent_persona: 'Helen Carter', agent_first_name: 'Helen', property_address: '41 Elm St' }, ...o })
+
+test('render context: an April-shaped anchor (values only in metadata) resolves name, agent and address in the fixed precedence; entity names never become a first name', () => {
+  assert.deepEqual(resolveAnchorRenderContext({ anchor: aprilAnchor(), property: { property_address_city: 'Tulsa' } }),
+    { seller_first_name: 'Maria', agent_name: 'Helen', property_address: '41 Elm St', property_city: 'Tulsa' })
+  // columns win over metadata
+  assert.equal(resolveAnchorRenderContext({ anchor: aprilAnchor({ seller_first_name: 'Rosa', agent_name: 'Sam' }) }).seller_first_name, 'Rosa')
+  assert.equal(resolveAnchorRenderContext({ anchor: aprilAnchor({ seller_first_name: 'Rosa', agent_name: 'Sam' }) }).agent_name, 'Sam')
+  // template_variables, then personalization, then named keys
+  assert.equal(resolveAnchorRenderContext({ anchor: aprilAnchor({ metadata: { template_variables: { seller_first_name: 'Ana' }, personalization: { seller_first_name: 'Eva' }, seller_name: 'Lia Moss' } }) }).seller_first_name, 'Ana')
+  assert.equal(resolveAnchorRenderContext({ anchor: aprilAnchor({ metadata: { personalization: { seller_first_name: 'Eva' }, seller_name: 'Lia Moss' } }) }).seller_first_name, 'Eva')
+  // an entity is skipped, the owner record is the last resort
+  const entity = resolveAnchorRenderContext({ anchor: aprilAnchor({ metadata: { seller_name: 'ACME HOLDINGS LLC' } }), property: { owner_1_firstname: 'Ruth', property_address: '9 Pine Rd' } })
+  assert.equal(entity.seller_first_name, 'Ruth')
+  assert.equal(entity.property_address, '9 Pine Rd')
+  // the agent the seller SAW (signed in the touch-1 body) when nothing else names it
+  assert.equal(resolveAnchorRenderContext({ anchor: aprilAnchor({ metadata: { seller_name: 'Maria Lopez' } }) }).agent_name, 'Helen')
+  assert.deepEqual(templatePlaceholders('{{ seller_first_name }} {{city}} {{first_name}} {{agent_name}}'), ['seller_first_name', 'property_city', 'agent_name'])
+})
+
+test('template choice: every placeholder fillable; no agent name ⇒ only templates without {{agent_name}} (EN 511102 / ES es-3); nothing fillable ⇒ none', () => {
+  const full = { seller_first_name: 'Maria', agent_name: 'Helen', property_address: '41 Elm St', property_city: 'Tulsa' }
+  assert.deepEqual(fillableTemplates(S1F, { language: 'English', context: full }).map((t) => t.template_id), ['511101', '511102', '511103', '511104'])
+  const noAgent = { ...full, agent_name: null, property_city: null }
+  assert.deepEqual(fillableTemplates(S1F, { language: 'English', context: noAgent }).map((t) => t.template_id), ['511102'])
+  assert.deepEqual(fillableTemplates(S1F, { language: 'Spanish', context: noAgent }).map((t) => t.template_id), ['lc-ownership-check-follow-up-es-3'])
+  assert.deepEqual(fillableTemplates(S1F, { language: 'English', context: { ...full, seller_first_name: null } }), [], 'no first name: no template (never "Hi ,")')
+  assert.deepEqual(fillableTemplates(S1F, { language: 'English', context: { ...full, property_address: null } }), [])
+  assert.deepEqual(fillableTemplates(S1F, { language: 'English', context: noAgent, alreadySent: ['511102'] }), [], 'a template already sent on the thread does not count')
+})
+
+test('planner: an April-shaped anchor plans with its resolved context + fillable ids and RENDERS (no placeholder, no empty name); no agent ⇒ an agent-free template; nothing fillable ⇒ excluded at plan time (no_fillable_template), never planned', async () => {
+  const rows = [
+    cand({ thread_key: '+13125550101', anchor_id: 'a1', delivered_at: '2026-04-27T16:00:00.000Z', property_id: 'p1', master_owner_id: 'm1' }),
+    cand({ thread_key: '+13125550102', anchor_id: 'a2', delivered_at: '2026-04-27T16:00:00.000Z', property_id: 'p2', master_owner_id: 'm2', language: 'Spanish' }),
+    cand({ thread_key: '+13125550103', anchor_id: 'a3', delivered_at: '2026-04-27T16:00:00.000Z', property_id: 'p3', master_owner_id: 'm3' }),
+  ]
+  const send_queue = [
+    aprilAnchor({ id: 'a1' }),
+    aprilAnchor({ id: 'a2', message_body: 'Hola Maria, ¿sigue siendo usted el dueño de 41 Elm St?', metadata: { seller_name: 'Maria Lopez', property_address: '41 Elm St' } }),
+    aprilAnchor({ id: 'a3', message_body: 'Do you still own the property?', metadata: { seller_name: 'ACME HOLDINGS LLC' } }),
+  ]
+  const sb = chainSupabase({ system_control: { followup_first_touch_backfill_since: '2026-04-22T00:00:00Z', [FIRST_TOUCH_MODE_KEY]: 'live' }, sms_templates: S1F, campaign_autopilot_policy: [POLICY],
+    send_queue, properties: [{ property_id: 'p3', property_address: null }], master_owners: [{ master_owner_id: 'm3', display_name: 'ACME HOLDINGS LLC' }] }, { onRpc: () => rows })
+  const scheduled = []
+  const writes = []
+  const r = await runFirstTouchSilencePass({ supabase: sb, now: NOW, writeValues: async (p) => writes.push(p), lifecycleLiveImpl: async () => true, scheduleImpl: async (thread_key, ctx) => { scheduled.push({ thread_key, ctx }); return { ok: true, followup_created: true } } })
+  assert.equal(r.code, 'FIRST_TOUCH_PASS_COMPLETE')
+  assert.deepEqual(scheduled.map((x) => x.thread_key), ['+13125550101', '+13125550102'], 'the entity-only thread is never planned')
+  const report = writes.at(-1)[FIRST_TOUCH_REPORT_KEY]
+  assert.equal(report.reasons.no_fillable_template, 1)
+  assert.equal(report.eligible, 2)
+  assert.equal(report.eligible_without_agent_name, 1)
+  const en = scheduled[0].ctx
+  assert.deepEqual([en.seller_first_name, en.agent_name, en.property_address], ['Maria', 'Helen', '41 Elm St'])
+  assert.deepEqual(en.first_touch_silence.fillable_template_ids, ['511102', '511103', '511104'])
+  assert.equal(en.first_touch_silence.version, FIRST_TOUCH_SILENCE_VERSION)
+  const es = scheduled[1].ctx
+  assert.equal(es.agent_name, null)
+  assert.deepEqual(es.first_touch_silence.fillable_template_ids, ['lc-ownership-check-follow-up-es-3'])
+
+  // the resolver renders the planned row exactly as the materializer would (row_spec = the scheduler payload)
+  const render = async (ctx, language) => {
+    const row = { id: null, thread_key: ctx.first_touch_silence ? '+13125550101' : null, to_phone_number: '+13125550101', use_case_template: FIRST_TOUCH_FOLLOWUP_USE_CASE, language,
+      seller_first_name: ctx.seller_first_name, property_address: ctx.property_address, agent_name: ctx.agent_name, message_body: '',
+      metadata: { deferred_message_resolution: true, intent: 'stage_no_reply', followup_use_case: FIRST_TOUCH_FOLLOWUP_USE_CASE, property_city: ctx.property_city, first_touch_silence: ctx.first_touch_silence } }
+    const db = { from(table) { const rows = table === 'sms_templates' ? S1F.filter((t) => t.language === language) : []; const c = { select: () => c, eq: () => c, in: () => c, order: () => c, maybeSingle: async () => ({ data: null, error: null }), limit: async () => ({ data: rows, error: null }) }; return c } }
+    return resolveDeferredQueueMessage(row, { supabase: db })
+  }
+  const enBody = await render(en, 'English')
+  assert.equal(enBody.resolved, true)
+  assert.equal(enBody.template_id, '511102')
+  assert.doesNotMatch(enBody.message_body, /\{\{|,\s*,|^\s*,|Hi ,|Hey ,/)
+  assert.match(enBody.message_body, /^Maria, just circling back on 41 Elm St/)
+  const esBody = await render(es, 'Spanish')
+  assert.equal(esBody.template_id, 'lc-ownership-check-follow-up-es-3', 'no agent name: never a guessed persona')
+  assert.match(esBody.message_body, /^Hola Maria, le escribo otra vez sobre 41 Elm St/)
+})
+
+test('after the fix: a v1 plan (planned before the render context existed) is superseded at materialization / dispatch and re-planned; a v1 not_executable intent is re-planned under a new key', async () => {
+  const v1 = ftIntent({ row_spec: { ...ftIntent().row_spec, metadata: { ...ftIntent().row_spec.metadata, first_touch_silence: { anchor_queue_row_id: ANCHOR, version: 'first-touch-silence.v1' } } } })
+  const r = await recheckFirstTouchIntent(v1, { supabase: recheckDb(), now: NOW })
+  assert.deepEqual([r.ok, r.superseded, r.reason], [false, true, 'first_touch_plan_stale'])
+  const calls = { transitions: [], enqueued: [] }
+  const m = await materializeClaimedIntent(v1, liveMatDeps(recheckDb(), calls))
+  assert.equal(m.code, M.SUPERSEDED)
+  assert.equal(calls.enqueued.length, 0)
+  // the reader no longer counts a superseded / not_executable intent as planned; the next plan is a new key
+  const v = evalOf({ planned_for_anchor: false, closed_for_anchor: 1 })
+  assert.equal(v.eligible, true)
+  assert.match(buildFirstTouchScheduleContext(cand({ closed_for_anchor: 1 }), v.plan, { context: {}, templates: [] }).followup_dedupe_scope, /:r1$/)
 })

@@ -89,8 +89,9 @@ function buildRowPersonalization(queue_row = {}) {
     owner_name: display_name || first_name || null,
     seller_display_name: display_name || first_name || null,
     property_address: clean(queue_row.property_address) || null,
-    property_city: clean(queue_row.property_city) || null,
-    city: clean(queue_row.property_city) || null,
+    // the row has no property_city column: a plan that resolved it carries it in metadata
+    property_city: clean(queue_row.property_city) || clean(queue_row?.metadata?.property_city) || null,
+    city: clean(queue_row.property_city) || clean(queue_row?.metadata?.property_city) || null,
     market_name: clean(queue_row.market) || null,
     property_type: clean(queue_row.property_type) || null,
     phone_e164: clean(queue_row.to_phone_number) || null,
@@ -224,6 +225,12 @@ export async function resolveDeferredQueueMessage(input_row = {}, deps = {}) {
   if (intent === "stage_no_reply" && templates.length > 0) {
     const already_sent = await loadThreadSentTemplateIds(supabase, queue_row.thread_key || queue_row.to_phone_number);
     if (already_sent.size > 0) templates = templates.filter((t) => !already_sent.has(clean(t.template_id || t.id)));
+    // a first-touch silence plan names the templates whose EVERY placeholder it filled (plan time): only those
+    const fillable = queue_row?.metadata?.first_touch_silence?.fillable_template_ids;
+    if (Array.isArray(fillable)) {
+      const allowed = new Set(fillable.map((v) => clean(v)));
+      templates = templates.filter((t) => allowed.has(clean(t.template_id || t.id)));
+    }
     // a deterministic choice (the read has no order): the lowest template id first
     templates = [...templates].sort((a, b) => clean(a.template_id || a.id).localeCompare(clean(b.template_id || b.id)));
   }

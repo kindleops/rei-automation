@@ -41,8 +41,12 @@
 // planner plans a fresh intent for that anchor, so nothing ages past the final gate's 24 h re-authorization).
 import { NEVER_AUTOPILOT_CAMPAIGN_IDS, excludedFlagOf } from '../campaigns/campaign-autopilot-policy.js'
 import { resolveFollowUpPolicyForStage } from '../seller-flow/followup-policy-registry.js'
+import { confidentFirstName } from '../seller-flow/no-response-followup.js'
+import { personaValue, extractSignedPersonaName } from '../outbound/outbound-persona.js'
 
-export const FIRST_TOUCH_SILENCE_VERSION = 'first-touch-silence.v1'
+// v2 (2026-12-23 live incident: 50 of 50 materialized April intents had no renderable template): the plan carries
+// the anchor's resolved render context and the fillable template ids; a v1 plan is superseded and re-planned
+export const FIRST_TOUCH_SILENCE_VERSION = 'first-touch-silence.v2'
 export const FIRST_TOUCH_KIND = 'first_touch_silence'
 export const FIRST_TOUCH_SOURCE = 'first_touch_silence'
 export const FIRST_TOUCH_MODE_KEY = 'followup_first_touch_mode'
@@ -186,9 +190,61 @@ export function evaluateFirstTouchCandidate(c = {}, {
   }
 }
 
+// ── render context (founder rule: never a body with a missing name, never "Hi ,") ──────────────────────
+const objOf = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {})
+const firstClean = (list) => { for (const v of list) { const x = clean(v); if (x) return x } return null }
+/** The placeholder names a template body uses (aliases folded: first_name → seller_first_name, city → property_city). */
+export function templatePlaceholders(body = '') {
+  const alias = { first_name: 'seller_first_name', city: 'property_city' }
+  return [...new Set([...String(body).matchAll(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g)].map((m) => alias[m[1].toLowerCase()] || m[1].toLowerCase()))]
+}
+/**
+ * Pure. The anchor's render context, each value in a FIXED precedence: the anchor's columns →
+ * metadata.template_variables → metadata.personalization → named metadata keys → the property / owner records
+ * (→ for the agent, the name the seller actually saw signed in the touch-1 body). A seller first name must be a
+ * confident person first name (never an entity, never a guess); an agent name is a persona first name.
+ * @param {{ anchor: object, property?: object|null, owner?: object|null }} a
+ */
+export function resolveAnchorRenderContext({ anchor = {}, property = null, owner = null } = {}) {
+  const m = objOf(anchor.metadata)
+  const tv = objOf(m.template_variables)
+  const pz = objOf(m.personalization)
+  const pc = objOf(m.property_context)
+  const p = objOf(property)
+  const o = objOf(owner)
+  let seller_first_name = null
+  for (const v of [anchor.seller_first_name, tv.seller_first_name, tv.first_name, tv.owner_first_name, pz.seller_first_name, pz.first_name,
+    m.seller_first_name, m.seller_name, m.seller_display_name, p.owner_1_firstname, o.display_name]) {
+    seller_first_name = confidentFirstName(v)
+    // an ALL-CAPS record name ("MARIA LOPEZ") is greeted as a person writes it ("Maria")
+    if (seller_first_name && seller_first_name.length > 1 && seller_first_name === seller_first_name.toUpperCase()) {
+      seller_first_name = seller_first_name.charAt(0) + seller_first_name.slice(1).toLowerCase()
+    }
+    if (seller_first_name) break
+  }
+  let agent_name = null
+  for (const v of [anchor.agent_name, tv.agent_name, tv.agent_first_name, pz.agent_name, pz.agent_first_name,
+    m.agent_name, m.agent_first_name, m.selected_agent_display_name, m.agent_persona, extractSignedPersonaName(anchor.message_body || '')]) {
+    const pv = personaValue(v)
+    if (pv?.first_name) { agent_name = pv.first_name; break }
+  }
+  const property_address = firstClean([anchor.property_address, tv.property_address, pz.property_address, m.property_address, pc.address, p.property_address, p.property_address_full])
+  const property_city = firstClean([anchor.property_city, tv.property_city, tv.city, pz.property_city, m.property_city, pc.city, p.property_address_city])
+  return { seller_first_name, agent_name, property_address, property_city }
+}
+/** Pure. The approved templates (in the anchor's language, not yet sent on the thread) whose EVERY placeholder is filled. */
+export function fillableTemplates(templates = [], { language, context = {}, alreadySent = [] } = {}) {
+  const sent = new Set((alreadySent || []).map(clean))
+  return (templates || [])
+    .filter((t) => lower(t.language) === lower(language) && clean(t.template_body) && !sent.has(clean(t.template_id)))
+    .filter((t) => templatePlaceholders(t.template_body).every((name) => clean(context[name])))
+    .sort((a, b) => clean(a.template_id).localeCompare(clean(b.template_id)))
+}
+
 /** The scheduleFollowUp context for an eligible candidate (the lifecycle intent's row spec). Pure. */
-export function buildFirstTouchScheduleContext(c = {}, plan = {}) {
+export function buildFirstTouchScheduleContext(c = {}, plan = {}, render = null) {
   const pick = (v) => clean(v) || null
+  const ctx = render?.context || {}
   return {
     source: FIRST_TOUCH_SOURCE,
     writer: FIRST_TOUCH_SOURCE,
@@ -203,9 +259,11 @@ export function buildFirstTouchScheduleContext(c = {}, plan = {}) {
     followup_dedupe_scope: `first_touch:${clean(c.anchor_id)}${Number(c.closed_for_anchor) > 0 ? `:r${Number(c.closed_for_anchor)}` : ''}`,
     skip_email_lane: true,
     language: plan.language,
-    seller_first_name: pick(c.seller_first_name),
-    property_address: pick(c.property_address),
-    agent_name: pick(c.agent_name),
+    // the RESOLVED render context (resolveAnchorRenderContext), never a raw column that may be empty
+    seller_first_name: pick(ctx.seller_first_name),
+    property_address: pick(ctx.property_address),
+    property_city: pick(ctx.property_city),
+    agent_name: pick(ctx.agent_name),
     from_phone_number: pick(c.from_phone_number),
     textgrid_number_id: pick(c.textgrid_number_id),
     timezone: pick(c.timezone),
@@ -220,6 +278,8 @@ export function buildFirstTouchScheduleContext(c = {}, plan = {}) {
       step: plan.step,
       step_label: plan.step_label,
       anchor_at: plan.anchor_at,
+      // the resolver renders ONLY these (every placeholder filled at plan time)
+      fillable_template_ids: (render?.templates || []).map((t) => clean(t.template_id)),
     },
   }
 }
@@ -244,10 +304,10 @@ async function loadPolicy(supabase) {
   if (r?.error) throw r.error
   return (Array.isArray(r?.data) ? r.data[0] : null) || { excluded_campaign_ids: [], excluded_flags: [] }
 }
-async function loadApprovedLanguages(supabase) {
-  const r = await supabase.from('sms_templates').select('language').eq('use_case', FIRST_TOUCH_FOLLOWUP_USE_CASE).eq('is_active', true).eq('safe_for_auto_reply', true).limit(200)
+async function loadApprovedTemplates(supabase) {
+  const r = await supabase.from('sms_templates').select('template_id,language,template_body,quarantine_state').eq('use_case', FIRST_TOUCH_FOLLOWUP_USE_CASE).eq('is_active', true).eq('safe_for_auto_reply', true).limit(200)
   if (r?.error) throw r.error
-  return [...new Set((r?.data || []).map((t) => clean(t.language)).filter(Boolean))]
+  return (r?.data || []).filter((t) => clean(t.template_id) && (!clean(t.quarantine_state) || lower(t.quarantine_state) === 'active'))
 }
 
 /** The planner's configuration, read fresh (throws on an unreadable read: the caller fails closed). */
@@ -256,7 +316,10 @@ export async function loadFirstTouchConfig(supabase) {
     since: resolveBackfillSince(await readValue(supabase, FIRST_TOUCH_BACKFILL_SINCE_KEY)),
     heldStates: resolveHeldStates(await readValue(supabase, FIRST_TOUCH_HELD_STATES_KEY)),
     policy: await loadPolicy(supabase),
-    approvedLanguages: await loadApprovedLanguages(supabase),
+    ...(await (async () => {
+      const templates = await loadApprovedTemplates(supabase)
+      return { templates, approvedLanguages: [...new Set(templates.map((t) => clean(t.language)).filter(Boolean))] }
+    })()),
   }
 }
 
@@ -279,6 +342,9 @@ export async function recheckFirstTouchIntent(intent = {}, { supabase, now = new
   const anchor = firstTouchAnchorOf(intent)
   const thread_key = clean(intent.thread_key)
   if (!anchor || !thread_key) return { ok: false, reason: 'first_touch_anchor_unknown' }
+  // a plan written before the render context was resolved (v1) is never rendered: superseded, the planner re-plans it
+  const planVersion = clean(objOf(objOf(intent.row_spec).metadata).first_touch_silence?.version)
+  if (planVersion !== FIRST_TOUCH_SILENCE_VERSION) return { ok: false, superseded: true, reason: 'first_touch_plan_stale' }
   if (!supabase?.from || typeof supabase.rpc !== 'function') return { ok: false, transient: true, reason: 'first_touch_recheck_unwired' }
   let cfg = config
   let rows
@@ -296,6 +362,46 @@ export async function recheckFirstTouchIntent(intent = {}, { supabase, now = new
   const v = evaluateFirstTouchCandidate(c, { now, heldStates: cfg.heldStates, policy: cfg.policy, approvedLanguages: cfg.approvedLanguages, backfillSince: cfg.since, recheck: true })
   if (v.eligible) return { ok: true }
   return { ok: false, superseded: MOVED_ON.has(v.reason), reason: v.reason }
+}
+
+/**
+ * Batched reads for the render context of a page's eligible candidates: the anchor rows (columns + metadata +
+ * body), their property and owner records, and the first-touch follow-up templates already sent per thread.
+ * Throws on an unreadable read (the page fails closed: nothing planned).
+ */
+export async function loadRenderFacts(supabase, candidates = []) {
+  const ids = [...new Set(candidates.map((c) => clean(c.anchor_id)).filter(Boolean))]
+  const propIds = [...new Set(candidates.map((c) => clean(c.property_id)).filter(Boolean))]
+  const ownerIds = [...new Set(candidates.map((c) => clean(c.master_owner_id)).filter(Boolean))]
+  const threads = [...new Set(candidates.map((c) => clean(c.thread_key)).filter(Boolean))]
+  const read = async (q) => { const r = await q; if (r?.error) throw r.error; return Array.isArray(r?.data) ? r.data : [] }
+  const [anchors, props, owners, sent] = await Promise.all([
+    ids.length ? read(supabase.from('send_queue').select('id,seller_first_name,agent_name,property_address,message_body,metadata').in('id', ids).limit(ids.length)) : [],
+    propIds.length ? read(supabase.from('properties').select('property_id,property_address,property_address_full,property_address_city,owner_1_firstname').in('property_id', propIds).limit(propIds.length)) : [],
+    ownerIds.length ? read(supabase.from('master_owners').select('master_owner_id,display_name').in('master_owner_id', ownerIds).limit(ownerIds.length)) : [],
+    threads.length ? read(supabase.from('send_queue').select('thread_key,template_id,queue_status,metadata').in('thread_key', threads).eq('type', 'followup').limit(5000)) : [],
+  ])
+  const sentBy = new Map()
+  for (const r of sent) {
+    if (lower(r?.metadata?.followup_kind) !== FIRST_TOUCH_KIND || !clean(r.template_id)) continue
+    if (!['sent', 'delivered', 'processing', 'sending'].includes(lower(r.queue_status))) continue
+    const k = clean(r.thread_key); if (!sentBy.has(k)) sentBy.set(k, []); sentBy.get(k).push(clean(r.template_id))
+  }
+  return {
+    anchors: new Map(anchors.map((a) => [clean(a.id), a])),
+    properties: new Map(props.map((p) => [clean(p.property_id), p])),
+    owners: new Map(owners.map((o) => [clean(o.master_owner_id), o])),
+    sentBy,
+  }
+}
+
+/** Pure. The render plan for one eligible candidate, or null when no approved template is fillable. */
+export function renderPlanFor(c = {}, plan = {}, { facts, templates = [] } = {}) {
+  const anchor = facts?.anchors?.get(clean(c.anchor_id))
+  if (!anchor) return null
+  const context = resolveAnchorRenderContext({ anchor, property: facts.properties?.get(clean(c.property_id)) || null, owner: facts.owners?.get(clean(c.master_owner_id)) || null })
+  const list = fillableTemplates(templates, { language: plan.language, context, alreadySent: facts.sentBy?.get(clean(c.thread_key)) || [] })
+  return list.length ? { context, templates: list } : null
 }
 
 const parseJson = (raw) => { if (raw && typeof raw === 'object') return raw; try { return JSON.parse(clean(raw) || 'null') } catch { return null } }
@@ -319,9 +425,9 @@ export async function runFirstTouchSilencePass(deps = {}) {
     const r = await supabase.from('system_control').upsert(rows, { onConflict: 'key' })
     if (r?.error) throw r.error
   })
-  let since, heldStates, policy, approvedLanguages, cursor
+  let since, heldStates, policy, approvedLanguages, templates, cursor
   try {
-    ;({ since, heldStates, policy, approvedLanguages } = await loadFirstTouchConfig(supabase))
+    ;({ since, heldStates, policy, approvedLanguages, templates } = await loadFirstTouchConfig(supabase))
     cursor = parseJson(await readValue(supabase, FIRST_TOUCH_CURSOR_KEY)) || {}
   } catch (error) {
     return { code: 'FIRST_TOUCH_CONFIG_UNREADABLE', mode, error: clean(error?.message).slice(0, 120) }
@@ -343,20 +449,35 @@ export async function runFirstTouchSilencePass(deps = {}) {
     return m.scheduleFollowUp(m.STAGE_NO_REPLY_FOLLOWUP_INTENT, ...a)
   })
   const page = { examined: 0, eligible: 0, planned: 0 }
-  for (const c of rows) {
+  const verdicts = rows.map((c) => ({ c, v: evaluateFirstTouchCandidate(c, { now, cadence, heldStates, policy, approvedLanguages, backfillSince: since }) }))
+  // the render context of every rule-eligible candidate, in one batch (an unreadable read plans nothing)
+  let facts
+  try {
+    facts = await (deps.loadRenderFactsImpl || loadRenderFacts)(supabase, verdicts.filter((x) => x.v.eligible).map((x) => x.c))
+  } catch (error) {
+    return { code: 'FIRST_TOUCH_RENDER_FACTS_UNREADABLE', mode, error: clean(error?.message).slice(0, 120) }
+  }
+  for (const { c, v: verdict } of verdicts) {
     page.examined += 1
     cursor.examined += 1
-    const v = evaluateFirstTouchCandidate(c, { now, cadence, heldStates, policy, approvedLanguages, backfillSince: since })
+    let v = verdict
+    let render = null
+    if (v.eligible) {
+      render = renderPlanFor(c, v.plan, { facts, templates })
+      // a thread no approved template can be rendered for is excluded HERE (counted), never planned-then-not_executable
+      if (!render) v = { eligible: false, reason: 'no_fillable_template' }
+    }
     bump(cursor.reasons, tallyKey(v.reason))
     if (!v.eligible) continue
     page.eligible += 1
     cursor.eligible += 1
     if (v.plan.due_now) cursor.eligible_due_now += 1
+    if (render && !render.context.agent_name) bump(cursor, 'eligible_without_agent_name')
     bump(cursor.eligible_by_language, v.plan.language)
     bump(cursor.eligible_by_step, v.plan.step_label)
     if (mode !== 'live') continue
     let s
-    try { s = await schedule(clean(c.thread_key), buildFirstTouchScheduleContext(c, v.plan), supabase) } catch (error) { s = { ok: false, reason: `schedule_threw:${clean(error?.message).slice(0, 40)}` } }
+    try { s = await schedule(clean(c.thread_key), buildFirstTouchScheduleContext(c, v.plan, render), supabase) } catch (error) { s = { ok: false, reason: `schedule_threw:${clean(error?.message).slice(0, 40)}` } }
     if (s?.ok && s.followup_created) { page.planned += 1; cursor.planned += 1 } else if (s?.idempotent_replay || s?.reason === 'duplicate_followup_exists') cursor.replayed += 1
     else bump(cursor.plan_refused, clean(s?.reason).slice(0, 60) || 'unknown')
   }
