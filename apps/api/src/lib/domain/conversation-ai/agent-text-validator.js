@@ -71,8 +71,21 @@ const QUALIFICATION_PHRASES = [
   /t[eé]rminos\s+del\s+(?:arrendamiento|alquiler)|contratos?\s+de\s+(?:renta|alquiler|arrendamiento)/giu,
 ]
 const REQUEST_RE = /\?\s*$|^\s*(?:(?:can|could|would|will)\s+you|please|mind\s+(?:sharing|sending|telling)|any\s+chance\s+you|¿?\s*(?:me\s+)?(?:puede|podr[ií]a|pudiera)s?\b|por\s+favor)/iu
+// PROCESS TALK is not a commitment (founder via coordinator 2026-12-22, refusal of "Let me run the numbers on it and I'll get
+// back to you."): the agent saying it will LOOK AT the numbers / the math is work on its own side, not a price, an offer, a
+// term or a promise to buy or pay. Only the verb + "the numbers" phrase is carved out of a STATEMENT, and only when no other
+// offer / price / terms word and no dollar figure remains in the sentence ("run the numbers and send you an offer" stays refused:
+// "offer" remains; "get you the numbers" / "send you a number" are deliveries of a figure and are not carved out).
+const PROCESS_NUMBERS_PHRASES = [
+  /\b(?:run|crunch|check|go\s+over|look\s+(?:at|over)|review|work\s+(?:through|out|up)|double[-\s]check|go\s+through)\s+(?:all\s+)?(?:the|these|those|my|our)\s+(?:numbers|math|figures)\b/gi,
+  /(?:^|[^\p{L}])(?:revisar|checar|ver|repasar|sacar|hacer)\s+(?:los|mis|nuestros)\s+(?:n[uú]meros|c[aá]lculos|cuentas)(?![\p{L}])/giu,
+]
+// a PROMISE to buy / pay / close (a statement, first person, future or modal): a commitment even with no figure ("I'll pay what you are asking")
+const PAY_PROMISE_RE = /\b(?:I|we)(?:'ll|\s+will|\s+can|\s+could|\s+would|'d|\s+are\s+going\s+to|'re\s+going\s+to)\s+(?:definitely\s+|gladly\s+)?(?:pay|buy|purchase|take\s+(?:it|the\s+house|the\s+property))\b|(?:voy\s+a|vamos\s+a|puedo|podemos|podr[ií]amos)\s+(?:pagar|comprar)\b|(?:^|[^\p{L}])(?:pagar[eé]|comprar[eé]|pagaremos|compraremos)(?![\p{L}])/iu
 const isOfferTermsSentence = (sentence) => {
-  const scoped = REQUEST_RE.test(sentence) ? QUALIFICATION_PHRASES.reduce((x, re) => x.replace(re, ' '), sentence) : sentence
+  const asked = REQUEST_RE.test(sentence) ? QUALIFICATION_PHRASES.reduce((x, re) => x.replace(re, ' '), sentence) : sentence
+  const scoped = PROCESS_NUMBERS_PHRASES.reduce((x, re) => x.replace(re, ' '), asked)
+  if (PAY_PROMISE_RE.test(sentence) && !/\?\s*$/.test(sentence)) return true
   const en = OFFER_TERMS_RE.test(scoped)
   const es = OFFER_TERMS_ES_RE.test(scoped)
   if (!en && !es) return false
