@@ -86,16 +86,22 @@ const PAY_PROMISE_RE = /\b(?:I|we)(?:'ll|\s+will|\s+can|\s+could|\s+would|'d|\s+
 // numbers and pay you 30k", "...and wire you the money", "...then I'm in at whatever you ask", "...be at 250k"). Applied only to a
 // sentence the carve-out actually changed, so ordinary statements elsewhere are untouched. Only pure process talk ("get back to
 // you", "let you know", "follow up") survives.
-// "be at / at / for <number>": a PRICE unless it is a clock time or a duration ("at 3 pm", "at 10", "at 3:30", "at 10 o'clock", "for 20 minutes").
-// A $ amount, a k figure, a comma-grouped number, or a bare number above 12 with no time / duration marker stays a figure ("be at 250k", "at $30,000", "at 30").
+// "be at / at / for <number>": a PRICE unless it is a clock time or a duration. A figure unit (k, hundred, thousand, grand, mil,
+// million, mill) or a $ / comma-grouped amount is ALWAYS a figure ("be at 250k", "at $30,000", "be at 9 hundred", "at 10 grand").
+// A time / duration marker (':mm', am / pm, o'clock, a minute / hour / day word) exempts it ("at 3:30", "at 3 pm", "for 20 minutes").
+// A BARE number is exempt only as "at N" (N <= 12) in a sentence that schedules a contact (call, text, email, message, reach, ping,
+// talk, meet, get back, follow up, see you); "be at 10", "do it for 9", "for 12" are figures.
+const SCHEDULING_RE = /\b(?:call|text|email|e-mail|message|reach|ping|talk|meet|get\s+back|follow\s+up|see\s+you)\b/i
 function figureAfterPreposition(sentence) {
-  const re = /\b(?:be|at|for)\s+(\$\s?)?([0-9][0-9,]*(?::[0-9]{2})?)\s*(k\b|am\b|pm\b|a\.m\.|p\.m\.|o'?clock\b|(?:minutes?|mins?|hours?|hrs?|days?|weeks?|min\b))?/gi
+  const re = /\b(be\s+)?(at|for)\s+(\$\s?)?([0-9][0-9,]*(?::[0-9]{2})?)\s*(k\b|hundred\b|thousand\b|grand\b|mil\b|million\b|mill\b|am\b|pm\b|a\.m\.|p\.m\.|o'?clock\b|(?:minutes?|mins?|hours?|hrs?|days?|weeks?)\b)?/gi
   let m
   while ((m = re.exec(sentence))) {
-    const [, dollar, num, unit] = m
-    if (dollar || /^k$/i.test(unit || '') || num.includes(',') && !num.includes(':')) return true
-    if (num.includes(':') || unit) continue
-    if (Number(num) <= 12) continue
+    const [, be, prep, dollar, num, unitRaw] = m
+    const unit = String(unitRaw || '').toLowerCase()
+    if (dollar || /^(?:k|hundred|thousand|grand|mil|million|mill)$/.test(unit)) return true
+    if (num.includes(',') && !num.includes(':')) return true
+    if (num.includes(':') || unit) continue            // a clock time, am / pm, o'clock or a duration
+    if (!be && prep.toLowerCase() === 'at' && Number(num) <= 12 && SCHEDULING_RE.test(sentence)) continue
     return true
   }
   return false
