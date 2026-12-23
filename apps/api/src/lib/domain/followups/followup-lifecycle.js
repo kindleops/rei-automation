@@ -43,7 +43,7 @@ import { propertyAddressIndex, questionsOf } from '../conversation-ai/property-f
 import { bareNoAnswer } from '../conversation-ai/answers.js'
 import { isBareNotInterested, isOwnershipConfirmation } from '../classification/ownership-answer-forms.js'
 import { resolveThreadContinuity } from '../conversation-ai/persona-continuity.js'
-import { FIRST_TOUCH_KIND, firstTouchLive } from './first-touch-silence.js'
+import { FIRST_TOUCH_KIND, firstTouchLive, recheckFirstTouchIntent } from './first-touch-silence.js'
 
 export const FOLLOWUP_LIFECYCLE_VERSION = 'followup-lifecycle.v1'
 export const LIFECYCLE_MODE_KEY = 'followup_execution_mode' // the same switch as 8.5.21-A (no new key)
@@ -525,10 +525,21 @@ export async function materializeClaimedIntent(intent, deps = {}) {
     return settle(intent, deps, { to: S.PLANNED, reason: 'deferred:lifecycle_off', refund: true, retry_at: iso(now + 15 * 60_000) })
   }
   if (!Object.keys(spec).length || !to_phone) return settle(intent, deps, { to: S.NOT_EXECUTABLE, reason: 'row_spec_missing' })
-  // 0b. founder 2026-12-23: a first-touch silence follow-up exists only while its own switch is live
-  //     (followup_first_touch_mode = 'off' is the one-statement rollback): untouched, no attempt spent
-  if (clean(intent.kind) === FIRST_TOUCH_KIND && !(await firstTouchLive({ supabase: deps.supabase, readSwitch: deps.readSwitch }))) {
-    return settle(intent, deps, { to: S.PLANNED, reason: 'deferred:first_touch_off', refund: true, retry_at: iso(now + 15 * 60_000) })
+  // 0b. founder 2026-12-23: a first-touch silence follow-up exists only while its own switch is live. The claim
+  //     skips the kind while it is off (claimFor); this is the belt for a claim that could not exclude it:
+  //     untouched, no attempt spent. Then THE re-check on the intent's own anchor (the planner's reader and
+  //     evaluator, fresh): an AGNTEI assignment, an agent / manual text, a held state or campaign exclusion that
+  //     appeared after planning stops it here.
+  if (clean(intent.kind) === FIRST_TOUCH_KIND) {
+    if (!(await firstTouchLive({ supabase: deps.supabase, readSwitch: deps.readSwitch }))) {
+      return settle(intent, deps, { to: S.PLANNED, reason: 'deferred:first_touch_off', refund: true, retry_at: iso(now + 15 * 60_000) })
+    }
+    const rc = await (deps.firstTouchRecheck || recheckFirstTouchIntent)(intent, { supabase: deps.supabase, now: new Date(now) })
+    if (!rc?.ok) {
+      const reason = `first_touch:${clean(rc?.reason) || 'recheck_failed'}`
+      if (rc?.transient) return settle(intent, deps, { to: S.PLANNED, reason, transient: true })
+      return settle(intent, deps, { to: rc?.superseded ? S.SUPERSEDED : S.NOT_EXECUTABLE, reason })
+    }
   }
 
   // 1. the conversation moved on / the thread is suppressed
@@ -780,10 +791,18 @@ export async function evaluateFollowUpIntentRowGate(row = {}, deps = {}) {
   if (clean(intent.send_queue_id) !== clean(row.id)) return { applies: true, action: 'cancel', reason: 'followup_intent_not_bound_to_row' }
   if (![S.READY, S.DISPATCHED].includes(intent.state)) return { applies: true, action: 'cancel', reason: `followup_intent_${intent.state}` }
   if (!clean(row.message_body || row.message_text)) return { applies: true, action: 'cancel', reason: 'empty_message_body' }
-  // founder 2026-12-23: a first-touch silence follow-up sends only while followup_first_touch_mode = live
-  if (clean(intent.kind) === FIRST_TOUCH_KIND && !(await firstTouchLive({ supabase: deps.supabase, readSwitch: deps.readSwitch }))) {
+  // founder 2026-12-23: a first-touch silence follow-up sends only while followup_first_touch_mode = live — off
+  // CANCELS the unsent row (the intent closes; a resume plans a fresh intent, so no row ages past the final
+  // gate's 24 h re-authorization) — and only while the SAME re-check on its own anchor still passes (any
+  // exclusion cancels; a read error defers)
+  if (clean(intent.kind) === FIRST_TOUCH_KIND) {
+    if (!(await firstTouchLive({ supabase: deps.supabase, readSwitch: deps.readSwitch }))) return { applies: true, action: 'cancel', reason: 'first_touch_off' }
     const at = deps.now ? toMs(deps.now()) : Date.now()
-    return { applies: true, action: 'defer', reason: 'first_touch_off', defer_until: iso(at + 15 * 60_000) }
+    const rc = await (deps.firstTouchRecheck || recheckFirstTouchIntent)(intent, { supabase: deps.supabase, now: new Date(at) })
+    if (!rc?.ok) {
+      const reason = `first_touch:${clean(rc?.reason) || 'recheck_failed'}`
+      return rc?.transient ? { applies: true, action: 'defer', reason, defer_until: iso(at + 5 * 60_000) } : { applies: true, action: 'cancel', reason }
+    }
   }
   // the automation-hold registry at the last second (Hartford / Maxwell / operator holds): a hold PAUSES the
   // row (the intent becomes held, visible); its release resumes it. A lookup failure defers.
@@ -915,7 +934,21 @@ export function createFollowUpLifecycleDeps({ supabase, readSwitch = null, holdC
   return {
     supabase, readSwitch, now, worker,
     async claim({ worker: w, limit, lead_seconds, lease_seconds, intent_id = null }) {
-      const data = await rpc(supabase, 'followup_intent_claim', { p_worker: w, p_limit: limit, p_lead_seconds: lead_seconds, p_lease_seconds: lease_seconds, p_intent_id: intent_id })
+      const args = { p_worker: w, p_limit: limit, p_lead_seconds: lead_seconds, p_lease_seconds: lease_seconds, p_intent_id: intent_id }
+      // founder 2026-12-23: while followup_first_touch_mode is not live, first-touch silence intents are not
+      // claimed at all (they never use the per-run budget of callbacks / nurtures). The excluding claim ships
+      // with PROPOSED_20261223120000_first_touch_followup_candidates.sql; without it no such intent can exist
+      // (the planner's reader is in the same file), so the plain claim is the fallback.
+      let data
+      if (!(await firstTouchLive({ supabase, readSwitch }))) {
+        try {
+          data = await rpc(supabase, 'followup_intent_claim_except', { ...args, p_exclude_kinds: [FIRST_TOUCH_KIND] })
+        } catch {
+          data = await rpc(supabase, 'followup_intent_claim', args)
+        }
+      } else {
+        data = await rpc(supabase, 'followup_intent_claim', args)
+      }
       return Array.isArray(data) ? data : data ? [data] : []
     },
     async transition({ id, token, to, reason, retry_at = null, refund = false, detail = {} }) {

@@ -8,10 +8,10 @@ import assert from 'node:assert/strict'
 
 import {
   evaluateFirstTouchCandidate, buildFirstTouchScheduleContext, runFirstTouchSilencePass, resolveFirstTouchMode, resolveHeldStates,
-  resolveBackfillSince, firstTouchCadence, heldJurisdictionOf, campaignExclusionOf, firstTouchLive,
+  resolveBackfillSince, firstTouchCadence, heldJurisdictionOf, campaignExclusionOf, firstTouchLive, recheckFirstTouchIntent, firstTouchAnchorOf,
   FIRST_TOUCH_KIND, FIRST_TOUCH_MODE_KEY, FIRST_TOUCH_REPORT_KEY, FIRST_TOUCH_CURSOR_KEY, FIRST_TOUCH_FOLLOWUP_USE_CASE, CANDIDATES_RPC,
 } from '../../src/lib/domain/followups/first-touch-silence.js'
-import { materializeClaimedIntent, evaluateFollowUpIntentRowGate, MATERIALIZE_CODES as M } from '../../src/lib/domain/followups/followup-lifecycle.js'
+import { materializeClaimedIntent, evaluateFollowUpIntentRowGate, createFollowUpLifecycleDeps, MATERIALIZE_CODES as M } from '../../src/lib/domain/followups/followup-lifecycle.js'
 import { resolveFollowUpPlan, scheduleFollowUp, STAGE_NO_REPLY_FOLLOWUP_INTENT } from '../../src/lib/domain/seller-flow/seller-followup-scheduler.js'
 import { resolveDeferredQueueMessage } from '../../src/lib/domain/queue/resolve-deferred-queue-message.js'
 import { NEVER_AUTOPILOT_CAMPAIGN_IDS } from '../../src/lib/domain/campaigns/campaign-autopilot-policy.js'
@@ -28,7 +28,7 @@ const cand = (o = {}) => ({
   agent_name: 'Helen', timezone: 'America/Chicago', market: 'Chicago, IL', prior_followups: 0, any_inbound: false, newer_outbound: false, on_suppression_list: false,
   automation_suppressed: false, thread_found: true, is_suppressed: false, contactability_status: '', disposition: '', lifecycle_stage: '', thread_status: '',
   archived: false, legal_hold: false, automation_hold: false, agent_assigned: false, supervisor_locked: false, sender_status: 'active', sender_health: 'unverified',
-  sender_found: true, planned_for_anchor: false, ...o,
+  sender_found: true, planned_for_anchor: false, closed_for_anchor: 0, property_sold: false, thread_campaigns: [], ...o,
 })
 const evalOf = (o = {}, opts = {}) => evaluateFirstTouchCandidate(cand(o), { now: NOW, policy: POLICY, approvedLanguages: LANGS, backfillSince: SINCE, ...opts })
 
@@ -76,6 +76,9 @@ test('every exclusion is a named reason (EN / ES alike); nothing excluded is eve
     [{ lifecycle_stage: 'dead' }, 'terminal_stage:dead'],
     [{ thread_status: 'dnc' }, 'thread_terminal:dnc'],
     [{ legal_hold: true }, 'legal_hold'],
+    [{ property_sold: true }, 'property_sold'],
+    [{ thread_campaigns: [{ id: 'a99fe089-6fe5-4123-a78b-5f7319fee690', name: 'x', metadata: {} }] }, 'thread_campaign_excluded'],
+    [{ thread_campaigns: [{ id: 'cbc2a5d3-b4d4-4297-a168-1ac69e643ee0', name: 'SFR' }, { id: '8852771a-7738-4be3-bac8-abfb3846089b', name: 'Entity Graph · flags: Vacant Home' }] }, 'thread_campaign_excluded_flag:vacant'],
     [{ archived: true }, 'thread_archived'],
     [{ automation_hold: true }, 'automation_hold'],
     [{ agent_assigned: true }, 'agntei_agent_owned'],
@@ -141,6 +144,8 @@ test('the writer contract: one lifecycle intent per anchor, kind first_touch_sil
   assert.equal(p.row_spec.campaign_id, undefined, 'never bound to the (completed) campaign')
   const again = buildFirstTouchScheduleContext(cand({ language: 'Spanish' }), v.plan)
   assert.equal(again.followup_dedupe_scope, ctx.followup_dedupe_scope, 'a replayed pass is the same intent key')
+  assert.equal(buildFirstTouchScheduleContext(cand({ closed_for_anchor: 1 }), v.plan).followup_dedupe_scope, 'first_touch:22222222-2222-4222-8222-222222222222:r1', 'after an intent closed unsent, a new plan is a new key')
+  assert.equal(firstTouchAnchorOf({ row_spec: p.row_spec }), '22222222-2222-4222-8222-222222222222')
 })
 
 test('planner pass: off reads nothing else; dry_run counts and never plans; live needs the lifecycle; live plans only the eligible; a completed pass writes the report', async () => {
@@ -189,7 +194,7 @@ test('planner pass: off reads nothing else; dry_run counts and never plans; live
   assert.equal((await runFirstTouchSilencePass({ supabase: broken, now: NOW, scheduleImpl, writeValues, lifecycleLiveImpl: async () => true })).code, 'FIRST_TOUCH_CONFIG_UNREADABLE')
 })
 
-test('kill switch: with followup_first_touch_mode off a first-touch intent is never materialized (no attempt spent) and its row never dispatches; other kinds are untouched', async () => {
+test('kill switch: with followup_first_touch_mode off a first-touch intent is never materialized (no attempt spent) and its row is cancelled at dispatch; other kinds are untouched', async () => {
   const transitions = []
   const enqueued = []
   const mk = (ftMode) => ({
@@ -213,6 +218,7 @@ test('kill switch: with followup_first_touch_mode off a first-touch intent is ne
 
   const gateDeps = (ftMode, kind = FIRST_TOUCH_KIND) => ({
     now: () => '2026-12-23T18:00:00.000Z',
+    firstTouchRecheck: async () => ({ ok: true }),
     readSwitch: async (k) => (k === FIRST_TOUCH_MODE_KEY ? ftMode : null),
     loadIntent: async () => ({ id: 'i1', kind, state: 'ready', send_queue_id: 'q1', thread_key: '+13125550101', created_at: '2026-12-23T17:00:00.000Z' }),
     loadThread: async () => ({ last_inbound_at: null }),
@@ -220,7 +226,7 @@ test('kill switch: with followup_first_touch_mode off a first-touch intent is ne
   })
   const row = { id: 'q1', message_body: 'Hey Dana, this is Helen again. Following up on 12 Oak St, are you the owner?', to_phone_number: '+13125550101', metadata: { followup_intent_id: 'i1' } }
   const off = await evaluateFollowUpIntentRowGate(row, gateDeps('off'))
-  assert.equal(off.action, 'defer')
+  assert.equal(off.action, 'cancel', 'off cancels the unsent row (the intent closes): nothing waits past the 24 h re-authorization')
   assert.equal(off.reason, 'first_touch_off')
   assert.equal((await evaluateFollowUpIntentRowGate(row, gateDeps('live'))).action, 'proceed')
   assert.equal((await evaluateFollowUpIntentRowGate(row, gateDeps('off', 'not_interested_nurture'))).action, 'proceed', 'other follow-up kinds ignore this switch')
@@ -279,3 +285,112 @@ function chainSupabase(tables = {}, { onRpc = () => null, failTables = [] } = {}
     },
   }
 }
+
+// ── review round 1 (11aeaf5f): the re-check on the intent's own anchor, the claim exclusion ──
+const ANCHOR = '22222222-2222-4222-8222-222222222222'
+const ftIntent = (o = {}) => ({ id: '44444444-4444-4444-8444-444444444444', kind: FIRST_TOUCH_KIND, thread_key: '+13125550101', property_id: 'p1', master_owner_id: 'm1', state: 'materializing', lease_token: 't', attempts: 1, materialize_seq: 1,
+  due_at: '2026-12-13T16:00:00.000Z', created_at: '2026-12-23T17:00:00.000Z',
+  row_spec: { to_phone_number: '+13125550101', from_phone_number: '+13125550199', language: 'English', seller_first_name: 'Dana', use_case_template: FIRST_TOUCH_FOLLOWUP_USE_CASE, metadata: { intent: 'stage_no_reply', followup_use_case: FIRST_TOUCH_FOLLOWUP_USE_CASE, first_touch_silence: { anchor_queue_row_id: ANCHOR } } }, ...o })
+// the DB as the re-check sees it: config rows + the reader's ONE row for the thread (after planning: o changes it)
+const recheckDb = (o = {}, { rpcError = false, rows = null, held = undefined } = {}) => chainSupabase({
+  system_control: { [FIRST_TOUCH_MODE_KEY]: 'live', followup_execution_mode: 'live', followup_first_touch_backfill_since: SINCE, ...(held === undefined ? {} : { followup_first_touch_held_states: held }) },
+  sms_templates: LANGS.map((language) => ({ language })), campaign_autopilot_policy: [POLICY],
+}, { onRpc: (fn, args) => {
+  if (rpcError) throw new Error('reader down')
+  assert.equal(fn, CANDIDATES_RPC)
+  assert.equal(args.p_thread_key, '+13125550101', 'the re-check reads the intent\'s own thread')
+  return rows || [cand({ planned_for_anchor: true, prior_followups: 0, ...o })]
+} })
+
+test('re-check: the planner\'s reader + evaluator on the intent\'s own anchor (planned marker / chain step ignored); everything that appeared after planning stops it', async () => {
+  assert.deepEqual(await recheckFirstTouchIntent(ftIntent(), { supabase: recheckDb(), now: NOW }), { ok: true }, 'its own planned marker never blocks it')
+  assert.deepEqual(await recheckFirstTouchIntent(ftIntent(), { supabase: recheckDb({ prior_followups: 3, anchor_kind: 'first_touch_followup' }), now: NOW }), { ok: true }, 'the chain step is the intent\'s own')
+  const cases = [
+    [{ agent_assigned: true }, 'agntei_agent_owned', false],
+    [{ newer_outbound: true }, 'newer_outbound', true],
+    [{ any_inbound: true }, 'seller_replied', true],
+    [{ supervisor_locked: true }, 'supervisor_locked', false],
+    [{ automation_hold: true }, 'automation_hold', false],
+    [{ property_state: 'FL' }, 'held_jurisdiction:FL', false],
+    [{ campaign_id: 'a99fe089-6fe5-4123-a78b-5f7319fee690' }, 'campaign_excluded', false],
+    [{ property_sold: true }, 'property_sold', false],
+    [{ on_suppression_list: true }, 'phone_suppressed', false],
+  ]
+  for (const [o, reason, superseded] of cases) {
+    const r = await recheckFirstTouchIntent(ftIntent(), { supabase: recheckDb(o), now: NOW })
+    assert.equal(r.ok, false, reason)
+    assert.equal(r.reason, reason)
+    assert.equal(r.superseded === true, superseded, reason)
+  }
+  const tx = await recheckFirstTouchIntent(ftIntent(), { supabase: recheckDb({ thread_key: '+13125550101' }, { held: '["TX"]' }), now: NOW })
+  assert.equal(tx.ok, true, 'the held-state list is re-read')
+  assert.equal((await recheckFirstTouchIntent(ftIntent(), { supabase: recheckDb({}, { held: '["IL"]' }), now: NOW })).reason, 'held_jurisdiction:IL', 'a state held after planning stops it')
+  const changed = await recheckFirstTouchIntent(ftIntent(), { supabase: recheckDb({ anchor_id: '55555555-5555-4555-8555-555555555555' }), now: NOW })
+  assert.deepEqual([changed.ok, changed.reason, changed.superseded], [false, 'first_touch_anchor_changed', true])
+  assert.equal((await recheckFirstTouchIntent(ftIntent(), { supabase: recheckDb({}, { rows: [] }), now: NOW })).reason, 'first_touch_anchor_missing')
+  const down = await recheckFirstTouchIntent(ftIntent(), { supabase: recheckDb({}, { rpcError: true }), now: NOW })
+  assert.deepEqual([down.ok, down.transient], [false, true])
+  assert.equal((await recheckFirstTouchIntent(ftIntent({ row_spec: {} }), { supabase: recheckDb(), now: NOW })).reason, 'first_touch_anchor_unknown')
+})
+
+const liveMatDeps = (supabase, calls) => ({
+  supabase,
+  now: () => '2026-12-23T18:00:00.000Z',
+  readSwitch: async (k) => (k === 'followup_execution_mode' || k === FIRST_TOUCH_MODE_KEY ? 'live' : null),
+  transition: async (t) => { calls.transitions.push(t); return { ok: true } },
+  loadThread: async () => ({ is_suppressed: false, last_inbound_at: null }),
+  holdCheck: async () => ({ held: false }), guard: async () => ({ blocked: false }), alreadySent: async () => false, languageFor: async () => 'English',
+  templateCandidates: () => [FIRST_TOUCH_FOLLOWUP_USE_CASE], templatesAvailable: async () => true,
+  render: async () => ({ ok: true, resolved: true, message_body: 'Hey Dana, this is Helen again. Following up on 12 Oak St, are you the owner?', template_id: '511104', use_case: FIRST_TOUCH_FOLLOWUP_USE_CASE, language: 'English' }),
+  threadSentRows: async () => [], senderStatus: async () => 'active', propertyGeography: async () => ({ state: 'IL', zip: '60601' }), recipientZones: () => ['America/Chicago'],
+  lawful: () => ({ lawful: true, next_permitted_at: null }), otherTexts: async () => [], validate: () => ({ ok: true }),
+  enqueue: async (row) => { calls.enqueued.push(row); return { ok: true, queue_row_id: 'q1' } },
+})
+
+test('materializer: an AGNTEI assignment, an agent / manual text, a held state or a campaign exclusion after planning ⇒ no row (not executable / superseded); a read error retries; clean ⇒ the row', async () => {
+  for (const [o, to] of [[{ agent_assigned: true }, 'not_executable'], [{ newer_outbound: true }, 'superseded'], [{ property_state: 'FL' }, 'not_executable'], [{ thread_campaigns: [{ id: 'a99fe089-6fe5-4123-a78b-5f7319fee690', name: 'x' }] }, 'not_executable']]) {
+    const calls = { transitions: [], enqueued: [] }
+    const r = await materializeClaimedIntent(ftIntent(), liveMatDeps(recheckDb(o), calls))
+    assert.equal(calls.enqueued.length, 0, JSON.stringify(o))
+    assert.equal(calls.transitions[0].to, to, JSON.stringify(o))
+    assert.match(calls.transitions[0].reason, /^first_touch:/)
+    assert.equal(r.code, to === 'superseded' ? M.SUPERSEDED : M.NOT_EXECUTABLE)
+  }
+  const down = { transitions: [], enqueued: [] }
+  assert.equal((await materializeClaimedIntent(ftIntent(), liveMatDeps(recheckDb({}, { rpcError: true }), down))).code, M.RETRY)
+  assert.equal(down.enqueued.length, 0)
+  const ok = { transitions: [], enqueued: [] }
+  const r = await materializeClaimedIntent(ftIntent(), liveMatDeps(recheckDb(), ok))
+  assert.equal(r.code, M.MATERIALIZED)
+  assert.equal(ok.enqueued.length, 1)
+})
+
+test('dispatch gate: the same re-check at the last second (exclusion ⇒ cancel, read error ⇒ defer, clean ⇒ proceed)', async () => {
+  const row = { id: 'q1', message_body: 'Hey Dana, this is Helen again. Following up on 12 Oak St, are you the owner?', to_phone_number: '+13125550101', template_id: null, metadata: { followup_intent_id: 'i1' } }
+  const deps = (supabase) => ({
+    supabase, now: () => '2026-12-23T18:00:00.000Z', readSwitch: async (k) => (k === FIRST_TOUCH_MODE_KEY ? 'live' : null),
+    loadIntent: async () => ({ ...ftIntent(), id: 'i1', state: 'ready', send_queue_id: 'q1' }),
+    loadThread: async () => ({ last_inbound_at: null }), sentTexts: async () => [],
+  })
+  for (const o of [{ agent_assigned: true }, { newer_outbound: true }, { held_state: true, property_state: 'FL' }, { campaign_id: '8852771a-7738-4be3-bac8-abfb3846089b', campaign_name: 'flags: Vacant Home' }]) {
+    const g = await evaluateFollowUpIntentRowGate(row, deps(recheckDb(o)))
+    assert.equal(g.action, 'cancel', JSON.stringify(o))
+    assert.match(g.reason, /^first_touch:/)
+  }
+  assert.equal((await evaluateFollowUpIntentRowGate(row, deps(recheckDb({}, { rpcError: true })))).action, 'defer')
+  assert.equal((await evaluateFollowUpIntentRowGate(row, deps(recheckDb()))).action, 'proceed')
+})
+
+test('claim: while the planner is not live first-touch intents are not claimed (the excluding claim), live claims everything; a missing excluding claim falls back', async () => {
+  for (const [mode, expected] of [['off', 'followup_intent_claim_except'], ['dry_run', 'followup_intent_claim_except'], ['live', 'followup_intent_claim']]) {
+    const seen = []
+    const sb = chainSupabase({ system_control: { [FIRST_TOUCH_MODE_KEY]: mode } }, { onRpc: (fn, args) => { seen.push({ fn, args }); return [] } })
+    await createFollowUpLifecycleDeps({ supabase: sb }).claim({ worker: 'w', limit: 25, lead_seconds: 1800, lease_seconds: 300 })
+    assert.equal(seen[0].fn, expected, mode)
+    if (expected === 'followup_intent_claim_except') assert.deepEqual(seen[0].args.p_exclude_kinds, [FIRST_TOUCH_KIND])
+  }
+  const seen = []
+  const sb = chainSupabase({ system_control: {} }, { onRpc: (fn) => { seen.push(fn); if (fn === 'followup_intent_claim_except') throw new Error('Could not find the function'); return [] } })
+  await createFollowUpLifecycleDeps({ supabase: sb }).claim({ worker: 'w', limit: 25, lead_seconds: 1800, lease_seconds: 300 })
+  assert.deepEqual(seen, ['followup_intent_claim_except', 'followup_intent_claim'])
+})

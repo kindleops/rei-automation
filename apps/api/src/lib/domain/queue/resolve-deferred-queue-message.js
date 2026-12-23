@@ -224,6 +224,8 @@ export async function resolveDeferredQueueMessage(input_row = {}, deps = {}) {
   if (intent === "stage_no_reply" && templates.length > 0) {
     const already_sent = await loadThreadSentTemplateIds(supabase, queue_row.thread_key || queue_row.to_phone_number);
     if (already_sent.size > 0) templates = templates.filter((t) => !already_sent.has(clean(t.template_id || t.id)));
+    // a deterministic choice (the read has no order): the lowest template id first
+    templates = [...templates].sort((a, b) => clean(a.template_id || a.id).localeCompare(clean(b.template_id || b.id)));
   }
 
   // Asset eligibility before any ordering: a nurture follow-up about a

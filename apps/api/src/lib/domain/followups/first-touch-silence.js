@@ -20,12 +20,15 @@
 //
 // EXCLUSIONS (each a reason in the report): any seller reply at any time (a responder belongs to the agents);
 // anything we sent after the anchor; the opt-out / suppression lists; a suppressed, blocked, archived, terminal,
-// non-owner or legal-hold thread; an active automation hold (agents' operator holds included); a thread an AGNTEI
-// agent holds (action_gateway.lead_assignments, not released) or the AGNTEI supervisor locked; a campaign the
-// campaign autopilot policy excludes (excluded_campaign_ids + NEVER_AUTOPILOT_CAMPAIGN_IDS, excluded_flags such as
-// vacant); a held jurisdiction (default FL, Fla. Stat. 501.059 hold: property state, owner mailing state or a
-// Florida area code); the chain complete; an anchor before the explicit backfill instant; a language without
-// approved S1F copy; an unknown / unhealthy sender (thread continuity: never another number).
+// non-owner or legal-hold thread; the property sold on any thread; an active automation hold (agents' operator
+// holds included); a thread an AGNTEI agent holds (action_gateway.lead_assignments by lead_ref = thread_ref_of(
+// thread_key) or thread_id, not released) or the AGNTEI supervisor locked; a campaign the campaign autopilot
+// policy excludes (excluded_campaign_ids + NEVER_AUTOPILOT_CAMPAIGN_IDS + excluded_flags such as vacant), for the
+// anchor AND for any touch 1 delivered on the thread; a held jurisdiction (default FL, Fla. Stat. 501.059 hold:
+// property state from the row or the property, owner mailing state, or a Florida area code); the chain complete;
+// an anchor before the explicit backfill instant; a language without approved S1F copy; an unknown / unhealthy
+// sender (thread continuity: never another number). THE SAME reader + evaluator re-check the intent's own anchor
+// at materialization and at dispatch (recheckFirstTouchIntent): anything that appeared after planning stops it.
 //
 // SWITCHES (system_control, read fresh every pass; absent / invalid fails closed):
 //   followup_first_touch_mode            off (default) | dry_run (report only, writes nothing else) | live
@@ -33,7 +36,9 @@
 //   followup_first_touch_held_states     JSON array of state codes held (absent ⇒ ["FL"]; [] lifts every hold)
 //   followup_execution_mode = live       required for live (the lifecycle is the only writer that can send)
 // Report: followup_first_touch_report (the last completed pass); progress: followup_first_touch_cursor.
-// Rollback: followup_first_touch_mode = 'off' (the materializer and the dispatch gate re-read it too).
+// Rollback: followup_first_touch_mode = 'off'. No new plans; planned intents are not claimed (they keep their
+// place, no attempt spent); a materialized unsent row is CANCELLED at dispatch (its intent closes; back on, the
+// planner plans a fresh intent for that anchor, so nothing ages past the final gate's 24 h re-authorization).
 import { NEVER_AUTOPILOT_CAMPAIGN_IDS, excludedFlagOf } from '../campaigns/campaign-autopilot-policy.js'
 import { resolveFollowUpPolicyForStage } from '../seller-flow/followup-policy-registry.js'
 
@@ -125,7 +130,7 @@ export function campaignExclusionOf(c = {}, policy = null) {
  */
 export function evaluateFirstTouchCandidate(c = {}, {
   now = new Date(), cadence = firstTouchCadence(), heldStates = DEFAULT_HELD_STATES, policy = null,
-  approvedLanguages = [], backfillSince = null,
+  approvedLanguages = [], backfillSince = null, recheck = false,
 } = {}) {
   const no = (reason) => ({ eligible: false, reason })
   if (!cadence.enabled) return no('stage_followups_disabled')
@@ -142,17 +147,25 @@ export function evaluateFirstTouchCandidate(c = {}, {
   if (TERMINAL_STAGES.has(lower(c.lifecycle_stage))) return no(`terminal_stage:${lower(c.lifecycle_stage)}`)
   if (TERMINAL_THREAD_STATUSES.has(lower(c.thread_status))) return no(`thread_terminal:${lower(c.thread_status)}`)
   if (c.legal_hold === true) return no('legal_hold')
+  if (c.property_sold === true) return no('property_sold')
   if (c.archived === true) return no('thread_archived')
   if (c.automation_hold === true) return no('automation_hold')
   if (c.agent_assigned === true) return no('agntei_agent_owned')
   if (c.supervisor_locked === true) return no('supervisor_locked')
   const campaign = campaignExclusionOf(c, policy)
   if (campaign) return no(campaign)
+  // an excluded campaign that delivered ANY touch 1 on this thread excludes the thread (not only the latest anchor's)
+  for (const tc of Array.isArray(c.thread_campaigns) ? c.thread_campaigns : []) {
+    const other = campaignExclusionOf({ campaign_id: tc?.id, campaign_name: tc?.name, campaign_metadata: tc?.metadata || {} }, policy)
+    if (other) return no(`thread_${other}`)
+  }
   const st = heldJurisdictionOf(c, heldStates)
   if (st) return no(`held_jurisdiction:${st}`)
+  // recheck (materializer / dispatch gate, on the intent's own anchor): the chain step and the planned marker
+  // describe THIS intent, so they are not re-judged there
   const step = Math.max(0, Number(c.prior_followups) || 0)
-  if (step >= cadence.max_followups) return no('chain_complete')
-  if (c.planned_for_anchor === true) return no('already_planned')
+  if (!recheck && step >= cadence.max_followups) return no('chain_complete')
+  if (!recheck && c.planned_for_anchor === true) return no('already_planned')
   const delivered_ms = toMs(c.delivered_at) ?? toMs(c.sent_at)
   if (delivered_ms == null) return no('anchor_delivered_at_missing')
   const since_ms = toMs(backfillSince)
@@ -184,8 +197,10 @@ export function buildFirstTouchScheduleContext(c = {}, plan = {}) {
     stage_no_reply_hours: plan.delay_hours,
     followup_anchor_at: plan.anchor_at,
     followup_use_case: FIRST_TOUCH_FOLLOWUP_USE_CASE,
-    // one intent per delivered anchor: a replayed pass collapses onto the same intent (lifecycle intent key)
-    followup_dedupe_scope: `first_touch:${clean(c.anchor_id)}`,
+    // one intent per delivered anchor: a replayed pass collapses onto the same intent (lifecycle intent key);
+    // after an earlier intent from this anchor closed unsent (switch off at dispatch, a re-check exclusion), a
+    // new plan is a NEW key (never a replay of the closed intent)
+    followup_dedupe_scope: `first_touch:${clean(c.anchor_id)}${Number(c.closed_for_anchor) > 0 ? `:r${Number(c.closed_for_anchor)}` : ''}`,
     skip_email_lane: true,
     language: plan.language,
     seller_first_name: pick(c.seller_first_name),
@@ -235,6 +250,54 @@ async function loadApprovedLanguages(supabase) {
   return [...new Set((r?.data || []).map((t) => clean(t.language)).filter(Boolean))]
 }
 
+/** The planner's configuration, read fresh (throws on an unreadable read: the caller fails closed). */
+export async function loadFirstTouchConfig(supabase) {
+  return {
+    since: resolveBackfillSince(await readValue(supabase, FIRST_TOUCH_BACKFILL_SINCE_KEY)),
+    heldStates: resolveHeldStates(await readValue(supabase, FIRST_TOUCH_HELD_STATES_KEY)),
+    policy: await loadPolicy(supabase),
+    approvedLanguages: await loadApprovedLanguages(supabase),
+  }
+}
+
+/** The anchor a first-touch silence intent was planned from (row_spec.metadata.first_touch_silence). */
+export function firstTouchAnchorOf(intent = {}) {
+  const spec = intent?.row_spec && typeof intent.row_spec === 'object' ? intent.row_spec : {}
+  const m = spec.metadata && typeof spec.metadata === 'object' ? spec.metadata : {}
+  return clean(m.first_touch_silence?.anchor_queue_row_id) || null
+}
+
+// reasons that mean the conversation moved on (superseded) rather than a rule closing the contact
+const MOVED_ON = new Set(['seller_replied', 'newer_outbound', 'first_touch_anchor_changed'])
+/**
+ * RE-CHECK of a first-touch silence intent at materialization and at dispatch: the SAME reader and the SAME
+ * evaluator on the intent's own anchor, fresh (an AGNTEI assignment, an agent / manual text, a held state or
+ * a campaign exclusion that appeared after planning stops it). Never throws.
+ * @returns {Promise<{ ok: boolean, reason?: string, transient?: boolean, superseded?: boolean }>}
+ */
+export async function recheckFirstTouchIntent(intent = {}, { supabase, now = new Date(), config = null } = {}) {
+  const anchor = firstTouchAnchorOf(intent)
+  const thread_key = clean(intent.thread_key)
+  if (!anchor || !thread_key) return { ok: false, reason: 'first_touch_anchor_unknown' }
+  if (!supabase?.from || typeof supabase.rpc !== 'function') return { ok: false, transient: true, reason: 'first_touch_recheck_unwired' }
+  let cfg = config
+  let rows
+  try {
+    cfg = cfg || await loadFirstTouchConfig(supabase)
+    const r = await supabase.rpc(CANDIDATES_RPC, { p_after_thread_key: '', p_limit: 1, p_thread_key: thread_key })
+    if (r?.error) throw r.error
+    rows = Array.isArray(r?.data) ? r.data : []
+  } catch {
+    return { ok: false, transient: true, reason: 'first_touch_recheck_unreadable' }
+  }
+  const c = rows.find((x) => clean(x.thread_key) === thread_key) || null
+  if (!c) return { ok: false, reason: 'first_touch_anchor_missing' }
+  if (clean(c.anchor_id) !== anchor) return { ok: false, superseded: true, reason: 'first_touch_anchor_changed' }
+  const v = evaluateFirstTouchCandidate(c, { now, heldStates: cfg.heldStates, policy: cfg.policy, approvedLanguages: cfg.approvedLanguages, backfillSince: cfg.since, recheck: true })
+  if (v.eligible) return { ok: true }
+  return { ok: false, superseded: MOVED_ON.has(v.reason), reason: v.reason }
+}
+
 const parseJson = (raw) => { if (raw && typeof raw === 'object') return raw; try { return JSON.parse(clean(raw) || 'null') } catch { return null } }
 const bump = (o, k, n = 1) => { o[k] = (o[k] || 0) + n }
 const tallyKey = (reason) => clean(reason).slice(0, 80) || 'unknown'
@@ -258,10 +321,7 @@ export async function runFirstTouchSilencePass(deps = {}) {
   })
   let since, heldStates, policy, approvedLanguages, cursor
   try {
-    since = resolveBackfillSince(await readValue(supabase, FIRST_TOUCH_BACKFILL_SINCE_KEY))
-    heldStates = resolveHeldStates(await readValue(supabase, FIRST_TOUCH_HELD_STATES_KEY))
-    policy = await loadPolicy(supabase)
-    approvedLanguages = await loadApprovedLanguages(supabase)
+    ;({ since, heldStates, policy, approvedLanguages } = await loadFirstTouchConfig(supabase))
     cursor = parseJson(await readValue(supabase, FIRST_TOUCH_CURSOR_KEY)) || {}
   } catch (error) {
     return { code: 'FIRST_TOUCH_CONFIG_UNREADABLE', mode, error: clean(error?.message).slice(0, 120) }
