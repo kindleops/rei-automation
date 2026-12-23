@@ -280,7 +280,7 @@ export function createGatewayExecution({ supabase, env = process.env, textgridLo
     // 1. the activation (both emergency stops, ai_agent_text_enabled + its policy), re-read NOW
     const act = await rpc(supabase, 'lc_agent_text_activation', {}).catch(() => null)
     if (!act?.available) return refuse('refused', code(act?.code || 'AGENT_TEXT_STATE_UNREADABLE', 60))
-    const { DEFAULT_AGENT_TEXT_POLICY, AGENT_TEXT_HOLD_CAPABILITIES, AGENT_TEXT_VERSION, agentTextPurposeVerdict, agentTextScopeVerdict, evaluateAgentTextContactGuards, noOutboundSince } = await import('@/lib/domain/outreach/agent-text.js')
+    const { DEFAULT_AGENT_TEXT_POLICY, AGENT_TEXT_HOLD_CAPABILITIES, AGENT_TEXT_VERSION, agentTextPurposeVerdict, agentTextScopeVerdict, evaluateAgentTextContactGuards, noOutboundSince, scopeHeldByRequester } = await import('@/lib/domain/outreach/agent-text.js')
     const policy = { ...DEFAULT_AGENT_TEXT_POLICY, ...(act.policy || {}) }
     // 2. the lead, its ONE holder (the sending agent), the agent's exact text + attribution
     const lead = await rpc(supabase, 'lc_agent_text_load', { p_intent_id: id }).catch(() => null)
@@ -290,13 +290,15 @@ export function createGatewayExecution({ supabase, env = process.env, textgridLo
     const sub = lead.submission
     if (!sub?.body || !clean(sub?.attribution?.employee)) return refuse('refused', 'TEXT_NOT_SUBMITTED')
     const { normalizeSendPolicy, AI_SEND_POLICY_KEY, AI_SEND_POLICY_VERSION } = await import('@/lib/domain/conversation-ai/send-policy.js')
-    const aiPolicy = normalizeSendPolicy(await read(AI_SEND_POLICY_KEY).catch(() => null))
+    const rawAiPolicy = await read(AI_SEND_POLICY_KEY).catch(() => null)
+    const aiPolicy = normalizeSendPolicy(rawAiPolicy)
     // 3. the lead's facts (fresh) and every gate, in the gateway's order
     const one = async (q) => (await rows(q))[0] || null
     const target = clean(intent.params?.campaign_target_id) ? await one(supabase.from('campaign_targets').select('*').eq('id', clean(intent.params.campaign_target_id)).limit(1)) : null
     // the sending agent holds the lead NOW (lc_agent_text_load's owner = the intent's agent, checked above): that live hold
-    // is inside the scope, which the cron copies from those holds once a minute (ops report REPLY-ROUTING-1223 L2)
-    const heldByRequester = Boolean(clean(lead.agent_id)) && clean(lead.owner_agent_id) === clean(lead.agent_id)
+    // is inside the scope when the scope is the cron's copy of those holds (ops report REPLY-ROUTING-1223 L2); a
+    // hand-narrowed scope stays strict
+    const heldByRequester = scopeHeldByRequester(rawAiPolicy, Boolean(clean(lead.agent_id)) && clean(lead.owner_agent_id) === clean(lead.agent_id), now())
     const sc = agentTextScopeVerdict(aiPolicy, { thread_key: lead.phone, market: target?.market || null, campaign_id: lead.campaign_id || null, heldByRequester })
     if (sc) return refuse('refused', sc.code)
     const { checkAutomationHold } = await import('@/lib/domain/holds/automation-hold.js')

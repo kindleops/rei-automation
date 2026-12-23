@@ -183,6 +183,46 @@ export async function healStaleInboundAllowance(supabase, { inboundId, intentId 
   }
 }
 
+/**
+ * Was the inbound an answer reservation is for ALREADY answered by another row? (any outbound on its thread after it:
+ * e.g. a founder requeue that went out as a fresh row, a person's inbox send, another engine). Then the reservation is
+ * LEFT as it is (INBOUND_ANSWERED_ELSEWHERE): releasing it could only let a second answer to the same message through.
+ * Unreadable / unknown / mismatched facts are never "unanswered" (readable:false; the caller leaves it).
+ */
+export async function inboundAnsweredElsewhere(supabase, { inboundId, threadKey = null } = {}) {
+  try {
+    if (!clean(inboundId)) return { readable: false, answered: null }
+    const i = await supabase.from('message_events').select('id,thread_key,direction,created_at').eq('id', clean(inboundId)).limit(1)
+    if (i?.error) return { readable: false, answered: null }
+    const inbound = (Array.isArray(i?.data) ? i.data[0] : i?.data) || null
+    const tk = clean(inbound?.thread_key)
+    if (!inbound || !tk || !clean(inbound.created_at) || (clean(threadKey) && tk !== clean(threadKey))) return { readable: false, answered: null }
+    const o = await supabase.from('message_events').select('id,created_at').eq('thread_key', tk).eq('direction', 'outbound').gt('created_at', clean(inbound.created_at)).limit(1)
+    if (o?.error) return { readable: false, answered: null }
+    return { readable: true, answered: (o?.data || []).length > 0 }
+  } catch { return { readable: false, answered: null } }
+}
+
+/**
+ * The queue runner's release after ITS OWN cancel of an agent-text row (no provider attempt): an answer's reservation is
+ * released only when its inbound was not answered by another row since (inboundAnsweredElsewhere); an initiated text
+ * has no inbound reservation (its day slots are released). The writer then re-reads the row fresh under a lock and
+ * refuses on any provider evidence, a live claim or a row that is not terminal. Never throws.
+ */
+export async function releaseCancelledAgentTextRow(supabase, { row, reason } = {}) {
+  try {
+    const id = intentIdOfRow(row || {})
+    if (!id || !isAgentTextRow(row || {})) return { ok: false, code: 'NOT_AGENT_TEXT', allowance_released: false }
+    const inboundId = clean(obj(obj(row.metadata).agent_text).in_reply_to_message_id)
+    if (inboundId) {
+      const a = await inboundAnsweredElsewhere(supabase, { inboundId, threadKey: row.thread_key || null })
+      if (!a.readable) return { ok: false, code: 'OUTBOUND_HISTORY_UNREADABLE', allowance_released: false }
+      if (a.answered) return { ok: false, code: 'INBOUND_ANSWERED_ELSEWHERE', allowance_released: false }
+    }
+    return await releaseUnsentAgentText(supabase, { intentId: id, reason })
+  } catch { return { ok: false, code: 'RELEASE_THREW', allowance_released: false } }
+}
+
 /** How far back the stranded-reservation sweep looks (by the reservation's last update). */
 export const STRANDED_RELEASE_LOOKBACK_MS = 48 * 3600_000
 
@@ -192,7 +232,8 @@ export const STRANDED_RELEASE_LOOKBACK_MS = 48 * 3600_000
  * any provider attempt (a stop requeue, an operator cancel, a gate), after its receipt had already left `enqueued` (so
  * the receipt sweep never saw the cancel). The reservation stayed `completed` and every later answer to that inbound was
  * refused INBOUND_ALREADY_ANSWERED although nothing reached a carrier. This finds those reservations (agent-text engine
- * only, recent, still completed, their row terminal and unsent) and releases each ONLY through releaseUnsentAgentText ->
+ * only, recent, still completed, their row terminal and unsent) and releases each ONLY when the inbound was not answered
+ * by another row since (else INBOUND_ANSWERED_ELSEWHERE: left), and ONLY through releaseUnsentAgentText ->
  * public.lc_agent_text_release_unsent, which re-reads the row and its attempts under a row lock and refuses on any
  * provider id, sent / in-flight status, ambiguity, attempt evidence, live claim or operator review. Never a double text.
  */
@@ -203,16 +244,20 @@ export async function releaseStrandedAgentTextAllowances(supabase, { limit = 200
     const l = await supabase.from('idempotency_ledger').select('key,claim_token,status,updated_at,metadata').eq('scope', 'inbound_reply').eq('status', 'completed')
       .eq('metadata->>engine', 'action_gateway_agent_text').gte('updated_at', since).order('updated_at', { ascending: false }).limit(limit)
     if (l?.error) return { ...out, skipped: 'ledger_unreadable' }
-    const holders = [...new Set((l?.data || []).filter((x) => obj(x.metadata).engine === 'action_gateway_agent_text' && lower(x.status) === 'completed').map((x) => clean(x.claim_token)).filter(Boolean))]
-    if (!holders.length) return out
-    const q = await supabase.from('send_queue').select('*').in('queue_key', holders.map((h) => `agent_text:${h}`)).in('queue_status', [...TERMINAL_UNSENT])
+    const inboundOf = new Map()
+    for (const x of l?.data || []) if (obj(x.metadata).engine === 'action_gateway_agent_text' && lower(x.status) === 'completed' && clean(x.claim_token) && clean(x.key)) inboundOf.set(clean(x.claim_token), clean(x.key))
+    if (!inboundOf.size) return out
+    const q = await supabase.from('send_queue').select('*').in('queue_key', [...inboundOf.keys()].map((h) => `agent_text:${h}`)).in('queue_status', [...TERMINAL_UNSENT])
     if (q?.error) return { ...out, skipped: 'queue_unreadable' }
     for (const row of q?.data || []) {
       if (!isAgentTextRow(row)) continue
       const id = intentIdOfRow(row)
-      if (!holders.includes(id)) continue
+      if (!inboundOf.has(id)) continue
       out.scanned += 1
       if (rowProviderEvidence(row).length) { out.left.push({ intent_id: id, code: 'PROVIDER_EVIDENCE' }); continue }
+      const a = await inboundAnsweredElsewhere(supabase, { inboundId: inboundOf.get(id), threadKey: row.thread_key || null })
+      if (!a.readable) { out.left.push({ intent_id: id, code: 'OUTBOUND_HISTORY_UNREADABLE' }); continue }
+      if (a.answered) { out.left.push({ intent_id: id, code: 'INBOUND_ANSWERED_ELSEWHERE' }); continue }
       const rel = await releaseUnsentAgentText(supabase, { intentId: id, reason: `stranded_${lower(row.queue_status) || 'terminal'}`, row })
       if (rel.ok) out.released.push({ intent_id: id, delivery_state: rel.delivery_state })
       else out.left.push({ intent_id: id, code: rel.code, delivery_state: rel.delivery_state || null })

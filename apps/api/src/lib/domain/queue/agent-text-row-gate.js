@@ -9,7 +9,8 @@
 //   the activation / the record / the holder / the inbounds unreadable                           → DEFER (fail closed)
 //   DUE and not sent for more than AGENT_TEXT_MAX_AGE_MS (2 h): held through a stop, an outage or a hold → CANCEL (expired)
 //     (agentTextDueAgeMs: from when it was written, minus the time LeadCommand itself parked it for the recipient's
-//     quiet hours — the resume drain's outside_local_window replan; ops report REPLY-ROUTING-1223 L1)
+//     quiet hours — the resume drain's outside_local_window replan, each park at most MAX_WINDOW_PARK_MS;
+//     ops report REPLY-ROUTING-1223 L1)
 //   the immutable ai_generated_messages record (kind agent_text) missing, not this intent's, or its body / hash not the
 //   row's body (verifyAiGeneratedRecordForRow)                                                     → CANCEL
 //   the record's author no longer holds the lead (released / transferred: one holder at a time)   → CANCEL
@@ -26,6 +27,7 @@
 import { verifyAiGeneratedRecordForRow, sealedThreadRef } from '@/lib/domain/messages/ai-generated-message.js'
 import { evaluateReplyTiming, rowRecipientZones } from '@/lib/domain/queue/reply-timing.js'
 import { checkAutomationHoldPort } from '@/lib/domain/holds-port/automation-hold-port.js'
+import { MAX_WINDOW_PARK_MS } from '@/lib/domain/queue/resume-drain-policy.js'
 
 export const AGENT_TEXT_ROW_GATE_VERSION = 'agent-text.row-gate.v3'
 export const AGENT_TEXT_MAX_AGE_MS = 2 * 60 * 60 * 1000
@@ -34,23 +36,35 @@ const meta = (row) => (row?.metadata && typeof row.metadata === 'object' ? row.m
 
 /**
  * How long an agent text has been DUE and not sent (ms), or null when its write time is unknown. A text is due from when
- * it was written, except while LeadCommand itself parked it for the recipient's quiet hours: the resume drain's replan
- * for the recipient-local window (metadata.resume_drain: action 'replan', reason 'outside_local_window', with the time
- * it parked the row and the time it scheduled it for). That parked span is not age: age = (parked at − written) +
- * (now − scheduled for). Any other deferral (refusal backoff, a stale-reply re-evaluation, a stop, an outage) is age,
- * and an incoherent drain record (parked before it was written, scheduled before it was parked, unreadable) is ignored.
- * Founder rule kept: a text is sent promptly once due, or not at all (ops report REPLY-ROUTING-1223 L1).
+ * it was written, except while LeadCommand itself parked it for the recipient's quiet hours: a resume-drain replan for
+ * the recipient-local window (metadata.resume_drain, action 'replan', reason 'outside_local_window': when it parked the
+ * row and the time it scheduled it for; earlier such parks of the same row in resume_drain.prior_parks). Each park is
+ * credited (not age) from the time it parked the row to its due time (never later than now; for the current park never
+ * later than the row's own scheduled_for_utc), and ONLY when it is a coherent, real quiet-hours park: parked after the
+ * text was written, due after it was parked, not overlapping another park, and no longer than MAX_WINDOW_PARK_MS (the
+ * longest park the drain can produce, from its window constants). A record claiming more is ignored entirely. Every
+ * other deferral (refusal backoff, a stale-reply re-evaluation, a stop, an outage) is age.
+ * Founder rule kept: a text is sent promptly once due, or not at all (ops report REPLY-ROUTING-1223 L1, review 5cb8bffe).
  */
 export function agentTextDueAgeMs(row = {}, nowMs = Date.now()) {
   const writtenAt = Date.parse(clean(meta(row).agent_text?.generated_at) || clean(row.created_at))
   if (!Number.isFinite(writtenAt)) return null
   const d = meta(row).resume_drain
-  const parkedAt = Date.parse(clean(d?.at))
-  const dueAt = Date.parse(clean(d?.scheduled_for_utc))
-  const parked = d && typeof d === 'object' && clean(d.action) === 'replan' && clean(d.reason) === 'outside_local_window'
-    && Number.isFinite(parkedAt) && Number.isFinite(dueAt) && parkedAt >= writtenAt && dueAt > parkedAt
-  if (!parked) return nowMs - writtenAt
-  return (parkedAt - writtenAt) + Math.max(0, nowMs - dueAt)
+  if (!d || typeof d !== 'object' || Array.isArray(d)) return nowMs - writtenAt
+  const isPark = (x) => x && typeof x === 'object' && clean(x.action) === 'replan' && clean(x.reason) === 'outside_local_window'
+  const rowDue = Date.parse(clean(row.scheduled_for_utc) || clean(row.scheduled_for))
+  const parks = [...(Array.isArray(d.prior_parks) ? d.prior_parks : []).filter(isPark).map((x) => ({ at: Date.parse(clean(x.at)), due: Date.parse(clean(x.scheduled_for_utc)) })),
+    ...(isPark(d) ? [{ at: Date.parse(clean(d.at)), due: (() => { const t = Date.parse(clean(d.scheduled_for_utc)); return Number.isFinite(t) && Number.isFinite(rowDue) ? Math.min(t, rowDue) : t })() }] : [])]
+    .filter((p) => Number.isFinite(p.at) && Number.isFinite(p.due) && p.at >= writtenAt && p.due > p.at && p.due - p.at <= MAX_WINDOW_PARK_MS)
+    .sort((a, b) => a.at - b.at)
+  let credited = 0
+  let lastEnd = writtenAt
+  for (const p of parks) {
+    if (p.at < lastEnd) continue // overlaps an earlier park: not credited twice
+    credited += Math.max(0, Math.min(p.due, nowMs) - p.at)
+    lastEnd = p.due
+  }
+  return nowMs - writtenAt - credited
 }
 
 export function isAgentTextRow(row = {}) {

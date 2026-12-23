@@ -32,7 +32,7 @@ import { resolveThreadContinuity } from '../../../conversation-ai/persona-contin
 import { moneyMentions } from '../../../conversation-ai/validator.js'
 import { loadThreadHistory } from '../../../outreach/agent-message.js'
 import {
-  AGENT_TEXT_PURPOSES, AGENT_TEXT_HOLD_CAPABILITIES, agentTextPurposeVerdict, agentTextScopeVerdict, evaluateAgentTextContactGuards, agentTextCapVerdict, DEFAULT_AGENT_TEXT_POLICY,
+  AGENT_TEXT_PURPOSES, AGENT_TEXT_HOLD_CAPABILITIES, agentTextPurposeVerdict, agentTextScopeVerdict, evaluateAgentTextContactGuards, agentTextCapVerdict, DEFAULT_AGENT_TEXT_POLICY, scopeHeldByRequester,
 } from '../../../outreach/agent-text.js'
 import { gwErr } from '../../errors.js'
 import { TIERS, DOMAIN_WRITES } from '../../constants.js'
@@ -152,10 +152,11 @@ export const QUEUE_AGENT_TEXT_LOGIC = Object.freeze({
     if (!lead || lead.mismatch) return deny(lead?.mismatch ? 'LEAD_THREAD_TARGET_MISMATCH' : 'LEAD_NOT_FOUND')
     // the contact scope (REQUIRED: unset ⇒ nothing is in scope)
     let aiPolicy
-    try { aiPolicy = normalizeSendPolicy((await reads.switches([AI_SEND_POLICY_KEY]))[AI_SEND_POLICY_KEY]) } catch { return deny('AI_SEND_POLICY_UNREADABLE') }
-    // the requesting agent's LIVE hold (st.owner_agent_id = action_gateway.lead_owner, read now) is inside the scope: the
-    // scope cron copies those holds once a minute (ops report REPLY-ROUTING-1223 L2)
-    const heldByRequester = Boolean(String(principal?.agent_id ?? '').trim()) && st.owner_agent_id === principal.agent_id
+    let rawAiPolicy
+    try { rawAiPolicy = (await reads.switches([AI_SEND_POLICY_KEY]))[AI_SEND_POLICY_KEY]; aiPolicy = normalizeSendPolicy(rawAiPolicy) } catch { return deny('AI_SEND_POLICY_UNREADABLE') }
+    // the requesting agent's LIVE hold (st.owner_agent_id = action_gateway.lead_owner, read now) is inside the scope when
+    // the scope is the cron's copy of those holds (ops report REPLY-ROUTING-1223 L2); a hand-narrowed scope stays strict
+    const heldByRequester = scopeHeldByRequester(rawAiPolicy, Boolean(String(principal?.agent_id ?? '').trim()) && st.owner_agent_id === principal.agent_id, now())
     const sc = agentTextScopeVerdict(aiPolicy, { thread_key: lead.phone, market: st.target?.market || null, campaign_id: lead.campaign_id || null, heldByRequester })
     if (sc) return deny(sc.code, sc.evidence)
     // exactly ONE holder per lead
