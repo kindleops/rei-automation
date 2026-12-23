@@ -7,7 +7,9 @@
 //   the agent-text activation (public.lc_agent_text_activation: BOTH emergency stops — R2 agent.runtime_limits and
 //   queue_emergency_stop_at — and ai_agent_text_enabled + its policy) not available           → CANCEL (nothing sent)
 //   the activation / the record / the holder / the inbounds unreadable                           → DEFER (fail closed)
-//   written more than AGENT_TEXT_MAX_AGE_MS (2 h) ago: held through a stop, an outage or a hold          → CANCEL (expired)
+//   DUE and not sent for more than AGENT_TEXT_MAX_AGE_MS (2 h): held through a stop, an outage or a hold → CANCEL (expired)
+//     (agentTextDueAgeMs: from when it was written, minus the time LeadCommand itself parked it for the recipient's
+//     quiet hours — the resume drain's outside_local_window replan; ops report REPLY-ROUTING-1223 L1)
 //   the immutable ai_generated_messages record (kind agent_text) missing, not this intent's, or its body / hash not the
 //   row's body (verifyAiGeneratedRecordForRow)                                                     → CANCEL
 //   the record's author no longer holds the lead (released / transferred: one holder at a time)   → CANCEL
@@ -25,10 +27,31 @@ import { verifyAiGeneratedRecordForRow, sealedThreadRef } from '@/lib/domain/mes
 import { evaluateReplyTiming, rowRecipientZones } from '@/lib/domain/queue/reply-timing.js'
 import { checkAutomationHoldPort } from '@/lib/domain/holds-port/automation-hold-port.js'
 
-export const AGENT_TEXT_ROW_GATE_VERSION = 'agent-text.row-gate.v2'
+export const AGENT_TEXT_ROW_GATE_VERSION = 'agent-text.row-gate.v3'
 export const AGENT_TEXT_MAX_AGE_MS = 2 * 60 * 60 * 1000
 const clean = (v) => String(v ?? '').trim()
 const meta = (row) => (row?.metadata && typeof row.metadata === 'object' ? row.metadata : {})
+
+/**
+ * How long an agent text has been DUE and not sent (ms), or null when its write time is unknown. A text is due from when
+ * it was written, except while LeadCommand itself parked it for the recipient's quiet hours: the resume drain's replan
+ * for the recipient-local window (metadata.resume_drain: action 'replan', reason 'outside_local_window', with the time
+ * it parked the row and the time it scheduled it for). That parked span is not age: age = (parked at − written) +
+ * (now − scheduled for). Any other deferral (refusal backoff, a stale-reply re-evaluation, a stop, an outage) is age,
+ * and an incoherent drain record (parked before it was written, scheduled before it was parked, unreadable) is ignored.
+ * Founder rule kept: a text is sent promptly once due, or not at all (ops report REPLY-ROUTING-1223 L1).
+ */
+export function agentTextDueAgeMs(row = {}, nowMs = Date.now()) {
+  const writtenAt = Date.parse(clean(meta(row).agent_text?.generated_at) || clean(row.created_at))
+  if (!Number.isFinite(writtenAt)) return null
+  const d = meta(row).resume_drain
+  const parkedAt = Date.parse(clean(d?.at))
+  const dueAt = Date.parse(clean(d?.scheduled_for_utc))
+  const parked = d && typeof d === 'object' && clean(d.action) === 'replan' && clean(d.reason) === 'outside_local_window'
+    && Number.isFinite(parkedAt) && Number.isFinite(dueAt) && parkedAt >= writtenAt && dueAt > parkedAt
+  if (!parked) return nowMs - writtenAt
+  return (parkedAt - writtenAt) + Math.max(0, nowMs - dueAt)
+}
 
 export function isAgentTextRow(row = {}) {
   return Boolean(clean(meta(row).agent_text_intent_id))
@@ -78,10 +101,11 @@ export async function evaluateAgentTextRowGate(row = {}, { readActivation, loadR
   const a = await call(readActivation)
   if (!a || a.read_failed) return { applies: true, action: 'defer', reason: 'agent_text_activation_unreadable' }
   if (a.available !== true) return { applies: true, action: 'cancel', reason: `agent_text_unavailable_at_send:${clean(a.code).toLowerCase() || 'off'}` }
-  // a text is sent promptly or not at all: one written more than AGENT_TEXT_MAX_AGE_MS ago (held through an emergency
-  // stop, an outage or a long hold) is cancelled, and the agent decides again on what is true now
-  const writtenAt = Date.parse(clean(meta(row).agent_text?.generated_at) || clean(row.created_at))
-  if (Number.isFinite(writtenAt) && Date.parse(now) - writtenAt > AGENT_TEXT_MAX_AGE_MS) return { applies: true, action: 'cancel', reason: 'agent_text_expired' }
+  // a text is sent promptly or not at all: one DUE and not sent for more than AGENT_TEXT_MAX_AGE_MS (held through an
+  // emergency stop, an outage or a long hold) is cancelled, and the agent decides again on what is true now. The time
+  // LeadCommand parked it for the recipient's quiet hours is not age (agentTextDueAgeMs).
+  const dueAge = agentTextDueAgeMs(row, Date.parse(now))
+  if (dueAge != null && dueAge > AGENT_TEXT_MAX_AGE_MS) return { applies: true, action: 'cancel', reason: 'agent_text_expired' }
   // the body must equal its IMMUTABLE ledger record (kind agent_text, bound to this intent)
   const lookup = await call(loadRecord, row.queue_key)
   if (!lookup || lookup.read_failed) return { applies: true, action: 'defer', reason: 'agent_text_record_unreadable' }

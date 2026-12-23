@@ -153,7 +153,10 @@ export const QUEUE_AGENT_TEXT_LOGIC = Object.freeze({
     // the contact scope (REQUIRED: unset ⇒ nothing is in scope)
     let aiPolicy
     try { aiPolicy = normalizeSendPolicy((await reads.switches([AI_SEND_POLICY_KEY]))[AI_SEND_POLICY_KEY]) } catch { return deny('AI_SEND_POLICY_UNREADABLE') }
-    const sc = agentTextScopeVerdict(aiPolicy, { thread_key: lead.phone, market: st.target?.market || null, campaign_id: lead.campaign_id || null })
+    // the requesting agent's LIVE hold (st.owner_agent_id = action_gateway.lead_owner, read now) is inside the scope: the
+    // scope cron copies those holds once a minute (ops report REPLY-ROUTING-1223 L2)
+    const heldByRequester = Boolean(String(principal?.agent_id ?? '').trim()) && st.owner_agent_id === principal.agent_id
+    const sc = agentTextScopeVerdict(aiPolicy, { thread_key: lead.phone, market: st.target?.market || null, campaign_id: lead.campaign_id || null, heldByRequester })
     if (sc) return deny(sc.code, sc.evidence)
     // exactly ONE holder per lead
     if (st.owner_agent_id !== principal.agent_id) return deny('NOT_LEAD_OWNER', { owner: st.owner_agent_id ? 'another_agent' : 'unassigned', hint: 'assign_lead first' })

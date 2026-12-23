@@ -13,7 +13,9 @@
 //                   outbound; a follow-up / nurture needs the thread quiet since OUR last text for the policy's
 //                   follow-up quiet hours, a re-engagement for its re-engage quiet hours.
 //   AI send scope   ai_conversation_send_policy.scope, WHEN SET (any thread_keys / market_ids / campaign_ids listed): the
-//                   lead must be inside it. An absent / empty scope does not restrict agent texts (the reply engine's
+//                   lead must be inside it, or held NOW by the requesting agent (its live lead_assignments hold: the
+//                   scope's thread_keys are a 1-minute cron copy of those holds, so the live hold removes the copy's lag;
+//                   ops report REPLY-ROUTING-1223 L2). An absent / empty scope does not restrict agent texts (the reply engine's
 //                   switch and categories certify LeadCommand's writer, which writes nothing here).
 //   send-time guard queue/send-time-contact-guard.js on the row this text would be (suppression / DNC, automation
 //                   suppressions, a stop-like latest inbound in any language, thread suppressed / opted out, wrong number,
@@ -95,12 +97,18 @@ const arr = (v) => (Array.isArray(v) ? v.map((x) => clean(x)).filter(Boolean) : 
  * The scope an agent text must fall inside: ai_conversation_send_policy.scope (thread keys, markets, campaigns). It is
  * REQUIRED: with no scope configured nothing is in scope (AGENT_TEXT_SCOPE_NOT_SET; independent review 2026-10-30 — an
  * unset scope used to mean "every lead the grant allows"). A canary lists its contacts or market here explicitly.
+ * `heldByRequester` (literal true only) = the lead is held NOW by the agent asking to send (a live, unreleased, unexpired
+ * action_gateway.lead_assignments row read by the caller: action_gateway.lead_owner). It counts as inside a configured
+ * scope: the scope's thread_keys are the cron agntei_agent_text_scope_sync's minute-by-minute copy of exactly those
+ * holds, and a first answer right after the hold was refused for the copy's lag (ops report REPLY-ROUTING-1223 L2). It
+ * never makes an unset scope set, and every later gate (holds, opt-out / suppression, archive, content, caps) still runs.
  */
-export function agentTextScopeVerdict(aiPolicy, { thread_key = null, market = null, campaign_id = null } = {}) {
+export function agentTextScopeVerdict(aiPolicy, { thread_key = null, market = null, campaign_id = null, heldByRequester = false } = {}) {
   const s = aiPolicy?.scope || {}
   const set = arr(s.thread_keys).length + arr(s.market_ids).length + arr(s.campaign_ids).length > 0
   if (!set) return deny('AGENT_TEXT_SCOPE_NOT_SET', { scope: 'ai_conversation_send_policy.scope' })
   const inside = (thread_key && arr(s.thread_keys).includes(clean(thread_key))) || (market && arr(s.market_ids).includes(clean(market))) || (campaign_id && arr(s.campaign_ids).includes(clean(campaign_id)))
+    || heldByRequester === true
   return inside ? null : deny('LEAD_NOT_IN_AI_SEND_SCOPE', { scope: 'ai_conversation_send_policy.scope' })
 }
 

@@ -183,6 +183,44 @@ export async function healStaleInboundAllowance(supabase, { inboundId, intentId 
   }
 }
 
+/** How far back the stranded-reservation sweep looks (by the reservation's last update). */
+export const STRANDED_RELEASE_LOOKBACK_MS = 48 * 3600_000
+
+/**
+ * STRANDED ANSWER RESERVATIONS (ops report REPLY-ROUTING-1223 L3; incident 2026-12-22 22:40Z): an agent answer's
+ * inbound_reply reservation was settled `completed` when its queue row was written; the row was later cancelled before
+ * any provider attempt (a stop requeue, an operator cancel, a gate), after its receipt had already left `enqueued` (so
+ * the receipt sweep never saw the cancel). The reservation stayed `completed` and every later answer to that inbound was
+ * refused INBOUND_ALREADY_ANSWERED although nothing reached a carrier. This finds those reservations (agent-text engine
+ * only, recent, still completed, their row terminal and unsent) and releases each ONLY through releaseUnsentAgentText ->
+ * public.lc_agent_text_release_unsent, which re-reads the row and its attempts under a row lock and refuses on any
+ * provider id, sent / in-flight status, ambiguity, attempt evidence, live claim or operator review. Never a double text.
+ */
+export async function releaseStrandedAgentTextAllowances(supabase, { limit = 200, now = Date.now(), lookbackMs = STRANDED_RELEASE_LOOKBACK_MS } = {}) {
+  const out = { scanned: 0, released: [], left: [] }
+  try {
+    const since = new Date(Number(now) - lookbackMs).toISOString()
+    const l = await supabase.from('idempotency_ledger').select('key,claim_token,status,updated_at,metadata').eq('scope', 'inbound_reply').eq('status', 'completed')
+      .eq('metadata->>engine', 'action_gateway_agent_text').gte('updated_at', since).order('updated_at', { ascending: false }).limit(limit)
+    if (l?.error) return { ...out, skipped: 'ledger_unreadable' }
+    const holders = [...new Set((l?.data || []).filter((x) => obj(x.metadata).engine === 'action_gateway_agent_text' && lower(x.status) === 'completed').map((x) => clean(x.claim_token)).filter(Boolean))]
+    if (!holders.length) return out
+    const q = await supabase.from('send_queue').select('*').in('queue_key', holders.map((h) => `agent_text:${h}`)).in('queue_status', [...TERMINAL_UNSENT])
+    if (q?.error) return { ...out, skipped: 'queue_unreadable' }
+    for (const row of q?.data || []) {
+      if (!isAgentTextRow(row)) continue
+      const id = intentIdOfRow(row)
+      if (!holders.includes(id)) continue
+      out.scanned += 1
+      if (rowProviderEvidence(row).length) { out.left.push({ intent_id: id, code: 'PROVIDER_EVIDENCE' }); continue }
+      const rel = await releaseUnsentAgentText(supabase, { intentId: id, reason: `stranded_${lower(row.queue_status) || 'terminal'}`, row })
+      if (rel.ok) out.released.push({ intent_id: id, delivery_state: rel.delivery_state })
+      else out.left.push({ intent_id: id, code: rel.code, delivery_state: rel.delivery_state || null })
+    }
+  } catch { out.skipped = 'sweep_threw' }
+  return out
+}
+
 /** Lower case, punctuation stripped, whitespace collapsed: two drafts that differ only in that are the same draft. */
 export const normalizeDraft = (t) => String(t ?? '').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim()
 
