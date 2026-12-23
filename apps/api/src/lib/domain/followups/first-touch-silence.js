@@ -41,7 +41,6 @@
 // planner plans a fresh intent for that anchor, so nothing ages past the final gate's 24 h re-authorization).
 import { NEVER_AUTOPILOT_CAMPAIGN_IDS, excludedFlagOf } from '../campaigns/campaign-autopilot-policy.js'
 import { resolveFollowUpPolicyForStage } from '../seller-flow/followup-policy-registry.js'
-import { confidentFirstName } from '../seller-flow/no-response-followup.js'
 import { personaValue, extractSignedPersonaName } from '../outbound/outbound-persona.js'
 import { personalizeTemplate } from '../../sms/personalize_template.js'
 import { prepareRenderedSmsForQueue } from '../../sms/sanitize.js'
@@ -202,32 +201,83 @@ export function templatePlaceholders(body = '') {
   const alias = { first_name: 'seller_first_name', city: 'property_city' }
   return [...new Set([...String(body).matchAll(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g)].map((m) => alias[m[1].toLowerCase()] || m[1].toLowerCase()))]
 }
+/**
+ * Entity words on WORD boundaries. no-response-followup.js#confidentFirstName matches several of them as bare
+ * substrings, so it refuses real first names ("Theresa" contains "there", "Banks" contains "bank"); a greeting is
+ * judged here with bounded words instead.
+ */
+export const ENTITY_WORD_RE = /\b(?:llc|l\.l\.c\.?|inc|corp|corporation|company|co|trust|trustee|tr|rev liv|properties|holdings|group|partners|lp|ltd|estate|bank|associates|management|realty|investments?|owner|resident|there)\b/i
+/** Pure. A confident PERSON first name from a name value ("MARIA LOPEZ" → Maria), or null (entity, digits, not name-shaped). */
+export function personFirstName(value) {
+  const raw = clean(value)
+  if (!raw || /\d/.test(raw) || ENTITY_WORD_RE.test(raw)) return null
+  const first = raw.split(/\s+/)[0]
+  if (!/^[\p{L}][\p{L}'’-]{1,19}$/u.test(first)) return null
+  return titleCaps(first.charAt(0).toUpperCase() + first.slice(1))
+}
 const titleCaps = (n) => (n && n.length > 1 && n === n.toUpperCase() ? n.charAt(0) + n.slice(1).toLowerCase() : n)
 const GREETING_RE = /^\s*(?:hi|hey|hello|hola|ol[aá])[\s,]+([^,.!?;:¡¿\n]+)/i
 /**
- * Pure. The first name touch 1 greeted the seller with ("Hi Maria, …" → Maria), or null (no greeting, or the
- * greeting addressed no person: "Hi there", "Hi ACME HOLDINGS LLC"). The greeted phrase (up to the first
- * punctuation, at most 4 words) must pass confidentFirstName as a whole, so an entity greeting is never cut down
- * to a "first name"; its first word is the name.
+ * Words that open a greeted phrase WITHOUT naming a person ("Hi this is Alex", "Hola soy Alex", "Hello my name is",
+ * "Hi Homeowner", "Hi Neighbor", "Hi there", "Hola buenas tardes") — EN + ES + PT. Checked BEFORE the person-name
+ * test, which only knows entity words. A first greeted word in this set ⇒ touch 1 greeted no person.
  */
-export function greetingNameOf(body = '') {
+export const GREETING_NON_NAME_WORDS = Object.freeze(new Set([
+  'this', 'these', 'that', 'those', 'it', "it's", 'its', 'is', 'soy', 'es', 'my', 'mi', 'i', "i'm", 'im', 'me', 'we', "we're", 'our', 'us',
+  'there', 'hope', 'hoping', 'good', 'buenas', 'buenos', 'buen', 'bom', 'boa', 'aqui', 'aquí', 'sou', 'meu', 'eu',
+  'owner', 'owners', 'homeowner', 'homeowners', 'neighbor', 'neighbors', 'neighbour', 'neighbours', 'friend', 'friends', 'amigo', 'amiga', 'vecino', 'vecina',
+  'sir', 'madam', "ma'am", 'maam', 'mam', 'señor', 'senor', 'señora', 'senora', 'mr', 'mrs', 'ms', 'dear',
+  'family', 'household', 'resident', 'residents', 'heir', 'heirs', 'all', 'everyone', 'folks', 'team',
+  'hi', 'hey', 'hello', 'hola', 'ola', 'olá', 'again',
+]))
+/** Any of these ANYWHERE in the greeted phrase: a household, never one person ("Hi Smith Family"). */
+const GREETING_GROUP_WORDS = new Set(['family', 'household', 'resident', 'residents', 'heir', 'heirs', 'familia', 'herederos'])
+const greetWords = (phrase) => clean(phrase).replace(/[’`]/g, "'").split(/\s+/).map((w) => w.toLowerCase().replace(/^['"(]+|['")]+$/g, '')).filter(Boolean)
+/**
+ * Pure. What touch 1's greeting addressed:
+ *   { kind: 'none' }                   no "Hi/Hey/Hello/Hola/Olá …" opening
+ *   { kind: 'no_person' }              the greeting named nobody ("Hi this is Alex", "Hi Homeowner", "Hi Smith Family")
+ *   { kind: 'entity' }                 the greeting named an entity ("Hi ACME HOLDINGS LLC"): never cut to a first name,
+ *                                      never replaced by a records name (the thread is excluded: greeting_not_a_person)
+ *   { kind: 'person', name }           the first name the seller was greeted with
+ */
+export function greetingOf(body = '') {
   const m = GREETING_RE.exec(String(body ?? ''))
-  if (!m) return null
+  if (!m) return { kind: 'none' }
+  const words = greetWords(m[1]).slice(0, 4)
+  if (!words.length || GREETING_NON_NAME_WORDS.has(words[0])) return { kind: 'no_person' }
   const phrase = clean(m[1]).split(/\s+/).slice(0, 4).join(' ')
-  return titleCaps(confidentFirstName(phrase))
+  const name = personFirstName(phrase)
+  // a person-shaped first word in a phrase personFirstName refused (an entity word) = an entity greeting ("Smith
+  // Family Trust" is an entity, not a household)
+  const first = clean(m[1]).split(/\s+/)[0]
+  if (!name && /^[\p{L}][\p{L}'’-]{1,19}$/u.test(first) && !/\d/.test(phrase)) return { kind: 'entity' }
+  if (words.some((w) => GREETING_GROUP_WORDS.has(w))) return { kind: 'no_person' }
+  return name ? { kind: 'person', name } : { kind: 'no_person' }
+}
+/** Pure. The first name touch 1 greeted the seller with, or null. */
+export function greetingNameOf(body = '') {
+  const g = greetingOf(body)
+  return g.kind === 'person' ? g.name : null
 }
 const norm = (v) => clean(v).toLowerCase().replace(/\s+/g, ' ')
 const streetPart = (v) => clean(String(v ?? '').split(',')[0])
+const escapeRe = (v) => String(v).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 /**
- * Pure. The address as touch 1 showed it: the first candidate (in the fixed precedence) that appears in the
- * touch-1 text, as the full string or its street part (before the first comma). null when none appears.
+ * Pure. The address EXACTLY as touch 1 wrote it: the first candidate (in the fixed precedence) found in the touch-1
+ * text as the full string or its street part (before the first comma), bounded on both sides by a
+ * non-alphanumeric character or the start / end of the text ("112 Main St" never yields "12 Main St").
+ * Returns the text's own spelling; null when none appears.
  */
 export function touchAddressOf(body = '', candidates = []) {
-  const text = norm(body)
-  if (!text) return null
+  const text = String(body ?? '')
+  if (!clean(text)) return null
   for (const c of candidates) {
     for (const form of [clean(c), streetPart(c)]) {
-      if (form && text.includes(norm(form))) return form
+      if (!form) continue
+      const re = new RegExp(`(?<![\\p{L}\\p{N}])${form.split(/\s+/).map(escapeRe).join('\\s+')}(?![\\p{L}\\p{N}])`, 'iu')
+      const hit = re.exec(text)
+      if (hit) return clean(hit[0]).replace(/\s+/g, ' ')
     }
   }
   return null
@@ -235,12 +285,13 @@ export function touchAddressOf(body = '', candidates = []) {
 /**
  * Pure. The anchor's render context, consistent with what touch 1 showed the seller:
  *   seller_first_name  the name touch 1 greeted ("Hi/Hey/Hello/Hola/Olá <Name>") when it is a confident person
- *                      first name — whatever the columns / owner records say now. Only when touch 1 greeted no
- *                      name: the fixed precedence (columns → metadata.template_variables → metadata.personalization
+ *                      first name — whatever the columns / owner records say now. An ENTITY greeting gives no name
+ *                      and no fallback (excluded). Only when touch 1 greeted no person: the fixed precedence (columns → metadata.template_variables → metadata.personalization
  *                      → named metadata keys → properties / master_owners), confident names only, ALL-CAPS
  *                      title-cased. greeting_name_used tells which.
  *   property_address   the first candidate (same precedence; full-address fallbacks by their street part) that
- *                      APPEARS in the touch-1 text; none appears ⇒ address_mismatch = true (the thread is excluded)
+ *                      APPEARS in the touch-1 text on word boundaries, spelled as touch 1 wrote it; none appears ⇒
+ *                      address_mismatch = true (the thread is excluded)
  *   agent_name         columns → template_variables → personalization → named metadata keys → the name signed in
  *                      the touch-1 body (a persona first name; never a guess)
  *   property_city      template_variables → personalization → metadata → properties
@@ -254,12 +305,14 @@ export function resolveAnchorRenderContext({ anchor = {}, property = null, owner
   const p = objOf(property)
   const o = objOf(owner)
   const body = clean(anchor.message_body) || clean(anchor.rendered_message)
-  let seller_first_name = greetingNameOf(body)
+  const greeting = greetingOf(body)
+  let seller_first_name = greeting.kind === 'person' ? greeting.name : null
   const greeting_name_used = Boolean(seller_first_name)
-  if (!seller_first_name) {
+  // an entity greeting never falls back to the records chain (the thread is excluded: greeting_not_a_person)
+  if (!seller_first_name && greeting.kind !== 'entity') {
     for (const v of [anchor.seller_first_name, tv.seller_first_name, tv.first_name, tv.owner_first_name, pz.seller_first_name, pz.first_name,
       m.seller_first_name, m.seller_name, m.seller_display_name, p.owner_1_firstname, o.display_name]) {
-      seller_first_name = titleCaps(confidentFirstName(v))
+      seller_first_name = personFirstName(v)
       if (seller_first_name) break
     }
   }
@@ -273,7 +326,7 @@ export function resolveAnchorRenderContext({ anchor = {}, property = null, owner
   const property_address = touchAddressOf(body, addressCandidates)
   const address_mismatch = !property_address && addressCandidates.some((c) => clean(c))
   const property_city = firstClean([anchor.property_city, tv.property_city, tv.city, pz.property_city, m.property_city, pc.city, p.property_address_city])
-  return { seller_first_name, agent_name, property_address, property_city, greeting_name_used, address_mismatch }
+  return { seller_first_name, agent_name, property_address, property_city, greeting_name_used, greeting_kind: greeting.kind, address_mismatch }
 }
 
 /** Pure. The approved templates (in the anchor's language, not yet sent on the thread) whose EVERY placeholder is filled. */
@@ -473,6 +526,7 @@ export function renderPlanFor(c = {}, plan = {}, { facts, templates = [], valida
   const anchor = facts?.anchors?.get(clean(c.anchor_id))
   if (!anchor) return { ok: false, reason: 'no_fillable_template' }
   const context = resolveAnchorRenderContext({ anchor, property: facts.properties?.get(clean(c.property_id)) || null, owner: facts.owners?.get(clean(c.master_owner_id)) || null })
+  if (context.greeting_kind === 'entity') return { ok: false, reason: 'greeting_not_a_person' }
   if (context.address_mismatch) return { ok: false, reason: 'address_mismatch_touch1' }
   const list = fillableTemplates(templates, { language: plan.language, context, alreadySent: facts.sentBy?.get(clean(c.thread_key)) || [] })
   if (!list.length) return { ok: false, reason: 'no_fillable_template' }

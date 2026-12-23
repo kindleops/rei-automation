@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import {
   evaluateFirstTouchCandidate, buildFirstTouchScheduleContext, runFirstTouchSilencePass, resolveFirstTouchMode, resolveHeldStates,
   resolveBackfillSince, firstTouchCadence, heldJurisdictionOf, campaignExclusionOf, firstTouchLive, recheckFirstTouchIntent, firstTouchAnchorOf,
-  FIRST_TOUCH_KIND, FIRST_TOUCH_SILENCE_VERSION, resolveAnchorRenderContext, fillableTemplates, templatePlaceholders, renderPlanFor, greetingNameOf, FIRST_TOUCH_MODE_KEY, FIRST_TOUCH_REPORT_KEY, FIRST_TOUCH_CURSOR_KEY, FIRST_TOUCH_FOLLOWUP_USE_CASE, CANDIDATES_RPC,
+  FIRST_TOUCH_KIND, FIRST_TOUCH_SILENCE_VERSION, resolveAnchorRenderContext, fillableTemplates, templatePlaceholders, renderPlanFor, greetingNameOf, greetingOf, touchAddressOf, FIRST_TOUCH_MODE_KEY, FIRST_TOUCH_REPORT_KEY, FIRST_TOUCH_CURSOR_KEY, FIRST_TOUCH_FOLLOWUP_USE_CASE, CANDIDATES_RPC,
 } from '../../src/lib/domain/followups/first-touch-silence.js'
 import { materializeClaimedIntent, evaluateFollowUpIntentRowGate, createFollowUpLifecycleDeps, MATERIALIZE_CODES as M } from '../../src/lib/domain/followups/followup-lifecycle.js'
 import { resolveFollowUpPlan, scheduleFollowUp, STAGE_NO_REPLY_FOLLOWUP_INTENT } from '../../src/lib/domain/seller-flow/seller-followup-scheduler.js'
@@ -625,4 +625,51 @@ test('after the fix: a v1 plan (planned before the render context existed) is su
   const v = evalOf({ planned_for_anchor: false, closed_for_anchor: 1 })
   assert.equal(v.eligible, true)
   assert.match(buildFirstTouchScheduleContext(cand({ closed_for_anchor: 1 }), v.plan, { context: {}, templates: [] }).followup_dedupe_scope, /:r1$/)
+})
+
+// ── review of 08bfdc54: non-names are never names; addresses on word boundaries, as written ──
+test('greeting classifier (EN + ES + PT table): non-name openers and households greet no person (chain); entity greetings are excluded (greeting_not_a_person); real names are names', () => {
+  const noPerson = [
+    'Hi this is Alex with Lone Star Homes. Do you still own 41 Elm St?', 'Hey, this is Alex. Do you still own 41 Elm St?', 'Hi these are questions about 41 Elm St',
+    'Hi that property at 41 Elm St, is it yours?', 'Hola soy Alex. ¿Sigue siendo usted el dueño de 41 Elm St?', 'Hola, soy Alex', 'Hello my name is Alex, do you own 41 Elm St?',
+    'Hola mi nombre es Alex', 'Hi I am Alex', "Hi I'm Alex", 'Hi I’m Alex', 'Hey we buy houses', 'Hi our team buys homes', "Hi it's Alex", 'Hi there, this is Alex',
+    'Hi hope you are well', 'Hi good morning', 'Hola buenas tardes', 'Hola buenos días', 'Hi Homeowner, do you own 41 Elm St?', 'Hi Homeowners', 'Hi Owner',
+    'Hi Neighbor, quick question', 'Hey neighbour', 'Hi friend', 'Hi Sir', 'Hi Madam', "Hi Ma'am", 'Hi Smith Family, do you own 41 Elm St?', 'Hi Lopez household',
+    'Hi Residents of 41 Elm St', 'Hi heirs of John Smith', 'Hola familia Lopez', 'Olá, aqui é o Alex', 'Hola amigo', 'Hola vecino',
+  ]
+  for (const body of noPerson) {
+    assert.deepEqual(greetingOf(body), { kind: 'no_person' }, body)
+    assert.equal(greetingNameOf(body), null, body)
+  }
+  for (const body of ['Hi ACME HOLDINGS LLC, do you own 41 Elm St?', 'Hello Smith Family Trust, quick question', 'Hi Oak Properties Group', 'Hola Inversiones Lopez LLC']) {
+    assert.deepEqual(greetingOf(body), { kind: 'entity' }, body)
+  }
+  for (const [body, name] of [['Hi Maria, this is Helen', 'Maria'], ['Hey MARIA, this is Helen', 'Maria'], ['Hello Jose this is Helen', 'Jose'], ['Hola Lucía, soy Helen', 'Lucía'], ['Olá João, aqui é Helen', 'João'], ["Hi D'Andre, quick question", "D'Andre"]]) {
+    assert.deepEqual(greetingOf(body), { kind: 'person', name }, body)
+  }
+  assert.deepEqual(greetingOf('Do you still own 41 Elm St?'), { kind: 'none' })
+  // entity words are judged on word boundaries: real names that CONTAIN one are names
+  for (const [body, name] of [['Hi Theresa, this is Helen', 'Theresa'], ['Hi THERESE, this is Helen', 'Therese'], ['Hi Banks, quick question', 'Banks'], ['Hola Estella, soy Helen', 'Estella']]) {
+    assert.deepEqual(greetingOf(body), { kind: 'person', name }, body)
+  }
+  assert.equal(resolveAnchorRenderContext({ anchor: aprilAnchor({ message_body: 'Do you still own 41 Elm St?', metadata: { seller_name: 'THERESA SMITH', property_address: '41 Elm St' } }) }).seller_first_name, 'Theresa')
+  // the context: no person ⇒ the records chain; entity ⇒ no name and excluded
+  const chain = resolveAnchorRenderContext({ anchor: aprilAnchor({ message_body: 'Hi this is Helen. Do you still own 41 Elm St?' }) })
+  assert.deepEqual([chain.seller_first_name, chain.greeting_name_used, chain.greeting_kind], ['Maria', false, 'no_person'])
+  const ent = resolveAnchorRenderContext({ anchor: aprilAnchor({ message_body: 'Hi ACME HOLDINGS LLC, do you still own 41 Elm St?' }) })
+  assert.deepEqual([ent.seller_first_name, ent.greeting_kind], [null, 'entity'], 'never the records name after an entity greeting')
+  const rp = renderPlanFor(cand({ anchor_id: 'e1' }), { language: 'English' }, { facts: { anchors: new Map([['e1', aprilAnchor({ id: 'e1', message_body: 'Hi ACME HOLDINGS LLC, do you still own 41 Elm St?' })]]) }, templates: S1F })
+  assert.deepEqual(rp, { ok: false, reason: 'greeting_not_a_person' })
+})
+
+test('touch-1 address: bounded on both sides (112 Main St never yields 12 Main St; 1422 18th St never yields 422 18th St) and returned exactly as touch 1 wrote it', () => {
+  assert.equal(touchAddressOf('Hi Maria, do you still own 112 Main St?', ['12 Main St']), null)
+  assert.equal(touchAddressOf('Is 1422 18th St yours?', ['422 18th St']), null)
+  assert.equal(touchAddressOf('Is 1422 18th St yours?', ['422 18th St', '1422 18th St']), '1422 18th St')
+  assert.equal(touchAddressOf('Hi Maria, do you still own 12 MAIN  ST?', ['12 Main St']), '12 MAIN ST', 'the text\'s own spelling (whitespace folded)')
+  assert.equal(touchAddressOf('Do you own 12 Main St, Tampa?', ['12 Main St, Tampa, FL 33602']), '12 Main St', 'the street part of a full address')
+  assert.equal(touchAddressOf('12 Main St. Is it yours?', ['12 Main St']), '12 Main St', 'start of text + punctuation boundary')
+  assert.equal(touchAddressOf('Do you own 12 Main Street?', ['12 Main St']), null, 'St never matches inside Street')
+  const ctx = resolveAnchorRenderContext({ anchor: aprilAnchor({ message_body: 'Hi Maria, this is Helen. Do you still own 112 Main St?', metadata: { property_address: '12 Main St' } }) })
+  assert.deepEqual([ctx.property_address, ctx.address_mismatch], [null, true])
 })
