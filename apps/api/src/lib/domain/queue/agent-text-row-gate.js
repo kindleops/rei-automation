@@ -109,8 +109,9 @@ export async function evaluateAgentTextRowGate(row = {}, { readActivation, loadR
   if ((newer.rows || []).some((x) => clean(x.id) !== clean(at.in_reply_to_message_id))) return { applies: true, action: 'cancel', reason: 'agent_text_stale_new_inbound' }
   // anyone else who texted the seller since (a person from the inbox, another path) makes it stale too (G10)
   if (typeof loadOutbounds === 'function') {
-    // an answer: anything sent after the inbound it answers (not only after the text was written) makes it stale
-    const out = await call(loadOutbounds, row.thread_key, (Boolean(clean(at.in_reply_to_message_id)) && clean(at.inbound_received_at)) || clean(at.generated_at) || since)
+    // a 12 h answer (marker proven at enqueue): anything sent after its inbound makes it stale; an unmarked answer keeps the
+    // generated_at boundary (a follow-up that crossed with the seller's reply must not make the seller unanswerable)
+    const out = await call(loadOutbounds, row.thread_key, (m.agent_answer_window_12h === true && Boolean(clean(at.in_reply_to_message_id)) && clean(at.inbound_received_at)) || clean(at.generated_at) || since)
     if (!out || out.read_failed) return { applies: true, action: 'defer', reason: 'agent_text_latest_outbound_unreadable' }
     if ((out.rows || []).length) return { applies: true, action: 'cancel', reason: 'agent_text_stale_new_outbound' }
   }

@@ -94,6 +94,13 @@ test('agent-text row gate at 06:00 Chicago: an answer to a 6 h old inbound proce
   // not qualifying at enqueue (an outbound already followed the inbound => no marker): out of hours at dispatch it is cancelled
   const unmarked = await run(build('reply', 6, false))
   assert.deepEqual([unmarked.action, unmarked.reason], ['cancel', 'agent_text_outside_recipient_window_at_send'])
+  // an unmarked answer with a crossed follow-up after its inbound (before it was written), dispatched in local hours: proceeds
+  const noon = Date.parse('2026-12-23T18:00:00.000Z')
+  const { row: r3, rec: c3 } = build('reply', 6, false)
+  const crossed = []
+  const g3 = await evaluateAgentTextRowGate({ ...r3, created_at: iso(noon - 0.1 * H), metadata: { ...r3.metadata, agent_text: { ...r3.metadata.agent_text, generated_at: iso(noon - 0.1 * H), inbound_received_at: iso(noon - 6 * H) } } }, { now: iso(noon), readActivation: async () => ({ available: true }), loadRecord: async () => ({ record: c3 }), readHolder: async () => ({ agent_id: 'agt_nova' }), loadInbounds: async () => ({ rows: [] }), loadOutbounds: async (_t, s) => { crossed.push(s); return { rows: [] } }, automationHoldChecker: async () => ({ held: false }) })
+  assert.equal(crossed[0], iso(noon - 0.1 * H), 'unmarked: outbounds read since the text was written')
+  assert.deepEqual([g3.action, g3.reason], ['proceed', 'agent_text_gate_open'])
   // an outbound after the INBOUND (before the text was written) cancels the answer even with the marker
   const { row: r2, rec: c2 } = build('reply', 6)
   const since = []
