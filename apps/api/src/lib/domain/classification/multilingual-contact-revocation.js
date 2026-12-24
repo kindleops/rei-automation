@@ -627,10 +627,11 @@ export function analyzeContactRevocation(message = "") {
     const h = optHits[0];
     out.opt_out = { language: h.language, family: h.family, rule_id: ruleId(h.family, h.language), kind: "phrase", span: h.span, version: MULTILINGUAL_CONTACT_REVOCATION_VERSION };
   }
-  // a hostile refusal ("no anden chingando", "lárguense", "don't fucking text me") is the same request in other words
-  if (!out.opt_out && !out.carved) {
-    const hostile = matchHostileRefusal(message);
-    if (hostile) out.opt_out = { language: hostile.language, family: F.NO_CONTACT, rule_id: hostile.rule_id, kind: "phrase", span: hostile.span, version: MULTILINGUAL_CONTACT_REVOCATION_VERSION };
+  // a hostile refusal ("no anden chingando", "lárguense", "don't fucking text me") is the same request in other words, but
+  // only when it is the whole message; said with anything else ("get outta here! 50k?") it is a possible opt-out below
+  const hostile = !out.opt_out && !out.carved ? matchHostileRefusal(message) : null;
+  if (hostile) {
+    if (hostile.level === "confirmed") out.opt_out = { language: hostile.language, family: F.NO_CONTACT, rule_id: hostile.rule_id, kind: "phrase", span: hostile.span, version: MULTILINGUAL_CONTACT_REVOCATION_VERSION };
   }
   const wrong = hits.find((h) => h.family === F.WRONG_NUMBER);
   if (wrong) out.wrong_number = { language: wrong.language, family: wrong.family, rule_id: ruleId(wrong.family, wrong.language), span: wrong.span, version: MULTILINGUAL_CONTACT_REVOCATION_VERSION };
@@ -660,6 +661,9 @@ export function analyzeContactRevocation(message = "") {
         break;
       }
     }
+  }
+  if (hostile?.level === "uncertain" && !out.opt_out && !out.wrong_number && !out.possible_opt_out) {
+    out.possible_opt_out = { language: hostile.language, family: F.POSSIBLE_OPT_OUT, rule_id: hostile.rule_id, token: hostile.span, version: MULTILINGUAL_CONTACT_REVOCATION_VERSION };
   }
   return out;
 }

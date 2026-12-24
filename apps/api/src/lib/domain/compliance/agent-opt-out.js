@@ -8,10 +8,12 @@
 // decided HERE, from the seller's own messages on the thread:
 //
 //   suppress     the seller's own message is a stop (the same readStop every other layer uses), or, together with the
-//                agent's report, the seller's latest message is a dismissal ("fuck off", "vete a la verga"). LeadCommand
+//                agent's report, the seller's latest message is NOTHING BUT a dismissal ("fuck off", "vete a la verga";
+//                "lol fuck off, 50k?? its worth 200" is haggling, and is held). LeadCommand
 //                alone never suppresses on that (owner rule 2026-10-06: an insult is not a stop); two independent
 //                readings do. → sms_suppression_list through recordPhoneSuppression.
-//   hold         something stop-like that is not proof: an uncertain reading, an opt-out label with no stop words, an insult without a request, a stop the
+//   hold         something stop-like that is not proof: an uncertain reading, an opt-out label with no stop words, a dismissal
+//                said with anything else, an insult without a request, an unusually typed stop ("S T O P"), a stop the
 //                agent quotes that is not among the thread's messages, or a person's confirmation given through an agent
 //                (a name typed by an agent cannot be verified here). → the precautionary no-contact hold: blocks every
 //                send now, a person decides. Not permanent.
@@ -26,8 +28,14 @@
 //
 // Runs in the WEBSITE worker (ai/action-gateway-execution.js, leadState). parseAgentOptOut also runs in the local
 // Action Gateway (action-gateway/actions/ohg/index.js).
+//
+// DEPLOY ORDER: the website worker FIRST, confirmed live, then the gateways. Not either way round. A new gateway hands a
+// reported stop over on a thread that is already paused or stage-locked; an old worker does not know it is a stop,
+// records LEAD_STATE_RECORDED (success) with nothing on the stop list, and can change a stage-locked thread. An old
+// gateway with a new worker is safe: it refuses those threads as before, and the worker settles whatever it hands over.
+// Roll back in the opposite order: gateways first, then the worker.
 
-import { englishOptOut, spanishOptOut } from "../conversation-ai/stop-request-class.js";
+import { englishOptOut, isWholeRefusal, spanishOptOut } from "../conversation-ai/stop-request-class.js";
 import { isChannelPreferenceOnly } from "../classification/multilingual-contact-revocation.js";
 
 export const AGENT_OPT_OUT_SOURCE = "agntei_opt_out";
@@ -46,7 +54,8 @@ const NOT_SELLER_WORDS = /\bconfirmed\s+by\b|\bno\s+seller\s+(?:message|words)\b
 
 /**
  * The stop an agent reports in an update_lead_status call: the structured `opt_out` when the gateway passed one, else the
- * reason text AGNTEI has always sent (so either side may be deployed first).
+ * reason text AGNTEI has always sent (AGNTEI needs no change; it must not send `opt_out` before the gateways know it).
+ * For the order of the worker and the gateways see DEPLOY ORDER above.
  * @returns {{ kind: 'opt_out'|'wrong_number', basis: string|null, message_id: string|null, quote: string|null } | null}
  */
 export function parseAgentOptOut({ status = null, reason = null, opt_out = null } = {}) {
@@ -63,10 +72,34 @@ export function parseAgentOptOut({ status = null, reason = null, opt_out = null 
   };
 }
 
-/** "Go away" said as an insult. A stop only when an agent also reports one (see the header). */
-const DISMISSAL = /\b(?:f+u+c*k+|fuk|fck|f|eff|piss|bugger|sod|screw|jerk|bug|buzz)\s+(?:right\s+|the\s+hell\s+)?off\b|\bget\s+(?:the\s+\w+\s+)?lost\b|\bgo\s+(?:the\s+\w+\s+)?away\b|\b(?:vete|vayase|vayanse|ve|vaya|vayan)\s+(?:mucho\s+)?(?:a\s+la\s+(?:verga|chingada|mierda|goma|porra)|al\s+(?:carajo|diablo|demonio))\b|\b(?:largate|larguese|larguense)\b/;
+/** "Go away" said as an insult. A stop only when it is the whole message and an agent also reports one (see the header). */
+const DISMISSAL = /\b(?:f+u+c*k+|fuk|fck|f|eff|piss|bugger|sod|screw|jerk|bug|buzz)\s+(?:right\s+|the\s+hell\s+)?off\b|\bget\s+(?:the\s+\w+\s+)?lost\b|\bgo\s+(?:the\s+\w+\s+)?away\b|\b(?:vete|vayase|vayanse|ve|vaya|vayan)\s+(?:mucho\s+)?(?:a\s+la\s+(?:verga|chingada|mierda|goma|porra)|al\s+(?:carajo|diablo|demonio))\b|\b(?:largate|larguese|larguense)\b/g;
+const hasDismissal = (body) => body.search(DISMISSAL) >= 0;
 /** An insult with no request in it: hostile, never proof of a stop. */
 const INSULT = /\bf+u+c*k+\s+(?:you|u|ya)\b|^\s*f\s*u\b|\bgo\s+to\s+hell\b|\bkiss\s+my\s+ass\b|\bscrew\s+you\b|\bching(?:a|ue|uen)\s+(?:a\s+)?(?:tu|su)\s+madre\b|\bhij[oa]s?\s+de\s+(?:puta|perra|la\s+chingada)\b/;
+
+/**
+ * A stop typed in a way no reading knows ("S T O P", "st0p", "no texts please", "vete alv"). Read ONLY next to an agent's
+ * report, and only ever a hold: it may be wide, a person decides.
+ */
+const UNUSUAL_STOP = new RegExp([
+  String.raw`\b(?:un|de)\s?sus?[cb]\w{0,3}ri\w*`,
+  String.raw`\b(?:take|get|remove|delete|drop)\s+(?:\w+\s+)?(?:me|us|number|name|phone|cell)\s+(?:\w+\s+)?off\b`,
+  String.raw`\bno\s+(?:more\s+)?(?:texts?|txts?|texting|messages?|msgs?|messaging|calls?|contact)\b`,
+  String.raw`\b(?:don'?t|do\s+not|never|stop|quit)\s+(?:\w+\s+)?(?:txt|txting|msg|msging|mesag\w*|massag\w*)\b`,
+  String.raw`\b(?:block|report)(?:ing|ed)?\s+(?:you|u|this\s+number|your\s+number)\b`, String.raw`\bharass(?:ment|ing)\b`, String.raw`\bdo\s+not\s+call\s+(?:list|registry)\b`,
+  String.raw`\bf[u*#@]*c?k?\s*(?:off|yourself|urself)\b`, String.raw`\bf[*#@]+\w*\s+(?:off|you|u)\b`,
+  String.raw`\b(?:no|nunca)\s+(?:(?:me|nos)\s+)?(?:mand|envi|escrib)(?:e|es|en|a|as|an)\s+(?:mas\s+)?(?:mensajes?|mensajitos|textos?|msjs?|nada)\b`, String.raw`\bno\s+mas\s+(?:mensajes|textos|llamadas|msjs)\b`,
+  String.raw`\bya\s+par(?:e|en|ele|enle|ale)\b`, String.raw`\balv\b`, String.raw`\b(?:vete|vayase|vayanse|vaya|vayan|ve)\s+ala\s+\w+`, String.raw`\bfuera\s+de\s+(?:aqui|aca)\b`,
+  String.raw`\b(?:saqu|quit|borr|elimin|baj)(?:e|en|a)(?:me|nos)\b`,
+].join("|"));
+/** "s t o p", "s.t.o.p", "st0p" → "stop"; only a text that this changed is asked for the bare word. */
+const respelled = (body) => body.replace(/(?<![a-z0-9])(?:[a-z0][\s.\-_*]{1,3}){3,14}[a-z0](?![a-z0-9])/g, (m) => m.replace(/[^a-z0]/g, "")).replace(/(?<=[a-z])0(?=[a-z])/g, "o");
+const unusualStop = (text) => {
+  const body = fold(text).replace(/[‘’ʼ`´]/g, "'");
+  const again = respelled(body);
+  return (again !== body && /\b(?:stop|unsubscribe|quit)\b/.test(again)) || (UNUSUAL_STOP.test(body) && !isChannelPreferenceOnly(text));
+};
 
 /** The stop rules by class ("leave me alone", "déjeme en paz"): readStop reports some of them only as uncertain. The loose
  *  reading (the word "stop" anywhere: "stop lowballing me") stays uncertain → held, never the stop list. */
@@ -115,14 +148,19 @@ export function decideAgentOptOut({ claim, inbound = [], releasedAt = null, read
     const body = fold(about.message_body);
     const done = (action, rule, evidence = null) => (wasReleased(about) ? { action: "released", rule, message_id: id, evidence } : { action, rule, message_id: id, evidence });
     const r = readStop({ text: about.message_body });
-    // a dismissal the seller followed with another message is no longer his last word
-    if (DISMISSAL.test(body)) return about === said[0] ? done("suppress", "dismissal_reported_by_agent") : done("hold", "earlier_dismissal");
+    // a dismissal the seller followed with another message is no longer his last word, and one said with anything else
+    // (a price, a question) may be haggling: both wait for a person
+    if (hasDismissal(body)) {
+      if (about !== said[0]) return done("hold", "earlier_dismissal");
+      return isWholeRefusal(about.message_body, DISMISSAL) ? done("suppress", "dismissal_reported_by_agent") : done("hold", "dismissal_with_more_said");
+    }
     if (r.uncertain) return done("hold", "uncertain_stop", r.evidence);
     if (INSULT.test(body) || clean(about.detected_intent) === "hostile_or_troll") return done("hold", "insult_without_request");
+    if (unusualStop(about.message_body)) return done("hold", "unusual_stop_wording");
   }
   if (labelled) return { action: "hold", rule: "stop_label_without_stop_words", message_id: clean(labelled.id) || null, evidence: null };
   // 3. the agent quotes a stop that is not among the thread's messages
-  if (claim.quote && !pointed && (readStop({ text: claim.quote }).confirmed || classStop(claim.quote) || DISMISSAL.test(fold(claim.quote)))) return { action: "hold", rule: "quoted_stop_not_on_thread", message_id: null, evidence: null };
+  if (claim.quote && !pointed && (readStop({ text: claim.quote }).confirmed || classStop(claim.quote) || hasDismissal(fold(claim.quote)) || unusualStop(claim.quote))) return { action: "hold", rule: "quoted_stop_not_on_thread", message_id: null, evidence: null };
   // 4. a person's confirmation, relayed by the agent
   if (claim.basis === "person_confirmed") return { action: "hold", rule: "person_confirmation_relayed_by_agent", message_id: null, evidence: null };
   return { action: released ? "released" : "unconfirmed", rule: released ? "stop_already_released" : "no_stop_on_thread", message_id: null, evidence: null };

@@ -100,6 +100,7 @@ const leadStateLogic = (field, pick) => ({
       if (input.opt_out && input.status !== 'paused') return deny('OPT_OUT_REQUIRES_PAUSED', { status: input.status })
       // a reported seller stop is about the stop list, not only the status: a thread that is already paused, or whose
       // stage an operator locked, still hands it off (the worker leaves a locked status alone). Holds are unchanged.
+      // Needs the website worker of the same release live FIRST (DEPLOY ORDER in compliance/agent-opt-out.js).
       const stop = parseAgentOptOut(input)?.kind === 'opt_out'
       if (from === input.status && !stop) return deny('ALREADY_SET', { status: input.status })
       if (row?.manual_stage_lock === true && !stop) return deny('STAGE_LOCKED', { rule: 'operator_manual_stage_lock' })

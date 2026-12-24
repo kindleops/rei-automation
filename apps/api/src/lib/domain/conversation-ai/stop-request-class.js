@@ -241,6 +241,17 @@ function esCarved(view, m, kind, ctx) {
  *   an exclamation about the price or story  "no chingues, tan poquito", "no me jodas, vale más", "no mames"
  *   somebody else's nuisance                 "el inquilino no deja de chingar", "cuando mi hermano deje de molestar"
  *   a refusal to sell                        "no", "no me interesa", "no está en venta", "not for sale"
+ *
+ * TWO LEVELS (review of 1d1da06b, 2026-12-24). These are also words people haggle, joke and make plans with ("get outta
+ * here! 50k?", "ya no insistan, acepto", "don't badger me, I'm thinking about it"), so the phrase alone proves nothing:
+ *   confirmed   the WHOLE message is the refusal: with every hostile phrase taken out, only the closed list of words a
+ *               refusal is said with is left (REFUSAL_COMPANY: courtesies, insults, "not for sale", "I told you", another
+ *               request to stop). Only this level is an opt-out.
+ *   uncertain   anything else is left (a price, a question, interest, a time, another channel, any unknown word). Never an
+ *               opt-out: a possible one, which a person decides.
+ * There is deliberately no list of friendly continuations: what is not known to be part of a refusal is not one.
+ * A phrase that is not aimed at us at all (another subject or object: "I don't fucking text", "don't call the tenant",
+ * "no quiero que me joda el banco"), or is narrowed by a carve of the polite form, is no reading.
  */
 const ANNOY = [
   { subj: 'ching(?:ue|ues|uen|uemos)', inf: 'chingar', ger: 'chingando' },
@@ -263,6 +274,68 @@ const PLAIN_SUBJ = alt(ANNOY.slice(3), 'subj');
 const ES_STOP_VERB = String.raw`(?<!\b(?:le|les|se|yo|lo|la|no|nunca|ni)\s)\b(?:dej|par)(?:e|en|a|es|ad|ate|ese|ense|ale|ele|enle)(?:\s+(?:ya|por\s+favor|porfa|usted|ustedes))*\s+de`;
 /** the be / go around / keep on auxiliaries of a continued nuisance: "no estés", "no anden", "no sigan" */
 const ES_KEEP = String.raw`(?:sig(?:a|an|as)|est(?:e|en|es|expret)|and(?:e|en|es))`;
+/**
+ * What a refusal is said with, English and Spanish: after the hostile phrases are taken out, a message made only of these
+ * is still only the refusal. A closed list; whole words; each entry linear. Never add a word an interested seller answers
+ * with (yes, call, text me, price, a time); "ok" only opens a refusal ("ok quit bugging me"), after one it may be a yes.
+ */
+const COMPANY_EN = [
+  String.raw`(?:do\s*n'?t|dont|do\s+not|never|stop|quit)\s+(?:ever\s+|even\s+)?(?:text|txt|call|contact|messag|bother|writ|e-?mail)(?:e|ing|ting)?(?:\s+(?:to\s+)?(?:me|us|this\s+(?:number|phone)))?(?:\s+(?:or|and|nor)\s+(?:text|call|contact|message|write)(?:ing)?(?:\s+(?:me|us))?)?`,
+  String.raw`(?:i|we)(?:'ve|\s+have)?\s+(?:already\s+|just\s+)?(?:told|said|asked)(?:\s+(?:you|u|y'all|you\s+guys|you\s+people))?`,
+  String.raw`(?:i'?m|we'?re|i\s+am|we\s+are|it'?s|it\s+is|(?:my|our|the|this)\s+(?:house|home|property|place|land)\s+is)?\s*not\s+(?:interested|selling|for\s+sale)`,
+  String.raw`(?:i|we)\s+(?:do\s*n'?t|dont|do\s+not)\s+(?:want\s+to\s+sell|own\s+(?:it|that|this|the|that\s+house|this\s+house|the\s+house|that\s+property|this\s+property|the\s+property)|know\s+(?:you|u|who\s+(?:you\s+are|this\s+is)))`,
+  String.raw`(?:(?:i|we)\s+)?(?:already\s+)?sold(?:\s+(?:it|the\s+(?:house|property)|(?:that|this|my|our)\s+(?:house|property)))?(?:\s+already)?`,
+  String.raw`(?:(?:you|u)\s+)?(?:have\s+|got\s+)?(?:the\s+)?wrong\s+(?:number|person)`,
+  String.raw`(?:this\s+is\s+|it'?s\s+)?(?:harassment|a\s+scam|illegal)`, String.raw`(?:i'?m|i'?ll|i\s+will|i\s+am)\s+(?:gonna\s+|going\s+to\s+)?(?:block|report|su)(?:e|ing)?(?:\s+(?:you|u|this\s+number))?`,
+  String.raw`(?:why\s+)?(?:do|are)\s+(?:you|u)\s+(?:still|keep)\s+(?:texting|calling|messaging|contacting|bothering|harassing)(?:\s+(?:me|us))?`,
+  String.raw`(?:can|could|will|would)\s+you`, String.raw`(?:you|u)\s+(?:need|have|better|got)(?:\s+to)?`, String.raw`i\s+want\s+you\s+to`, String.raw`all\s+of\s+you`,
+  String.raw`(?:son|sons)\s+of\s+(?:a\s+)?bitch(?:es)?`, String.raw`pieces?\s+of\s+(?:shit|crap)`, String.raw`(?:fuck|screw)\s+(?:you|u)`, String.raw`go\s+to\s+hell`, String.raw`the\s+(?:fuck|hell|heck)`,
+  String.raw`(?:(?:all\s+)?(?:these|your|ur|those|this)|no\s+more|any\s*more)\s+(?:texts?|messages?|msgs?|calls?|spam|bullshit|crap|shit)`, 'spam', 'bullshit', 'shit', String.raw`any\s*more`, String.raw`no\s+(?:more|thanks?|thank\s+you)`, String.raw`thank\s+you`, String.raw`right\s+now`, String.raw`(?:for|the)\s+(?:last|final)\s+time`,
+  'me', 'us', 'you', 'u', 'ur', "y'?all", 'guys?', 'people', 'folks', 'please', 'pls', 'plz', 'just', 'now', 'already', 'and', 'so', 'then', 'or', 'but', String.raw`(?<=^\s*)(?:ok|okay)`, 'yo', 'hey', 'no', 'nope', 'nah', 'again', 'ever', 'never', 'thanks', 'seriously', 'dude', 'bro', 'man', 'lady', 'sir', 'tf', 'wtf',
+  'assholes?', 'bitch(?:es)?', 'bastards?', 'scammers?', 'creeps?', 'losers?', 'idiots?', 'morons?', 'pricks?', 'jerks?', 'clowns?', 'weirdos?', 'thieves', 'vultures?', '(?:mother)?fuckers?', String.raw`mf(?:er)?s?`, 'fuckin(?:g)?', 'freaking', 'damn', 'goddamn', 'stupid', 'dumb',
+];
+const COMPANY_ES = [
+  String.raw`(?:no|nunca|ni)\s+(?:(?:me|nos)\s+)?(?:vuelv(?:a|as|an)\s+a\s+(?:escribir|mandar|enviar|llamar|marcar|molestar|contactar|textear|buscar)(?:me|nos)?|(?:escrib|mand|envi|llam|marqu|molest|contact|texte|mensaje|insist)(?:a|as|an|e|es|en))`,
+  String.raw`(?:ya\s+)?(?:(?:se\s+los?|te\s+los?|les?|te)\s+)?(?:he\s+dicho|dije)(?:\s+que)?`,
+  String.raw`(?:que\s+)?(?:la\s+casa\s+|mi\s+casa\s+|la\s+propiedad\s+)?no\s+(?:(?:me|nos)\s+interesa|esta\s+(?:en\s+venta|a\s+la\s+venta)|la\s+vendo|(?:vendo|vendemos)(?:\s+(?:mi|la|nuestra)\s+(?:casa|propiedad))?|(?:quiero|queremos)\s+vender(?:la)?(?:\s+(?:mi|la|nuestra)\s+(?:casa|propiedad))?|(?:estoy|estamos)\s+(?:interesad[oa]s?|vendiendo)|gracias|soy\s+(?:yo|el\s+duen[oa]|la\s+duen[oa]))`,
+  String.raw`(?:ya\s+)?la\s+vendi(?:mos)?`, String.raw`(?:es\s+|tiene\s+(?:el\s+)?)?numero\s+equivocado`,
+  String.raw`(?:a\s+(?:ti|usted|ustedes)\s+)?(?:que|k)\s+(?:chingas|chingados|carajos|diablos|mierda|verga|putas)?\s*(?:te|le|les)?\s*(?:importa|quiere[ns]?)`,
+  String.raw`por\s*que\s+(?:me|nos)\s+(?:escribe[ns]?|molesta[ns]?|manda[ns]?|llama[ns]?|siguen?|sigues)(?:\s+(?:escribiendo|molestando|mandando|llamando|chingando))?`,
+  String.raw`hij[oa]s?\s+de\s+(?:su\s+(?:puta\s+|pinche\s+)?madre|(?:la\s+|su\s+)?(?:puta|perra|chingada|mierda))`, String.raw`ching(?:a|ue|uen)\s+(?:a\s+)?(?:tu|su)\s+(?:puta\s+)?madre`,
+  String.raw`(?:vete|ve|vayase|vayanse|vaya|vayan)?\s*(?:mucho\s+)?a\s+la\s+(?:verga|chingada|mierda|goma)`, String.raw`(?:vete|vayase|vayanse)?\s*al\s+(?:carajo|diablo)`, String.raw`que\s+no`,
+  String.raw`(?:por\s+favor|de\s+una\s+vez|a\s+la\s+gente|en\s+paz|no\s+mas|de\s+aqui|de\s+aca)`, String.raw`(?:la\s+)+(?:madre|paciencia)`,
+  String.raw`(?:con\s+)?(?:(?:sus|tus|estos|esos|estas|esas|tantos)\s+|no\s+mas\s+)(?:pinches\s+)?(?:mensajes|mensajitos|textos|msjs|llamadas|correos|ofertas|propuestas|publicidad|propaganda|chingaderas|mamadas|pendejadas)`,
+  'chingaderas', 'mamadas', 'pendejadas', 'me', 'nos', 'ya', 'mas', 'nunca', 'jamas', 'porfa', 'favor', 'gracias', 'no', 'ni', 'y', 'o', 'pues', 'mejor', 'usted', 'ustedes', 'tu', 'gente', 'senor', 'senora', 'oiga', 'oye', 'mire', 'escribiendo', 'mandando', 'enviando', 'llamando', 'marcando', 'molestando',
+  String.raw`cabron\w*`, String.raw`pendej\w*`, 'pinches?', 'put[oa]s?', 'idiotas?', String.raw`estafador\w*`, 'ratas?', 'rater[oa]s?', 'imbecil(?:es)?', String.raw`culer[oa]s?`, 'metiches?', 'carajo', 'chingados?', 'chingada', 'verga', 'mierda',
+];
+/** whole clauses first, then single words: "no vendo" must be read before the "no" in it */
+const COMPANY = [...COMPANY_EN, ...COMPANY_ES].sort((a, b) => b.includes('\\s') - a.includes('\\s'));
+const REFUSAL_COMPANY = new RegExp(String.raw`(?<![\p{L}\p{N}])(?:${COMPANY.join('|')})(?![\p{L}\p{N}])`, 'gu');
+/** Pictures an angry refusal carries. Any other one (a laugh, a thumbs up) says something else. */
+const REFUSAL_PICTURE = /[\u{1F595}\u{1F621}\u{1F92C}\u{1F620}\u{1F624}\u{1F6D1}\u{26D4}\u{1F6AB}\u{274C}\u{270B}\u{1F44E}\u{1F644}]/gu;
+
+/** The message with the given spans taken out holds nothing but the words of a refusal. */
+function onlyRefusal(view, spans) {
+  let rest = ''; let at = 0;
+  for (const { start, end } of [...spans].sort((a, b) => a.start - b.start)) { rest += `${view.slice(at, Math.max(at, start))} , `; at = Math.max(at, end); }
+  rest = `${rest}${view.slice(at)}`.replace(/xpret/g, '').replace(REFUSAL_COMPANY, ' ').replace(REFUSAL_PICTURE, ' ').replace(/[\u{FE0F}\u{1F3FB}-\u{1F3FF}]/gu, '');
+  return !/[\p{L}\p{N}$€£%]|\p{Extended_Pictographic}/u.test(rest);
+}
+
+/** Is the WHOLE message this phrase, allowing only the words a refusal is said with? `re` must be global. */
+export function isWholeRefusal(text, re) {
+  const view = esPhoneSpelling(spanishView(text));
+  const spans = [...view.matchAll(re)].map((m) => ({ start: m.index ?? 0, end: (m.index ?? 0) + m[0].length }));
+  return spans.length > 0 && !view.includes('?') && onlyRefusal(view, spans);
+}
+
+function levelled(view, hits, language) {
+  if (!hits.length) return null;
+  // "quit messing with me??" is surprise; "can you quit texting me?" is a request
+  const asked = hits.some((h) => /^[\s!.]*\?/.test(view.slice(h.end)) && !/\b(?:can|could|will|would)\s+(?:you|u)\b/.test(clauseBefore(view, h.start + 1)) && !/\b(?:can|could|will|would)\s+(?:you|u)\b/.test(view.slice(h.start, h.end)));
+  return { level: !asked && onlyRefusal(view, hits) ? 'confirmed' : 'uncertain', language, rule_id: hits[0].rule_id, span: hits[0].span };
+}
+
 const ES_HOSTILE_RULES = [
   // "deja de chingar", "ya dejen de estar chingando", "deje de estar escribiéndome", "paren de andar molestando"
   es(String.raw`${ES_STOP_VERB}\s+(?:(?:me|nos)\s+)?(?:(?:estar|andar|seguir)(?:me|nos)?\s+)?(?:${A_INF}(?:me|nos)?|${A_GER}(?:me|nos)?)\b`, 'request'),
@@ -282,11 +355,13 @@ const ES_HOSTILE_RULES = [
   es(String.raw`\b(?:largate|larguese|larguense|larguen|pierdete|pierdase|pierdanse|esfumate|esfumese|esfumense|vayase|vayanse)\b(?:\s+(?:de\s+(?:aqui|aca)|lejos))?`, 'leave'),
   es(String.raw`\bvete\s+(?:de\s+(?:aqui|aca)|lejos)\b`, 'leave'),
   // "vayan a chingar a otro lado", "vete a molestar a otra persona", "moleste a otro"
-  es(String.raw`\b(?:ve|vete|vaya|vayan|vayase|vayanse)\s+(?:a\s+)?(?:${A_INF}|${S_INF})\s+a\s+otr[oa]s?\b`, 'none'),
-  es(String.raw`\b(?:moleste|molesten|molesta|chinga|chinguen|chingue|jode|jodan|joda|friega|frieguen|frieguele)\s+a\s+otr[oa]s?\b`, 'none'),
+  es(String.raw`\b(?:ve|vete|vaya|vayan|vayase|vayanse)\s+(?:a\s+)?(?:${A_INF}|${S_INF})\s+a\s+otr[oa]s?\b(?:\s+(?:lados?|partes?|personas?|gentes?))?`, 'none'),
+  es(String.raw`\b(?:moleste|molesten|molesta|chinga|chinguen|chingue|jode|jodan|joda|friega|frieguen|frieguele)\s+a\s+otr[oa]s?\b(?:\s+(?:lados?|partes?|personas?|gentes?))?`, 'none'),
 ];
 /** Whose nuisance it is: the subject right before the verb is somebody else, or the clause is a when / until / so that. */
 const ES_OTHER_SUBJECT = /\b(?:cuando|hasta\s+que|para\s+que|ojala|a\s+ver\s+si|dile\s+que|digale\s+que|diganle\s+que)\b|\b(?:inquilin\w*|renter\w*|vecin\w*|herman\w*|hij[oa]s?|espos[oa]|marido|mujer|mama|papa|ti[oa]s?|prim[oa]s?|sobrin[oa]s?|abogad\w*|banco|ciudad|gobierno|perros?|agentes?|clientes?|impuestos|taxes|ex)\s+(?:que\s+)?(?:(?:ya|me|nos|no|tambien)\s+)*$/;
+/** "no quiero que me joda EL BANCO": the one who annoys, named after the verb. */
+const ES_OTHER_ACTOR = /^(?:el|la|los|las|mi|mis|su|sus|ese|esa|esos|esas)\s+(?!madre|paciencia|verga)/;
 /** The message is about money: an exclamation next to it is haggling, not a refusal of contact. */
 const ES_DEAL_TALK = /\d|\b(?:mil|millon\w*|precio|oferta\w*|dinero|poc[oa]|poquito|barat\w*|caro|vale|pag(?:a|an|o|ar|ue|uen)|dolares|pesos|trato)\b/;
 /** What a dismissal may be said with inside its own clause and still be only that. */
@@ -305,20 +380,26 @@ const esPhoneSpelling = (view) => view
   .replace(/\b(de\s+(?:estar|andar)(?:me|nos)?\s+(?:ching|molest|freg|hostig|fastidi|acos|mand|llam)a)do\b/g, '$1ndo')
   .replace(/\b(de\s+(?:estar|andar)(?:me|nos)?\s+(?:escrib|jod|insist)i)[ae]?do\b/g, '$1endo');
 
+/** What the refused verb carries along: "(estar mandando) mensajes", "(estar llamando) y mandando mensajes". */
+const ES_OBJECT = new RegExp(String.raw`^(?:\s+(?:y|ni|o)\s+(?:${S_GER}|${W_GER})(?:me|nos)?\b)?(?:\s+(?:(?:mas|tantos|sus|tus|esos|estos)\s+)?(?:mensajes|mensajitos|textos|msjs|sms)\b)?`);
+
 function esHostileMatch(typed) {
   const view = esPhoneSpelling(typed);
+  const hits = [];
   for (const { re, kind } of ES_HOSTILE_RULES) {
     for (const m of view.matchAll(re)) {
       const said = m[0]; const end = (m.index ?? 0) + said.length;
       const before = clauseBefore(view, m.index ?? 0);
       if (kind !== 'none' && kind !== 'leave' && ES_OTHER_SUBJECT.test(before)) continue;
       const { rest, question } = clauseAfter(view, end);
-      let r = rest.trim();
+      let r = rest.replace(/[\p{Extended_Pictographic}\u{FE0F}\u{1F3FB}-\u{1F3FF}]/gu, '').trim(); // a picture is weighed in onlyRefusal
       if (kind === 'request') {
         // a call refusal that asks for a text instead is a channel preference, exactly as in the polite form
         // ("no me siga llamando, escríbame"); "no me ande llamando señora" is about a name
         if (ES_CALLISH.test(said) && !ES_TEXTISH.test(said) && (esTextOk(view) || ES_NAMING.test(r))) continue;
         r = r.replace(/^(?:a\s+(?:la\s+gente|las\s+personas|uno)|(?:la\s+)+(?:madre|paciencia))\b/, '').trim();
+        // somebody else is annoyed, or does the annoying: "no ande molestando al inquilino", "no quiero que me joda el banco"
+        if (/^al\s+(?!numero|telefono|celular|cel\b|whats)/.test(r) || (/\bque\b/.test(said) && ES_OTHER_ACTOR.test(r))) continue;
         if (!ES_ABSOLUTE.test(r) && ES_CARVE.test(r.replace(ES_FILLERS, '').trim())) continue;
         // "no estés jodiendo, dame 80 mil" is haggling
         if (/^no\s+(?:sig|est|and)\w+\s+(?:chingando|jodiendo|fregando)$/.test(said) && ES_DEAL_TALK.test(view)) continue;
@@ -334,10 +415,11 @@ function esHostileMatch(typed) {
         // "váyase a la verga" is the insult "vete a la verga": never a stop on its own
         if (question || (/^vaya/.test(said) && /^al?\s/.test(r)) || !ES_LEAVE_TAIL.test(r) || !/^\s*(?:(?:ya|por\s+favor|porfa|mejor|pues|y|asi\s+que|cabron\w*|pendej\w*|pinches?)\s+)*$/.test(before)) continue;
       }
-      return { language: 'Spanish', rule_id: `hostile_refusal_es_${kind}`, span: said.trim() };
+      const object = kind === 'request' ? ES_OBJECT.exec(view.slice(end))[0].length : 0;
+      hits.push({ rule_id: `hostile_refusal_es_${kind}`, span: said.trim(), start: m.index ?? 0, end: end + object });
     }
   }
-  return null;
+  return levelled(view, hits, 'Spanish');
 }
 
 /** A Spanish refusal of further contact (a stop), read by class with its carves. */
@@ -348,7 +430,7 @@ export function spanishOptOut(text, o = {}) {
   for (const { re, kind } of ES_RULES) {
     for (const m of view.matchAll(re)) if (!esCarved(view, m, kind, ctx)) return true;
   }
-  return esHostileMatch(view) !== null;
+  return esHostileMatch(view)?.level === 'confirmed';
 }
 
 // ---- English ------------------------------------------------------------------------------------------------------
@@ -356,7 +438,7 @@ const enView = (text) => String(text ?? '').normalize('NFKC').toLowerCase().repl
 const DONT = String.raw`\b(?:do\s*n'?t|dont|do\s+not|never)`;
 const ADV = String.raw`(?:(?:ever|again|even|please|pls)\s+)`;
 const NOT_WANT = String.raw`\b(?:do\s*n'?t|dont|do\s+not)\s+(?:want|wish|need)`;
-const en = (re, kind) => ({ re: new RegExp(re, 'g'), kind });
+const en = (re, kind) => ({ re: new RegExp(re, 'gu'), kind });
 const EN_RULES = [
   en(String.raw`${DONT}\s+${ADV}+(?:text|contact|message|msg|call|bother)(?:ing)?\b`, 'request'),
   en(String.raw`${DONT}\s+${ADV}*(?:call|text|contact|message|msg)\s+(?:or|nor|and|n|&)\s+(?:me\s+)?(?:text|call|message|msg|contact|e-?mail)\b`, 'request'),
@@ -384,29 +466,52 @@ const EN_US = String.raw`(?:me|us|people|folks|everyone|everybody|this\s+(?:numb
 const EN_LEAD = String.raw`(?:^|[.,;!?\n]\s*|\b(?:please|pls|plz|just|and|so|yo|hey|ok|okay|now|you|guys|y'?all|people|seriously|dude|bro|man|asshole|assholes|bitch|bastards?|scammers?|the\s+hell|need\s+to|can\s+you|would\s+you|better|to)\s+)`;
 const EN_HOSTILE_RULES = [
   en(String.raw`${EN_LEAD}(?:quit|stop|cease)\s+(?:${EN_SWEAR}\s+)?${EN_BOTHER_GER}(?:\s+${EN_US}\b|\s*(?=$|[.,;!\n]))`, 'request'),
-  en(String.raw`${DONT}\s+(?:you\s+)?${ADV}*${EN_SWEAR}\s+${ADV}*${EN_BOTHER}\b`, 'request'),
-  en(String.raw`${DONT}\s+you\s+(?:${EN_SWEAR}\s+)?${ADV}+${EN_BOTHER}\b`, 'request'),
-  en(String.raw`${DONT}\s+${ADV}*(?:bug|harass|pester|spam|hassle|annoy|hound|badger|hit)\s+(?:me|us)\b`, 'request'),
+  en(String.raw`${DONT}\s+(?:you\s+)?${ADV}*${EN_SWEAR}\s+${ADV}*${EN_BOTHER}\b(?:\s+${EN_US}\b)?`, 'request'),
+  en(String.raw`${DONT}\s+you\s+(?:${EN_SWEAR}\s+)?${ADV}+${EN_BOTHER}\b(?:\s+${EN_US}\b)?`, 'request'),
+  en(String.raw`${DONT}\s+${ADV}*(?:bug|harass|pester|spam|hassle|annoy|hound|badger)\s+(?:me|us)\b`, 'request'),
+  en(String.raw`${DONT}\s+${ADV}*hit\s+(?:me|us)\s+up\b`, 'request'),
   en(String.raw`\bleave\s+(?:me|us)\s+${EN_SWEAR}\s+alone\b`, 'none'),
   en(String.raw`\b(?:get|stay)\s+(?:${EN_SWEAR}\s+)?(?:off|out\s+of|away\s+from)\s+(?:of\s+)?(?:my|our)\s+(?:phone|line|cell|inbox|texts|messages|dms)\b`, 'none'),
-  en(String.raw`(?:^|[.,;!?\n]\s*)(?:(?:just|please|now|ok|okay|so)\s+)?(?:get\s+(?:${EN_SWEAR}\s+)?lost|buzz\s+off|bug\s+off|beat\s+it|kick\s+rocks|take\s+a\s+hike|scram|get\s+(?:${EN_SWEAR}\s+)?(?:out\s+of|outta)\s+here|go\s+(?:${EN_SWEAR}\s+)?away|go\s+(?:bother|bug|harass|annoy|text|spam)\s+(?:someone|somebody|anyone|some\s*one)\s+else)(?:\s+(?:now|please|already|asshole|bitch|scammer|creep|loser|you\s+\w+))?\s*(?=$|[.,;!\n])`, 'none'),
+  en(String.raw`(?:^|[.,;!?\n]\s*)(?:(?:just|please|now|ok|okay|so)\s+)?(?:get\s+(?:${EN_SWEAR}\s+)?lost|buzz\s+off|bug\s+off|beat\s+it|kick\s+rocks|take\s+a\s+hike|scram|get\s+(?:${EN_SWEAR}\s+)?(?:out\s+of|outta)\s+here|go\s+(?:${EN_SWEAR}\s+)?away|go\s+(?:bother|bug|harass|annoy|text|spam)\s+(?:someone|somebody|anyone|some\s*one)\s+else)(?:\s+(?:now|please|already|assholes?|bitch(?:es)?|scammers?|creeps?|losers?|you\s+\w+))?\s*(?=$|[.,;!\n]|\p{Extended_Pictographic})`, 'none'),
 ];
-const EN_OTHER_SUBJECT = /\b(?:told|asked|tell|ask|telling|asking|want|wants|wanted|got|made)\s+(?!(?:you|u|y'?all)\b)(?:\w+\s+){1,4}$|\b(?:he|she|they|it|i|we|who)\s+(?:\w+\s+){0,2}$/;
-function enHostileMatch(view, textOkOf) {
+const EN_OTHER_SUBJECT = /\b(?:told|asked|tell|ask|telling|asking|want|wants|wanted|got|made)\s+(?!(?:you|u|y'?all)\b)(?:\w+\s+){1,4}$|\b(?:he|she|they|it|i|we|who)\s+(?:\w+\s+){0,2}$|\b(?:needs|has|had|wants)\s+to\s+$/;
+/** An imperative at us starts its clause, or follows one of these: "I don't text", "why don't you ever text back" do not. */
+const EN_IMPERATIVE_LEAD = /(?:^|\b(?:please|pls|plz|just|and|so|then|but|or|yo|hey|ok|okay|now|you|u|guys|y'?all|people|seriously|dude|bro|man|no|nope|said|again|thanks|me|us|alone|off|asshole|assholes|bitch|bastards?|scammers?|(?<!\b(?:needs|has|had|wants|going|trying|able|(?:i|we|he|she|they)\s+\w+)\s)to))\s*$/;
+const EN_NOT_IMPERATIVE = /\b(?:if|when|why|how|because|since|unless)\b/;
+/** Whom the verb is about: us writing to them, or nothing more in the clause. "don't freaking call the tenant" is neither. */
+const EN_AIMED_AT_US = new RegExp(String.raw`^\s*(?:$|[.,;!\n])|^\s+(?:${EN_US}|to\s+(?:me|us)|again|any\s*more|no\s+more|ever|please|pls|and|or|nor|at\s+all)(?![\p{L}\p{N}])`, 'u');
+/** The word "stop" of "stop calling" is about the calls, not a carrier STOP: "stop calling me, text me instead". */
+const EN_STOP_CALLS = new RegExp(String.raw`\b(?:stop|quit|cease)\s+(?:${EN_SWEAR}\s+)?(?:calling|phoning|ringing)\b`, 'g');
+const EN_BARE_TEXT = /(?:^|[.,;!?\n]\s*)(?:just\s+|please\s+)?text\s*[.!]*(?=$|[.,;!\n])/;
+const enHostileTextOk = (view) => { const rest = view.replace(EN_STOP_CALLS, ' no calls '); return enTextOk(rest) || (EN_BARE_TEXT.test(rest) && !CARRIER.test(rest)); };
+
+/** "(don't fucking call) or text me": the rest of the same refusal. */
+const EN_OBJECT = new RegExp(String.raw`^(?:\s+(?:or|nor|and)\s+(?:${EN_BOTHER}|${EN_BOTHER_GER})(?:\s+${EN_US})?(?![\p{L}\p{N}]))?`, 'u');
+
+function enHostileMatch(view) {
+  const hits = [];
+  let textOk = null;
   for (const { re, kind } of EN_HOSTILE_RULES) {
     for (const m of view.matchAll(re)) {
-      const said = m[0]; const idx = m.index ?? 0;
-      if (EN_CALLISH.test(said) && !EN_TEXTISH.test(said) && !/\b(?:bug|harass|pester|spam|hassl|annoy|hound|badger|off|out|away)/.test(said) && textOkOf()) continue;
+      const said = m[0]; const idx = m.index ?? 0; const end = idx + said.length;
+      if (EN_CALLISH.test(said) && !EN_TEXTISH.test(said) && !/\b(?:bug|harass|pester|spam|hassl|annoy|hound|badger|off|out|away)/.test(said) && (textOk ??= enHostileTextOk(view))) continue;
+      const { rest, question } = clauseAfter(view, end);
+      const verb = said.search(/\b(?:quit|stop|cease)\b/);
+      if (verb >= 0) { if (EN_OTHER_SUBJECT.test(clauseBefore(view, idx + verb))) continue; } else if (!/^[\s.,;!?]/.test(said)) {
+        const before = clauseBefore(view, idx);
+        if (EN_NOT_IMPERATIVE.test(before) || !EN_IMPERATIVE_LEAD.test(before.trimEnd())) continue;
+        if (question && /\byou\b/.test(said)) continue; // "don't you ever call people back?"
+      }
       if (kind === 'request') {
-        if (/\b(?:quit|stop|cease)/.test(said) && EN_OTHER_SUBJECT.test(`${clauseBefore(view, idx + said.search(/quit|stop|cease/))}`)) continue;
-        const { rest } = clauseAfter(view, idx + said.length);
+        if (verb < 0 && !/\b(?:me|us)(?:\s+up)?$/.test(said) && !EN_AIMED_AT_US.test(view.slice(end))) continue;
         const r = rest.slice((EN_FILLERS.exec(rest) ?? [''])[0].length).trim();
         if (!EN_ABSOLUTE.test(rest) && EN_CARVE.test(r)) continue;
       }
-      return { language: 'English', rule_id: `hostile_refusal_en_${kind}`, span: said.replace(/^[\s.,;!?]+/, '').trim() };
+      const object = kind === 'request' ? EN_OBJECT.exec(view.slice(end))[0].length : 0;
+      hits.push({ rule_id: `hostile_refusal_en_${kind}`, span: said.replace(/^[\s.,;!?]+/, '').trim(), start: idx, end: end + object });
     }
   }
-  return null;
+  return levelled(view, hits, 'English');
 }
 
 const EN_FILLERS = /^\s*(?:(?:me|us|again|anymore|any\s+more|ever|please|pls|ok|okay|thanks?|thank\s+you)(?:\s+|$))*/;
@@ -439,17 +544,18 @@ export function englishOptOut(text) {
       return true;
     }
   }
-  return enHostileMatch(view, () => (textOk ??= enTextOk(view))) !== null;
+  return enHostileMatch(view)?.level === 'confirmed';
 }
 
 /**
  * A hostile refusal of further contact, for the classification-level reading (multilingual-contact-revocation.js), so the
  * inbound webhook that writes the stop list and every isStopRequest gate read one class.
- * @returns {{ language: 'Spanish'|'English', rule_id: string, span: string } | null}
+ * `level` 'confirmed' is an opt-out; 'uncertain' is never one (a possible opt-out: a person decides).
+ * @returns {{ level: 'confirmed'|'uncertain', language: 'Spanish'|'English', rule_id: string, span: string } | null}
  */
 export function matchHostileRefusal(text) {
   const es_view = spanishView(text);
   if (!es_view) return null;
-  const view = enView(text);
-  return esHostileMatch(es_view) ?? enHostileMatch(view, () => enTextOk(view));
+  const found = [esHostileMatch(es_view), enHostileMatch(enView(text))].filter(Boolean);
+  return found.find((h) => h.level === 'confirmed') ?? found[0] ?? null;
 }
