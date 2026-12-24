@@ -83,6 +83,15 @@ test('happy path: ONE nonempty, validated, send-ready row with template + intent
   assert.equal(row.scheduled_for, NOON_CHI)
 })
 
+test('the row stores a real zone name: a label is mapped, and an unreadable or missing one becomes the resolved recipient zone', async () => {
+  for (const [stored, expected] of [['Pacific', 'America/Los_Angeles'], ['Central', 'America/Chicago'], ['Eastern', 'America/New_York'], ['Mountain', 'America/Denver'], ['America/Denver', 'America/Denver'], ['nonsense', 'America/Chicago'], [undefined, 'America/Chicago']]) {
+    const { deps, calls } = fakes()
+    const r = await materializeClaimedIntent(intent({ row_spec: { ...SPEC, timezone: stored } }), deps)
+    assert.equal(r.code, M.MATERIALIZED, String(stored))
+    assert.equal(calls.enqueued[0].timezone, expected, String(stored))
+  }
+})
+
 test('materialization refusals are explicit states with actionable reasons (never completed, never a row)', async () => {
   const cases = [
     [{ thread: { is_suppressed: true } }, 'not_executable', 'thread_suppressed'],

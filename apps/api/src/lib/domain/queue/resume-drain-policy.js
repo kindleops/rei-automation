@@ -85,47 +85,53 @@ export function inLocalWindow(ms, timeZone = "America/Chicago", { start = RESUME
 
 /**
  * rows: overdue unsent rows. Returns [{ id, action, reason, scheduled_for_utc? }]
- * in input order; replans per thread are monotonic in the thread's order.
+ * in input order (undefined for a row that threw: see onRowError); replans per thread
+ * are monotonic in the thread's order.
  */
-export function planResumeDrain(rows = [], { now = Date.now(), config = RESUME_DEFAULTS, conversational_reply_window_minutes = DEFAULT_CONVERSATIONAL_REPLY_WINDOW_MINUTES } = {}) {
+export function planResumeDrain(rows = [], { now = Date.now(), config = RESUME_DEFAULTS, conversational_reply_window_minutes = DEFAULT_CONVERSATIONAL_REPLY_WINDOW_MINUTES, onRowError = null } = {}) {
   const c = { ...RESUME_DEFAULTS, ...config };
   const lastPerThread = new Map();
   const ordered = [...rows].sort((a, b) => Date.parse(a.scheduled_for_utc || a.scheduled_for || a.created_at || 0) - Date.parse(b.scheduled_for_utc || b.scheduled_for || b.created_at || 0) || clean(a.id).localeCompare(clean(b.id)));
   const out = new Map();
   for (const row of ordered) {
-    const due = Date.parse(row.scheduled_for_utc || row.scheduled_for || row.created_at || "");
-    const overdue_min = Number.isFinite(due) ? (now - due) / 60000 : Infinity;
-    const kind = rowKind(row);
-    const thread = clean(row.thread_key || row.to_phone_number);
-    // Incident 2026-12-23: rows stored "Pacific" / "Central" as their zone, Intl throws on those, and the throw
-    // stopped every send in every run. A label is mapped; a zone nobody can read plans on Chicago time, like a
-    // missing one. This only plans: the send-time check resolves the recipient's zone itself and holds if it cannot.
-    const tz = storedTimezoneToIana(row.timezone) || "America/Chicago";
-    let decision;
-    if (overdue_min <= 0) decision = { action: "send", reason: "not_overdue" };
-    else if (kind === "reply" && overdue_min > c.REPLY_STALE_MIN) decision = { action: "reevaluate", reason: "stale_reply" };
-    else if (kind === "manual" && overdue_min > c.MANUAL_STALE_MIN) decision = { action: "hold_for_operator", reason: "stale_manual_send" };
-    else if (kind === "followup" && overdue_min > c.FOLLOWUP_STALE_H * 60) decision = { action: "replan", reason: "stale_followup" };
-    else if (kind === "opener" && overdue_min > c.OPENER_STALE_H * 60) decision = { action: "replan", reason: "stale_opener" };
-    else decision = { action: "send", reason: "within_tolerance" };
-    if (decision.action === "send" && !inLocalWindow(now, tz, { start: c.WINDOW_START_H, end: c.WINDOW_END_H })) {
-      const session = evaluateInSessionReply(row, { now: new Date(now).toISOString(), window_minutes: conversational_reply_window_minutes });
-      decision = session.in_session === true
-        ? { action: "send", reason: "in_session_reply", inbound_message_event_id: session.inbound_message_event_id, inbound_age_minutes: session.inbound_age_minutes }
-        : { action: "replan", reason: "outside_local_window" };
+    try {
+      const due = Date.parse(row.scheduled_for_utc || row.scheduled_for || row.created_at || "");
+      const overdue_min = Number.isFinite(due) ? (now - due) / 60000 : Infinity;
+      const kind = rowKind(row);
+      const thread = clean(row.thread_key || row.to_phone_number);
+      // Incident 2026-12-23: rows stored "Pacific" / "Central" as their zone, Intl throws on those, and the throw
+      // stopped every send in every run. A label is mapped; a zone nobody can read plans on Chicago time, like a
+      // missing one. This only plans: the send-time check resolves the recipient's zone itself and holds if it cannot.
+      const tz = storedTimezoneToIana(row.timezone) || "America/Chicago";
+      let decision;
+      if (overdue_min <= 0) decision = { action: "send", reason: "not_overdue" };
+      else if (kind === "reply" && overdue_min > c.REPLY_STALE_MIN) decision = { action: "reevaluate", reason: "stale_reply" };
+      else if (kind === "manual" && overdue_min > c.MANUAL_STALE_MIN) decision = { action: "hold_for_operator", reason: "stale_manual_send" };
+      else if (kind === "followup" && overdue_min > c.FOLLOWUP_STALE_H * 60) decision = { action: "replan", reason: "stale_followup" };
+      else if (kind === "opener" && overdue_min > c.OPENER_STALE_H * 60) decision = { action: "replan", reason: "stale_opener" };
+      else decision = { action: "send", reason: "within_tolerance" };
+      if (decision.action === "send" && !inLocalWindow(now, tz, { start: c.WINDOW_START_H, end: c.WINDOW_END_H })) {
+        const session = evaluateInSessionReply(row, { now: new Date(now).toISOString(), window_minutes: conversational_reply_window_minutes });
+        decision = session.in_session === true
+          ? { action: "send", reason: "in_session_reply", inbound_message_event_id: session.inbound_message_event_id, inbound_age_minutes: session.inbound_age_minutes }
+          : { action: "replan", reason: "outside_local_window" };
+      }
+      if (decision.action === "replan") {
+        const base = nextWindowOpening(Math.max(now, lastPerThread.get(thread) ?? 0), tz, { start: c.WINDOW_START_H, end: c.WINDOW_END_H });
+        let at = base + Math.floor(hash01(clean(row.id)) * c.JITTER_MIN) * 60000;
+        if (!inLocalWindow(at, tz, { start: c.WINDOW_START_H, end: c.WINDOW_END_H })) at = base;
+        const prev = lastPerThread.get(thread);
+        if (prev != null && at <= prev) at = prev + 60000;
+        lastPerThread.set(thread, at);
+        decision.scheduled_for_utc = new Date(at).toISOString();
+      } else if (decision.action === "send") {
+        lastPerThread.set(thread, Math.max(now, lastPerThread.get(thread) ?? 0));
+      }
+      out.set(row.id, { id: row.id, kind, ...decision, version: RESUME_DRAIN_POLICY_VERSION });
+    } catch (error) {
+      // One row nobody can plan is left undecided (the drain never clears it); the others go on.
+      onRowError?.(row, error);
     }
-    if (decision.action === "replan") {
-      const base = nextWindowOpening(Math.max(now, lastPerThread.get(thread) ?? 0), tz, { start: c.WINDOW_START_H, end: c.WINDOW_END_H });
-      let at = base + Math.floor(hash01(clean(row.id)) * c.JITTER_MIN) * 60000;
-      if (!inLocalWindow(at, tz, { start: c.WINDOW_START_H, end: c.WINDOW_END_H })) at = base;
-      const prev = lastPerThread.get(thread);
-      if (prev != null && at <= prev) at = prev + 60000;
-      lastPerThread.set(thread, at);
-      decision.scheduled_for_utc = new Date(at).toISOString();
-    } else if (decision.action === "send") {
-      lastPerThread.set(thread, Math.max(now, lastPerThread.get(thread) ?? 0));
-    }
-    out.set(row.id, { id: row.id, kind, ...decision, version: RESUME_DRAIN_POLICY_VERSION });
   }
   return rows.map((r) => out.get(r.id));
 }

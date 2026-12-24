@@ -118,7 +118,13 @@ export async function applyResumeDrain({
   // OWNER 2026-10-10: an in-session reply is sent, never re-planned for the
   // local window. Window from system_control (read-only), code default 30.
   const conversational_reply_window_minutes = await loadConversationalReplyWindowMinutes({ getSystemValue });
-  const decisions = plan(rows, { now: now_ms, conversational_reply_window_minutes });
+  const undecided = [];
+  const decisions = plan(rows, {
+    now: now_ms,
+    conversational_reply_window_minutes,
+    onRowError: (row, error) => undecided.push({ id: row.id, error: clean(error?.message).slice(0, 120) }),
+  });
+  if (undecided.length) warn("queue.resume_drain_rows_undecided", { count: undecided.length, sample: undecided.slice(0, 5) });
 
   const counts = {};
   const threads = new Map();
@@ -160,6 +166,7 @@ export async function applyResumeDrain({
     counts,
     fully_read,
     unfinished_threads: unfinished.length,
+    undecided_rows: undecided.length,
   };
   if (failure) warn("queue.resume_drain_update_failed", { ...result, error: clean(failure.message) || "unknown_error" });
   info("queue.resume_drain_applied", { ...result, version: RESUME_DRAIN_POLICY_VERSION });

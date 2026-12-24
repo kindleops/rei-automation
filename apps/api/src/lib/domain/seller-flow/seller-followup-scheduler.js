@@ -17,6 +17,7 @@ import crypto from "node:crypto";
 import { supabase as defaultSupabase } from "@/lib/supabase/client.js";
 import { enqueueSendQueueItem } from "@/lib/supabase/sms-engine.js";
 import { normalizePhone } from "@/lib/providers/textgrid.js";
+import { storedTimezoneToIana } from "@/lib/domain/queue/recipient-timezone.js";
 import { lifecycleLive as followUpLifecycleLive, planFollowUpFromScheduler, followUpKindFor, loadPropertyContactBlock, SELLING_NURTURE_KINDS } from "@/lib/domain/followups/followup-lifecycle.js";
 import {
   isNurtureIntent,
@@ -507,7 +508,8 @@ export async function scheduleFollowUp(intent, thread_key, context = {}, supabas
       // language travels in metadata: normalizeSendQueueRow drops `language`.)
       ...(clean(context.seller_first_name) ? { seller_first_name: clean(context.seller_first_name) } : {}),
       ...(clean(context.property_address) ? { property_address: clean(context.property_address) } : {}),
-      ...(clean(context.timezone) ? { timezone: clean(context.timezone) } : {}),
+      // A zone label ("Pacific") is stored as its IANA name; one nobody can read is not stored.
+      ...(storedTimezoneToIana(context.timezone) ? { timezone: storedTimezoneToIana(context.timezone) } : {}),
       ...(clean(context.market) ? { market: clean(context.market) } : {}),
       // Sticky sender: the thread's own number (re-validated by the processor
       // at send time; sticky-thread fallback if it is no longer eligible).

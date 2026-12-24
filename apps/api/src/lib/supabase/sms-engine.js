@@ -1190,6 +1190,8 @@ export async function loadRunnableSendQueueRows(limit = 50, deps = {}) {
   let batch_duplicate_suppressed_count = 0;
   let preclaim_scanned_count = 0;
   let preclaim_held_back_count = 0;
+  let preclaim_check_failed_count = 0;
+  let last_check_error = null;
   let preclaim_outside_window_excluded_count = 0;
   let preclaim_retry_pending_excluded_count = 0;
   let preclaim_paused_name_missing_count = 0;
@@ -1243,109 +1245,119 @@ export async function loadRunnableSendQueueRows(limit = 50, deps = {}) {
 
   for (const row of sortQueuedRows(raw_rows)) {
     preclaim_scanned_count += 1;
-    // Rows the run could not finish checking this tick (unfinished resume drain or lifecycle
-    // cleanup). Not touched and not counted towards the limit: the next tick checks them again.
-    const holdback_reason = typeof deps.holdBackRow === "function" ? deps.holdBackRow(row) : null;
-    if (holdback_reason) {
-      preclaim_held_back_count += 1;
-      skipped.push({ id: row?.id || null, reason: holdback_reason, row });
-      continue;
-    }
-    const decision = shouldRunSendQueueRow(row, now);
-    if (!decision.ok) {
-      if (decision.reason === "next_retry_pending") {
-        preclaim_retry_pending_excluded_count += 1;
-      } else if (decision.reason === "max_retries_reached") {
-        preclaim_paused_max_retries_count += 1;
-        await recordPaused(decision.row, decision.reason, "paused_max_retries");
-      } else if (["missing_message_body", "missing_to_phone_number"].includes(decision.reason)) {
-        preclaim_paused_invalid_count += 1;
-        await recordPaused(decision.row, decision.reason, "paused_invalid_queue_row");
+    try {
+      // Rows the run could not finish checking this tick (unfinished resume drain or lifecycle
+      // cleanup). Not touched and not counted towards the limit: the next tick checks them again.
+      const holdback_reason = typeof deps.holdBackRow === "function" ? deps.holdBackRow(row) : null;
+      if (holdback_reason) {
+        preclaim_held_back_count += 1;
+        skipped.push({ id: row?.id || null, reason: holdback_reason, row });
+        continue;
       }
-      if (!["max_retries_reached", "missing_message_body", "missing_to_phone_number"].includes(decision.reason)) {
+      const decision = shouldRunSendQueueRow(row, now);
+      if (!decision.ok) {
+        if (decision.reason === "next_retry_pending") {
+          preclaim_retry_pending_excluded_count += 1;
+        } else if (decision.reason === "max_retries_reached") {
+          preclaim_paused_max_retries_count += 1;
+          await recordPaused(decision.row, decision.reason, "paused_max_retries");
+        } else if (["missing_message_body", "missing_to_phone_number"].includes(decision.reason)) {
+          preclaim_paused_invalid_count += 1;
+          await recordPaused(decision.row, decision.reason, "paused_invalid_queue_row");
+        }
+        if (!["max_retries_reached", "missing_message_body", "missing_to_phone_number"].includes(decision.reason)) {
+          skipped.push({
+            id: decision.row?.id || null,
+            reason: decision.reason,
+            row: decision.row,
+          });
+        }
+        continue;
+      }
+
+      const invalid_reason = preclaimInvalidQueueRowReason(decision.row);
+      if (invalid_reason) {
+        if (invalid_reason === "missing_seller_first_name") {
+          preclaim_paused_name_missing_count += 1;
+          await recordPaused(decision.row, invalid_reason, "paused_name_missing");
+        } else {
+          preclaim_paused_invalid_count += 1;
+          await recordPaused(decision.row, invalid_reason, "paused_invalid_queue_row");
+        }
+        continue;
+      }
+
+      // rc-8.5.21 S3 / owner ruling 2026-10-18: ONE dispatch decision (category + its window verdict)
+      const dispatch_window = evaluateDispatchWindow(decision.row, {
+        ...deps,
+        now,
+        windowMinutes: conversational_reply_window_minutes,
+        evaluateContactWindow: evaluate_contact_window,
+        propertyGeography: property_geography.get(clean(decision.row?.property_id)) || null,
+        mailingGeography: mailing_geography.get(clean(decision.row?.property_id)) || deps.mailingGeography || null,
+      });
+      const contact_window = dispatch_window.contact_window;
+      const manual_inbox_send = isManualInboxSend(decision.row);
+      // A reply to a seller who just texted us (IN SESSION: inbound-linked,
+      // queued within conversational_reply_window_minutes of the inbound, session
+      // still open, not a follow-up / nurture / campaign touch) is exempt from
+      // the contact window. An aged/backlogged reply must respect the window.
+      // category 1 (active seller conversation): eligible at any hour unless the restriction table binds it
+      const inbound_auto_reply = dispatch_window.active_conversation_lawful === true;
+      // rc-7.1 D10: no recipient zone → HOLD (never a Chicago guess). Exempt
+      // traffic (a reply to a seller who just texted, an operator's send) does
+      // not need a window, so it is not held here.
+      if (contact_window?.hold === true && !manual_inbox_send && !inbound_auto_reply) {
+        preclaim_paused_invalid_count += 1;
+        await recordPaused(decision.row, contact_window.reason || "recipient_timezone_unresolved", "paused_invalid_queue_row");
+        continue;
+      }
+      if (
+        contact_window &&
+        contact_window.allowed === false &&
+        !manual_inbox_send &&
+        !inbound_auto_reply
+      ) {
+        preclaim_outside_window_excluded_count += 1;
         skipped.push({
           id: decision.row?.id || null,
-          reason: decision.reason,
+          reason: contact_window.reason || "outside_contact_window",
           row: decision.row,
+          contact_window,
         });
+        continue;
       }
-      continue;
-    }
 
-    const invalid_reason = preclaimInvalidQueueRowReason(decision.row);
-    if (invalid_reason) {
-      if (invalid_reason === "missing_seller_first_name") {
-        preclaim_paused_name_missing_count += 1;
-        await recordPaused(decision.row, invalid_reason, "paused_name_missing");
-      } else {
-        preclaim_paused_invalid_count += 1;
-        await recordPaused(decision.row, invalid_reason, "paused_invalid_queue_row");
+      const batch_dedupe_key = buildWithinBatchDedupeKey(decision.row);
+      if (batch_dedupe_key && seen_batch_dedupe_keys.has(batch_dedupe_key)) {
+        batch_duplicate_suppressed_count += 1;
+        skipped.push({
+          id: decision.row?.id || null,
+          reason: "batch_duplicate_suppressed",
+          row: decision.row,
+          batch_dedupe_key,
+        });
+        log_warn("queue.run_batch_duplicates_suppressed", {
+          batch_dedupe_key,
+          queue_item_id: decision.row?.id || null,
+          duplicate_count: 1,
+        });
+        continue;
       }
-      continue;
-    }
+      if (batch_dedupe_key) seen_batch_dedupe_keys.add(batch_dedupe_key);
 
-    // rc-8.5.21 S3 / owner ruling 2026-10-18: ONE dispatch decision (category + its window verdict)
-    const dispatch_window = evaluateDispatchWindow(decision.row, {
-      ...deps,
-      now,
-      windowMinutes: conversational_reply_window_minutes,
-      evaluateContactWindow: evaluate_contact_window,
-      propertyGeography: property_geography.get(clean(decision.row?.property_id)) || null,
-      mailingGeography: mailing_geography.get(clean(decision.row?.property_id)) || deps.mailingGeography || null,
-    });
-    const contact_window = dispatch_window.contact_window;
-    const manual_inbox_send = isManualInboxSend(decision.row);
-    // A reply to a seller who just texted us (IN SESSION: inbound-linked,
-    // queued within conversational_reply_window_minutes of the inbound, session
-    // still open, not a follow-up / nurture / campaign touch) is exempt from
-    // the contact window. An aged/backlogged reply must respect the window.
-    // category 1 (active seller conversation): eligible at any hour unless the restriction table binds it
-    const inbound_auto_reply = dispatch_window.active_conversation_lawful === true;
-    // rc-7.1 D10: no recipient zone → HOLD (never a Chicago guess). Exempt
-    // traffic (a reply to a seller who just texted, an operator's send) does
-    // not need a window, so it is not held here.
-    if (contact_window?.hold === true && !manual_inbox_send && !inbound_auto_reply) {
-      preclaim_paused_invalid_count += 1;
-      await recordPaused(decision.row, contact_window.reason || "recipient_timezone_unresolved", "paused_invalid_queue_row");
-      continue;
+      runnable.push(decision.row);
+      if (runnable.length >= requested_limit) break;
+    } catch (row_error) {
+      // One row that cannot be checked is not sent this run; it never costs the others theirs.
+      preclaim_check_failed_count += 1;
+      last_check_error = row_error;
+      skipped.push({ id: row?.id || null, reason: "preclaim_check_failed", row });
+      log_warn("queue.preclaim_check_failed", { queue_row_id: row?.id || null, message: clean(row_error?.message).slice(0, 200) || "unknown_error" });
     }
-    if (
-      contact_window &&
-      contact_window.allowed === false &&
-      !manual_inbox_send &&
-      !inbound_auto_reply
-    ) {
-      preclaim_outside_window_excluded_count += 1;
-      skipped.push({
-        id: decision.row?.id || null,
-        reason: contact_window.reason || "outside_contact_window",
-        row: decision.row,
-        contact_window,
-      });
-      continue;
-    }
-
-    const batch_dedupe_key = buildWithinBatchDedupeKey(decision.row);
-    if (batch_dedupe_key && seen_batch_dedupe_keys.has(batch_dedupe_key)) {
-      batch_duplicate_suppressed_count += 1;
-      skipped.push({
-        id: decision.row?.id || null,
-        reason: "batch_duplicate_suppressed",
-        row: decision.row,
-        batch_dedupe_key,
-      });
-      log_warn("queue.run_batch_duplicates_suppressed", {
-        batch_dedupe_key,
-        queue_item_id: decision.row?.id || null,
-        duplicate_count: 1,
-      });
-      continue;
-    }
-    if (batch_dedupe_key) seen_batch_dedupe_keys.add(batch_dedupe_key);
-
-    runnable.push(decision.row);
-    if (runnable.length >= requested_limit) break;
   }
+  // Not one row could be checked: that is a broken run, not a bad row, and it must say so.
+  if (preclaim_check_failed_count > 0 && preclaim_check_failed_count === preclaim_scanned_count) throw last_check_error;
 
   return {
     rows: runnable.slice(0, requested_limit),
@@ -1359,6 +1371,7 @@ export async function loadRunnableSendQueueRows(limit = 50, deps = {}) {
     preclaim_paused_max_retries_count,
     preclaim_scanned_count,
     preclaim_held_back_count,
+    preclaim_check_failed_count,
     skipped_invalid_phone_count,
     skipped_missing_body_count,
     eligible_claim_count: Math.min(runnable.length, requested_limit),

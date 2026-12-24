@@ -491,6 +491,7 @@ export async function runSendQueue(
   // this tick if the overdue rows cannot be read, and an overdue row the drain
   // did not clear (not read, not reached, not written) is not sent this tick.
   const drain_test_fake = !deps.applyResumeDrain && process.env.NODE_ENV === "test" && supabase !== defaultSupabase;
+  let drain_undecided_rows = 0;
   let drain_cleared_ids = null; // null = no drain ran, or an injected one that cleared everything
   if (!(await enterPhase("resume_drain"))) return lockLost();
   if (!dry_run && supabase && !drain_test_fake) {
@@ -507,6 +508,7 @@ export async function runSendQueue(
       };
     }
     if (Array.isArray(drain.cleared_ids)) drain_cleared_ids = new Set(drain.cleared_ids.map(String));
+    drain_undecided_rows = drain.undecided_rows || 0;
   }
 
   // 2. Fetch candidates (no global lock skip)
@@ -647,6 +649,9 @@ export async function runSendQueue(
   }
 
   run_outcome = "completed";
+  // Rows left out because checking them threw: the run went on without them, and says so where it is looked for.
+  const unchecked_rows = drain_undecided_rows + (candidates.preclaim_check_failed_count || 0);
+  if (unchecked_rows) run_detail = { unchecked_rows };
   log_info("queue_run_completed", {
       processing_run_id,
       claimed_count: rows.length,

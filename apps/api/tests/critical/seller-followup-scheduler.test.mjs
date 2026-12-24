@@ -172,3 +172,21 @@ test("scheduleFollowUp: blocks 21610-suppressed recipient", async () => {
   assert.equal(result.ok, false);
   assert.equal(result.reason, "phone_suppressed_21610");
 });
+test("scheduleFollowUp stores a real zone name: labels are mapped, an unreadable zone is not stored", async () => {
+  for (const [given, expected] of [["Pacific", "America/Los_Angeles"], ["Central", "America/Chicago"], ["America/Denver", "America/Denver"], ["nonsense", null]]) {
+    const inserted = [];
+    const none = { select: () => ({ eq: () => ({ ilike: async () => ({ count: 0, error: null }) }) }) };
+    const supabase = {
+      from: (table) => (table !== "send_queue" ? none : {
+        ...none,
+        insert: (payload) => {
+          inserted.push(payload);
+          return { select: () => ({ maybeSingle: async () => ({ data: { id: 502, ...payload }, error: null }) }) };
+        },
+      }),
+    };
+    await scheduleFollowUp("not_interested", "+15550001111", { master_owner_id: "mo_1", property_id: "prop_1", source: "test", timezone: given }, supabase);
+    assert.equal(inserted.length, 1, given);
+    assert.equal(inserted[0].timezone ?? null, expected, given);
+  }
+});

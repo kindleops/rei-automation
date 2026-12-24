@@ -13,6 +13,8 @@ import assert from "node:assert/strict";
 
 import { runSendQueue } from "@/lib/domain/queue/run-send-queue.js";
 import { applyResumeDrain } from "@/lib/domain/queue/apply-resume-drain.js";
+import { planResumeDrain } from "@/lib/domain/queue/resume-drain-policy.js";
+import { loadRunnableSendQueueRows } from "@/lib/supabase/sms-engine.js";
 import { __resetRunLockTestDeps } from "@/lib/domain/runs/run-locks.js";
 import { makeLiveQueueSystemValue } from "../helpers/queue-run-test-harness.js";
 import { makeWorld, queueRow, sleep, startClock } from "../helpers/queue-incident-world.mjs";
@@ -458,8 +460,35 @@ test("a run that throws records why, gives the lock back and still throws", asyn
   const crash = world.errors?.find((entry) => entry.event === "queue_runner.crashed");
   assert.equal(crash?.detail.phase, "resume_drain");
   assert.equal(crash?.detail.error, "Invalid time zone specified: Pacific #");
+  const outcome = JSON.parse(world.value("queue_runner_last_outcome"));
+  assert.deepEqual([outcome.outcome, outcome.last_phase, outcome.error], ["crashed", "resume_drain", "Invalid time zone specified: Pacific #"]);
   const next = { result: null };
   runSendQueue({ limit: 50, now: new Date(Date.now()).toISOString() }, deps(world)).then((r) => { next.result = r; });
   await clock.run(MINUTE);
   assert.equal(next.result?.sent_count, 1, "the lock was free for the next run");
+});
+
+test("a row the drain cannot plan is left out and counted; the other texts go out in the same run", async () => {
+  const world = makeWorld({ tables: { send_queue: [queueRow("bad", { now: NOW }), queueRow("r-1", { now: NOW }), queueRow("r-2", { now: NOW })] }, latency_ms: 10 });
+  const drain = (args) => applyResumeDrain({ ...args, plan: (rows, options) => planResumeDrain(rows.map((row) => (row.id === "bad" ? { ...row, get type() { throw new Error("unplannable"); } } : row)), options) });
+  const runs = [];
+  startRun(world, runs, { applyResumeDrain: drain });
+  await clock.run(MINUTE);
+  assert.equal(runs[0].result.threw, undefined, runs[0].result.threw?.stack);
+  assert.deepEqual(world.provider.map((send) => send.id).sort(), ["r-1", "r-2"]);
+  assert.equal(world.row("bad").queue_status, "queued", "untouched, and checked again next run");
+  const outcome = JSON.parse(world.value("queue_runner_last_outcome"));
+  assert.deepEqual([outcome.outcome, outcome.unchecked_rows], ["completed", 1]);
+});
+
+test("a row the loader cannot check is left out; when no row at all can be checked the load throws", async () => {
+  const world = makeWorld({ tables: { send_queue: [queueRow("bad", { now: NOW }), queueRow("r-1", { now: NOW }), queueRow("r-2", { now: NOW })] } });
+  const load = (holdBackRow) => loadRunnableSendQueueRows(50, { supabase: world.supabase, supabaseClient: world.supabase, now: NOW, dry_run: true, warn: () => {}, getSystemValue: makeLiveQueueSystemValue(), holdBackRow });
+  const settle = async (promise) => { let out; promise.then((value) => { out = { value }; }, (error) => { out = { error }; }); await clock.run(MINUTE); return out; };
+  const { value, error } = await settle(load((row) => { if (row.id === "bad") throw new Error("uncheckable"); return null; }));
+  assert.equal(error, undefined, error?.stack);
+  assert.deepEqual(value.rows.map((row) => row.id).sort(), ["r-1", "r-2"]);
+  assert.equal(value.preclaim_check_failed_count, 1);
+  assert.ok(value.skipped.some((entry) => entry.id === "bad" && entry.reason === "preclaim_check_failed"));
+  assert.match((await settle(load(() => { throw new Error("all broken"); }))).error?.message || "", /all broken/);
 });

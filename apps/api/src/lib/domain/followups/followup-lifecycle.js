@@ -38,6 +38,7 @@
 import crypto from 'node:crypto'
 
 import { OWNERSHIP_DECLINED_ROLE, OWNERSHIP_DECLINED_REASON, evaluateOwnershipRecontact } from '../queue/ownership-recontact-guard.js'
+import { storedTimezoneToIana } from '../queue/recipient-timezone.js'
 import { questionKindOf } from '../conversation-ai/questions.js'
 import { propertyAddressIndex, questionsOf } from '../conversation-ai/property-facts.js'
 import { bareNoAnswer } from '../conversation-ai/answers.js'
@@ -722,7 +723,8 @@ export async function materializeClaimedIntent(intent, deps = {}) {
     message_body: body, message_text: body, rendered_message: body, character_count: body.length,
     template_id: rendered.template_id || null, selected_template_id: rendered.template_id || null, template_source: 'sms_templates',
     use_case_template: rendered.use_case || spec.use_case_template, language: rendered.language || language,
-    ...(resolution.primary_zone && !clean(spec.timezone) ? { timezone: resolution.primary_zone } : {}),
+    // the row carries an IANA name or nothing: a stored label ("Pacific") is mapped, never copied
+    timezone: storedTimezoneToIana(spec.timezone) || resolution.primary_zone || null,
     metadata,
   }
   const validation = deps.validate(row)
