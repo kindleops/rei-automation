@@ -47,10 +47,11 @@ test('offer before price: after we asked (or they deflected) an asking price is 
 })
 
 // ── 2. Spanish ──
-test('Spanish: the language comes from the INBOUND text; enabled ONLY through the send-policy languages setting (born English-only); Creole is never enabled', () => {
+test('Spanish: the language comes from the INBOUND text; English and Spanish by default (founder 2026-12-24), a row that lists languages wins; Creole is never enabled', () => {
   assert.equal(replyLanguageOf({ language: 'English', inboundText: 'Sí, es mía' }), 'es')
   assert.equal(replyLanguageOf({ language: 'English', inboundText: 'Wi se kay mwen' }), 'unknown')
-  assert.deepEqual(normalizeSendPolicy(null).languages, ['en'], 'born off')
+  assert.deepEqual(normalizeSendPolicy(null).languages, ['en', 'es'])
+  assert.deepEqual(normalizeSendPolicy(JSON.stringify({ languages: ['en'] })).languages, ['en'])
   const on = normalizeSendPolicy(JSON.stringify({ enabled: false, languages: ['en', 'es'] })).languages
   assert.deepEqual(on, ['en', 'es'])
   assert.equal(languageEnabledFor({ inboundText: 'Sí, todavía es mía', languages: on }).enabled, true)
