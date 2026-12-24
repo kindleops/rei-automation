@@ -323,6 +323,10 @@ export function evaluateSendTimeContactGuard(row = {}, facts = {}, { now = Date.
 
   // 0. rc-8.5.21: the automation-hold registry (fail closed: a lookup error is a hold). Only
   //    evaluated when the loader provided it (pure callers without the fact are unchanged).
+  //    A lookup that failed still blocks, under its own reason: nobody put this conversation on hold.
+  if (facts.automation_hold && facts.automation_hold.held === true && facts.automation_hold.hold_type === "lookup_error") {
+    return block(R.READ_FAILED, { read: "automation_hold", hold_type: "lookup_error", hold_reason: facts.automation_hold.reason || null });
+  }
   if (facts.automation_hold && facts.automation_hold.held === true) {
     return block(R.AUTOMATION_HOLD, { hold_type: facts.automation_hold.hold_type || null, hold_reason: facts.automation_hold.reason || null, hold_id: facts.automation_hold.hold_id || null });
   }

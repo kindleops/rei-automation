@@ -1201,6 +1201,9 @@ function earlierCallMayHaveStarted({ stage, reason, state, delivery_possibility 
   );
 }
 
+const SEND_CHECK_UNREADABLE_TEXT = "LeadCommand could not finish its check before sending, so this text was not sent. Press Send to try again.";
+const CONVERSATION_ON_HOLD_TEXT = "LeadCommand has this conversation on hold, so this text was not sent.";
+
 /**
  * Close a row our own dispatch check refused. Left `processing`, lease recovery
  * would queue it again and send later what the sender was told was stopped, and
@@ -1209,10 +1212,11 @@ function earlierCallMayHaveStarted({ stage, reason, state, delivery_possibility 
  * `outcome_unknown`: an earlier attempt may have texted the seller. The row then
  * ends like a carrier timeout: failed, never re-queued, read as not confirmed.
  */
-async function closeRefusedRow(row, { supabase, lock_token, stage, reason, now, outcome_unknown = false }) {
-  const refusal = { stage, reason, at: now };
-  try {
-    const { error } = await supabase
+async function closeRefusedRow(row, { supabase, lock_token, stage, reason, now, outcome_unknown = false, detail = null }) {
+  const refusal = { stage, reason, at: now, ...(detail ? { detail } : {}) };
+  // The same write each time, and only while this tap still holds the row.
+  const write = () =>
+    supabase
       .from("send_queue")
       .update({
         queue_status: outcome_unknown ? "failed" : "cancelled",
@@ -1231,10 +1235,18 @@ async function closeRefusedRow(row, { supabase, lock_token, stage, reason, now, 
       })
       .eq("id", row.id)
       .eq("lock_token", lock_token);
-    if (error) throw error;
-  } catch (error) {
-    logger.warn("inbox_send_now.refused_row_not_closed", { queue_row_id: row.id, message: error?.message || null });
+  let failure = null;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      const { error } = await write();
+      if (!error) return;
+      failure = error;
+    } catch (error) {
+      failure = error;
+    }
+    if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 200 * attempt));
   }
+  logger.warn("inbox_send_now.refused_row_not_closed", { queue_row_id: row.id, message: failure?.message || null });
 }
 
 /** The answer for a tap that already has a row: that row's outcome, as it is now. */
@@ -2614,7 +2626,9 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
       status: 423,
       error: manual_hold.fail_closed ? "automation_hold_lookup_failed" : "automation_hold_requires_override",
       reason: manual_hold.fail_closed ? "automation_hold_lookup_failed" : "automation_hold_requires_override",
-      message: "This conversation is under an automation hold. A manual send needs an override with a reason, an approval reference and your operator id.",
+      message: manual_hold.fail_closed
+        ? SEND_CHECK_UNREADABLE_TEXT
+        : "This conversation is under an automation hold. A manual send needs an override with a reason, an approval reference and your operator id.",
       provider_attempted: false,
       provider_message_id: null,
       provider_message_sid: null,
@@ -2826,9 +2840,62 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
       supabase,
       claimedLockToken: manual_lock_token,
       manual_operator_send: true,
+      caller_closes_refused_row: true,
       now,
     }
   );
+
+  // Not a refusal of the seller: a hold, or a check that could not be read. The
+  // row is closed here, so it can neither hang nor go out after the answer.
+  if (compliance_block.blocked && compliance_block.result?.deferred === true) {
+    const deferral = compliance_block.result;
+    const on_hold = deferral.reason === "automation_hold_active";
+    await closeRefusedRow(normalized_row, {
+      supabase,
+      lock_token: manual_lock_token,
+      stage: "send_time_guard",
+      reason: deferral.reason,
+      detail: deferral.detail,
+      now,
+    });
+    logger.warn("inbox_send_now.stopped_at_send_time_check", {
+      queue_row_id,
+      reason: deferral.reason,
+      detail: deferral.detail || null,
+      retryable: !on_hold,
+      to_mask: maskPhoneForLog(to_phone),
+    });
+    return {
+      ok: false,
+      sent: false,
+      status: 423,
+      action: "send-now",
+      error: "compliance_blocked_at_send_time",
+      reason: "compliance_blocked_at_send_time",
+      detail_reason: on_hold ? CONVERSATION_ON_HOLD_TEXT : SEND_CHECK_UNREADABLE_TEXT,
+      compliance_block_reason: deferral.reason,
+      compliance_reason_code: deferral.reason,
+      queue_created: true,
+      queue_inserted: true,
+      queue_row_id,
+      queue_audit_id: queue_row_id,
+      queue_id: audit_result?.queue_id || queue_row_id,
+      queue_key: audit_result?.queue_key || null,
+      queue_status: "cancelled",
+      message_event_id: null,
+      provider_attempted: false,
+      provider_message_id: null,
+      provider_message_sid: null,
+      provider_skipped: true,
+      retryable: !on_hold,
+      delivery_status_display: "blocked",
+      hard_block: on_hold,
+      operator_override_allowed: false,
+      warning_codes: audit_result?.warning_codes || [],
+      proof: audit_result?.proof || null,
+      diagnostics: { compliance_block: deferral, provider_skipped: true },
+    };
+  }
 
   if (compliance_block.blocked) {
     const reason_code =

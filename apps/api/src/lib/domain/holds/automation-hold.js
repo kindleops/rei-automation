@@ -29,6 +29,7 @@
 // its evidence recorded; nothing is accepted and no closing case is created.
 
 import { getDefaultSupabaseClient } from "@/lib/supabase/default-client.js";
+import { readRpc } from "@/lib/supabase/read-rpc.js";
 import { info, warn } from "@/lib/logging/logger.js";
 import {
   ACCEPTANCE_REVIEW_OUTCOME,
@@ -115,7 +116,7 @@ export async function resolveAutomationHold(scope = {}, { capability = null, sup
   }
   if (!supabase || typeof supabase.rpc !== "function") return failClosed(cap, "missing_supabase_rpc");
   try {
-    const { data, error } = await supabase.rpc("automation_hold_for", {
+    const { data, error, attempts } = await readRpc(supabase, "automation_hold_for", {
       p_thread_key: s.thread_key,
       p_inbox_thread_id: s.inbox_thread_id,
       p_property_id: s.property_id,
@@ -123,7 +124,10 @@ export async function resolveAutomationHold(scope = {}, { capability = null, sup
       p_master_owner_id: s.master_owner_id,
       p_capability: cap,
     });
-    if (error) return failClosed(cap, error.message || error.code);
+    if (error) {
+      warn("automation_hold.lookup_failed", { capability: cap, attempts, code: clean(error.code) || null, error: clean(error.message).slice(0, 200) || null });
+      return failClosed(cap, error.message || error.code);
+    }
     const rows = Array.isArray(data) ? data : data ? [data] : [];
     // Re-apply the predicate locally: a widened server answer can only add holds.
     const holds = rows.length ? rows.filter((h) => !h?.released_at) : [];

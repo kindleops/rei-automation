@@ -234,8 +234,10 @@ test("3b. every automated provider seam routes through the canonical authority o
   const tableCalls = [...mod.matchAll(/(\w*)\s*\??\.\s*from\s*\(/g)].filter((m) => m[1] !== "Buffer").map((m) => m[0]);
   assert.deepEqual(tableCalls, [], "the gate module touches no table (it only calls the two read RPCs)");
   assert.doesNotMatch(mod, /\.(?:insert|upsert|delete)\s*\(/, "the gate module writes nothing");
-  // exactly two RPC calls, both the service-role READS; never a contract (beat / halt / lock) function
-  assert.deepEqual([...mod.matchAll(/\.rpc\(\s*([A-Za-z_"']+)/g)].map((m) => m[1]).sort(), ["SUPERVISOR_GATE_STATUS_FN", "SUPERVISOR_THREAD_LOCK_STATUS_FN"]);
+  // exactly two RPC calls, both the service-role READS (through readRpc, which retries a dropped connection);
+  // never a contract (beat / halt / lock) function
+  assert.doesNotMatch(mod, /\.rpc\s*\(/, "no function call outside readRpc");
+  assert.deepEqual([...mod.matchAll(/\breadRpc\(\s*\w+\s*,\s*([A-Za-z_"']+)/g)].map((m) => m[1]).sort(), ["SUPERVISOR_GATE_STATUS_FN", "SUPERVISOR_THREAD_LOCK_STATUS_FN"]);
   assert.doesNotMatch(mod, /agntei_supervisor_(?:beat|halt|lock_thread|recent_outbound)\b/, "the API never calls the supervisor's own functions");
   assert.doesNotMatch(mod, /queue_emergency_stop_at['"]?\s*[:=]/, "the gate module never sets or clears the stop");
   assert.doesNotMatch(mod, /function\s+\w*(?:release|unlock|resume|unhalt|clear)\w*\s*\(/i, "no un-halt / un-lock function");

@@ -44,6 +44,8 @@
 
 import crypto from "node:crypto";
 
+import { readRpc } from "@/lib/supabase/read-rpc.js";
+
 export const AGNTEI_SUPERVISOR_GATE_VERSION = "agntei_supervisor_gate_v1";
 
 /** A beat older than this holds every automated send. */
@@ -235,7 +237,7 @@ function firstRow(data) {
 /** Read the latest beat. Throws on any error (the caller fails closed). */
 export async function readSupervisorGateStatus({ supabase } = {}) {
   if (typeof supabase?.rpc !== "function") throw new Error(SUPERVISOR_FAILING_DETAILS.NO_CLIENT);
-  const r = await supabase.rpc(SUPERVISOR_GATE_STATUS_FN);
+  const r = await readRpc(supabase, SUPERVISOR_GATE_STATUS_FN);
   if (r?.error) throw new Error(clean(r.error.message) || SUPERVISOR_FAILING_DETAILS.UNREADABLE);
   const data = firstRow(r?.data);
   if (!obj(data)) throw new Error(SUPERVISOR_FAILING_DETAILS.MALFORMED);
@@ -245,7 +247,7 @@ export async function readSupervisorGateStatus({ supabase } = {}) {
 /** Read whether any of these thread keys is locked. Throws on any error (the caller fails closed). */
 export async function readSupervisorThreadLock({ supabase, thread_keys = [] } = {}) {
   if (typeof supabase?.rpc !== "function") throw new Error(SUPERVISOR_FAILING_DETAILS.NO_CLIENT);
-  const r = await supabase.rpc(SUPERVISOR_THREAD_LOCK_STATUS_FN, { p_thread_keys: thread_keys });
+  const r = await readRpc(supabase, SUPERVISOR_THREAD_LOCK_STATUS_FN, { p_thread_keys: thread_keys });
   if (r?.error) throw new Error(clean(r.error.message) || "thread_lock_unreadable");
   const data = firstRow(r?.data);
   if (!obj(data)) throw new Error("thread_lock_malformed");

@@ -332,6 +332,16 @@ export async function holdSendForTemplateAuthority(queue_row = {}, lock_token = 
   };
 }
 
+/** Which check deferred this row, and why: codes only, never a phone number or message text. */
+function guardDetailForRow(guard = {}) {
+  const d = guard?.detail && typeof guard.detail === "object" ? guard.detail : {};
+  const out = {};
+  for (const key of ["read", "hold_type", "hold_reason", "hold_id"]) {
+    if (d[key]) out[key] = clean(d[key]).slice(0, 120);
+  }
+  return Object.keys(out).length ? out : null;
+}
+
 /** Fail-closed deferral: no transport, row unlocked and kept in its status for a later attempt. */
 export async function deferSendAtGuard(queue_row = {}, guard = {}, deps = {}) {
   const supabase = deps.supabase || deps.supabaseClient;
@@ -339,7 +349,10 @@ export async function deferSendAtGuard(queue_row = {}, guard = {}, deps = {}) {
   const queue_row_id = clean(queue_row.id);
   const meta = queue_row.metadata && typeof queue_row.metadata === "object" ? queue_row.metadata : {};
   const retry_at = new Date(Date.parse(now) + 10 * 60 * 1000).toISOString();
-  if (supabase && queue_row_id) {
+  // A person pressing Send is told the answer now, and nothing re-tries that row:
+  // the caller closes it (it holds the claim), so it is never sent later.
+  const caller_closes_row = deps.caller_closes_refused_row === true;
+  if (supabase && queue_row_id && !caller_closes_row) {
     await supabase
       .from(QUEUE_TABLE)
       .update({
@@ -352,12 +365,13 @@ export async function deferSendAtGuard(queue_row = {}, guard = {}, deps = {}) {
           send_time_guard_deferred: true,
           send_time_guard_deferred_at: now,
           send_time_guard_reason: guard.reason || null,
+          send_time_guard_detail: guardDetailForRow(guard),
           next_eligible_at: retry_at,
         },
       })
       .eq("id", queue_row_id);
   }
-  info("compliance.send_time_guard_deferred", { queue_row_id, reason: guard.reason || null });
+  info("compliance.send_time_guard_deferred", { queue_row_id, reason: guard.reason || null, detail: guardDetailForRow(guard), closed_by_caller: caller_closes_row });
   return {
     ok: false,
     sent: false,
@@ -365,7 +379,8 @@ export async function deferSendAtGuard(queue_row = {}, guard = {}, deps = {}) {
     blocked: true,
     deferred: true,
     reason: guard.reason || "send_time_guard_read_failed",
-    final_queue_status: queue_row.queue_status || null,
+    detail: guardDetailForRow(guard),
+    final_queue_status: caller_closes_row ? "cancelled" : queue_row.queue_status || null,
     queue_row_id,
     queue_item_id: queue_row_id,
     retryable: true,

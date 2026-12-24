@@ -94,7 +94,7 @@ test('held thread: an AI queue row is deferred by the row gate, never sent', asy
   }
 })
 
-test('held thread: the send-time guard (every outbound path) blocks with automation_hold_active; a lookup error does too', async () => {
+test('held thread: the send-time guard (every outbound path) blocks with automation_hold_active; a lookup error blocks too, as an unreadable check', async () => {
   const row = { to_phone_number: PHONE, thread_key: PHONE, property_id: 'p1', message_body: 'Following up on 1 Main St', use_case_template: 'follow_up' }
   const r = evaluateSendTimeContactGuard(row, { automation_hold: { held: true, hold_type: 'operator_hold', reason: 'x', hold_id: 'h1' } })
   assert.equal(r.blocked, true)
@@ -103,7 +103,8 @@ test('held thread: the send-time guard (every outbound path) blocks with automat
   // the loader asks the port with the row's keys; a throwing registry = held
   const facts = await loadSendTimeContactFacts(fakeSupabase({}), row, { automationHoldChecker: async () => { throw new Error('boom') } })
   assert.equal(facts.automation_hold.held, true)
-  assert.equal(evaluateSendTimeContactGuard(row, facts).reason, SEND_TIME_GUARD_REASONS.AUTOMATION_HOLD)
+  const unreadable = evaluateSendTimeContactGuard(row, facts)
+  assert.deepEqual([unreadable.blocked, unreadable.reason], [true, SEND_TIME_GUARD_REASONS.READ_FAILED])
   // not held: the guard moves on to the other checks
   const ok = await loadSendTimeContactFacts(fakeSupabase({}), row, { automationHoldChecker: NO_HOLD })
   assert.equal(evaluateSendTimeContactGuard(row, ok).blocked, false)
