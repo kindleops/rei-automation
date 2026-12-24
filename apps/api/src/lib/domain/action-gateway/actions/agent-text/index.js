@@ -119,13 +119,17 @@ export function moneyAuthorityOf(state, sendPermitId, nowMs) {
 
 const deny = (code, evidence = {}) => ({ decision: 'deny', code, evidence })
 
-/** What tells an address or the seller's own figure from our price: the lead's property and thread (none when unreadable: policy() refuses then). */
+/** What tells an address or the seller's own figure from our price: the lead's property and thread (no lead: policy() refuses). */
 async function figureContext(input, reads) {
-  try {
-    const lead = (await agentTextState(reads, leadParams(input)))?.lead
-    if (!lead || lead.mismatch) return {}
-    return { messages: await loadThreadHistory(reads.client, lead.phone), property: lead.property_id ? await reads.property(lead.property_id) : null }
-  } catch { return {} }
+  const unreadable = () => { throw gwErr('unavailable', 'AGENT_TEXT_STATE_UNREADABLE', 'the conversation could not be read; retry with the same client_request_id') }
+  const lead = await agentTextState(reads, leadParams(input)).then((st) => st?.lead, unreadable)
+  if (!lead || lead.mismatch) return {}
+  // without the thread the seller's own figure would be read as our price; without the property only an address could be
+  const [messages, property] = await Promise.all([
+    loadThreadHistory(reads.client, lead.phone).catch(unreadable),
+    lead.property_id ? Promise.resolve(reads.property(lead.property_id)).catch(() => null) : null,
+  ])
+  return { messages, property }
 }
 
 export const QUEUE_AGENT_TEXT_LOGIC = Object.freeze({

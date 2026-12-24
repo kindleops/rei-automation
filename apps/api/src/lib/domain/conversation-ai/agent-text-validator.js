@@ -34,7 +34,7 @@ import { isStopRequest } from './stop-request.js'
 import { conditionGroundingReasons, conditionEvidenceOf, conditionFamiliesIn } from './condition-grounding.js'
 import { replyLanguageOf } from './send-policy.js'
 import { NO_COMPANY_IDENTITY } from './company-identity.js'
-import { statedFigures, acceptsSellerPrice, sellerPrices, unauthorizedTerms, affirmsBinding, namesOtherAddress, durationsInDigits } from './agent-text-commitments.js'
+import { statedFigures, acceptsSellerPrice, contractPrice, sellerPrices, unauthorizedTerms, affirmsBinding, namesOtherAddress, durationsInDigits } from './agent-text-commitments.js'
 import { hasPlaceholder, claimsOtherCompany, deniesCompany, claimsCredential, claimsToBeHuman, claimedSpanishNames, claimsFunds, claimsInspection, namesForeignSite, saysWrongNumberInSpanish } from './agent-text-identity.js'
 import { transportContentReasons } from '@/lib/domain/messaging/transport-content-rules.js'
 import { isTemplateCompatibleWithProperty, canonicalPropertyGroupOf } from '@/lib/domain/templates/template-asset-compatibility.js'
@@ -139,13 +139,13 @@ const isPriceTalk = (sentence) => OFFER_TERMS_RE.test(sentence) || OFFER_TERMS_E
 const figuresOf = (text, { property = null, messages = null } = {}) => statedFigures(text, { property, messages, priceTalk: isPriceTalk })
 /**
  * THE price a text states (the largest explicit figure of ours, else the largest bare one), or null: what a send permit is
- * consumed for. The property and the thread tell an address and the seller's own figure from ours, as the validator reads them.
+ * consumed for. A contract promised without a figure states the seller's price it answers. The property and the thread tell an address and the seller's own figure from ours, as the validator reads them.
  */
 export function statedPrice(text, { property = null, messages = null } = {}) {
   const all = figuresOf(text, { property, messages }).filter((f) => f.amount > 0)
   const figures = all.some((f) => !f.deposit) ? all.filter((f) => !f.deposit) : all
   const pick = figures.some((f) => f.explicit) ? figures.filter((f) => f.explicit) : figures
-  return pick.length ? Math.max(...pick.map((f) => f.amount)) : null
+  return pick.length ? Math.max(...pick.map((f) => f.amount)) : contractPrice(text, { messages })
 }
 
 // MINTED TERMS (founder 2026-12-20 standing offer authority): a permit minted under the owner's standing negotiation
@@ -528,8 +528,9 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
     return theirs.length > 0 && theirs.every((n) => (minted ? n === Math.round(Number(minted.offer_amount)) : n <= Number(moneyAuthority.ceiling)))
   }
   const accepts = acceptsSellerPrice(t, { messages: thread, priceMessageIds: ledger.facts?.asking_price?.source_message_ids || [] })
-  if (accepts === 'to_paper' && moneyAuthority && acceptedPriceWithin()) { /* the contract for a price the permit covers */ }
-  else if (accepts && !moneyAuthority) refuseMoney('commitment:price_without_authority')
+  // the contract for a price the permit covers sends, and consumes the permit for that price (statedPrice reads the same one)
+  if (accepts === 'to_paper' && moneyAuthority && !figures.length && acceptedPriceWithin()) pricedAmount = contractPrice(t, { messages: thread })
+  if (accepts && !moneyAuthority) refuseMoney('commitment:price_without_authority')
   else if (accepts && !(accepts !== 'their_price' && pricedAmount != null)) {
     if (!acceptedPriceWithin()) refuseMoney('commitment:price_without_authority')
     else if (pricedAmount == null) refuseMoney('money:authorized_amount_not_stated')

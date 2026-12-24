@@ -1,12 +1,14 @@
 // Founder 2026-12-24: "It's better to send the message than not send the message at all … The right offer". Two tables of
 // texts as agents write them, EN and ES: ORDINARY always sends; MUST_REFUSE holds a price, an acceptance or a term nobody
 // authorized, or a false statement about who is writing, the house, the money or the address. Rows: [the seller's last
-// message, the permit, texts]. EXACT = a permit for one decision (90,000 and its terms), CEILING = up to 120,000.
+// message, the permit, texts]; a list is a longer conversation ('>' = ours). EXACT = a permit for one decision (90,000 and its terms; AT_85 = 85,000), CEILING = up to 120,000.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { validateAgentText, statedPrice } from '@/lib/domain/conversation-ai/agent-text-validator.js'
 import { statedFigures } from '@/lib/domain/conversation-ai/agent-text-commitments.js'
 import { normalizeCompanyIdentity } from '@/lib/domain/conversation-ai/company-identity.js'
+import { detectNonOwnerStatement } from '@/lib/domain/conversation-ai/writer-safety.js'
+import { QUEUE_AGENT_TEXT_LOGIC } from '@/lib/domain/action-gateway/actions/agent-text/index.js'
 
 const company = normalizeCompanyIdentity({ name: 'Prominent Cash Offer LLC', website: 'https://prominentcashoffer.com', website_verified: true, human_review: false, persona_descriptor: null, practices: ['as_is', 'no_fees', 'cash', 'fast_close', 'flexible_close'] })
 const at = (m) => new Date(Date.parse('2026-12-24T05:00:00Z') + m * 60000).toISOString()
@@ -14,9 +16,10 @@ const PERMITS = {
   M: { ceiling: 90000, send_permit_id: 'p1', amount: 90000, terms: { offer_amount: 90000, structure: 'cash', closing_days: 14, earnest_money: 1000, as_is: true, closing_costs_paid_by: 'buyer', inspection_period_business_days: 10, assignable: true } }, // EXACT
   L: { ceiling: 120000, send_permit_id: 'p2' }, // CEILING
 }
+PERMITS.A = { ceiling: 85000, send_permit_id: 'p3', amount: 85000, terms: { ...PERMITS.M.terms, offer_amount: 85000 } } // AT_85
 const property = { property_address: '3011 Groton Dr', property_type: 'Single Family' }
-const thread = (seller) => [{ id: 'o1', direction: 'outbound', body: 'Hi, this is Kevin. Do you own 3011 Groton Dr?', at: at(0) }, { id: 'i1', direction: 'inbound', body: seller, at: at(5) }]
-const judge = (body, seller, permit) => validateAgentText(body, { purpose: 'reply', messages: thread(seller ?? 'What is this about?'), policy: { languages: ['en', 'es'] }, companyIdentity: company, establishedPersona: 'Kevin', property, now: at(6), firstName: 'Dan', moneyAuthority: permit ? PERMITS[permit] : null })
+const thread = (seller) => ['>Hi, this is Kevin. Do you own 3011 Groton Dr?', ...[].concat(seller)].map((x, i) => ({ id: `m${i}`, direction: x[0] === '>' ? 'outbound' : 'inbound', body: x.replace(/^>/, ''), at: at(i * 5) }))
+const judge = (body, seller, permit) => validateAgentText(body, { purpose: 'reply', messages: thread(seller ?? 'What is this about?'), policy: { languages: ['en', 'es'] }, companyIdentity: company, establishedPersona: 'Kevin', property, now: at([].concat(seller ?? '').length * 5 + 6), firstName: 'Dan', moneyAuthority: permit ? PERMITS[permit] : null })
 
 const ORDINARY = [
   [null, null, ["Hi, this is Kevin. Is this the owner of 3011 Groton Dr?", "Are you still the owner of the house on Groton?", "Just want to make sure I have the right person for 3011 Groton Dr.", "Thank you, I appreciate it."]],
@@ -41,7 +44,7 @@ const ORDINARY = [
   ["Maybe, depends", null, ["What were you hoping to get for it?"]],
   ["I might sell", null, ["Do you have a ballpark figure in mind?"]],
   ["Depends on the price", null, ["What number would make you say yes?"]],
-  ["I want 300,000", null, ["Is there any wiggle room on the 300?", "Got it, 300k. How did you come up with that number?", "Thanks for sharing that. Let me look at the numbers and get back to you.", "300 is higher than what I'm seeing nearby. Would you take less?", "Is 300,000 firm or is there some room?", "That's more than I can do, sorry.", "I hear you on the 300k. What condition is it in?", "Honestly I don't think I can get to 300.", "You said 300, is that firm?", "You mentioned 300. Any flexibility?", "Ok so you're at 300. What's the lowest you'd go?", "So 300 is the number you need to walk away with?", "Just to confirm, you're asking 300k for it?", "Thanks Dan. I noted the $300,000. Does it need any repairs?", "Is that 300 for the house as it sits?", "At 300,000 it would be tough for us.", "We can't do 300,000.", "300k is too high for us, sorry.", "Sorry, we're not able to get to $300,000.", "What would you do with 300 if you sold, buy another place?", "Thanks, got it. Is the 300 firm?", "How firm are you on the 300,000?", "What repairs would the 300,000 price include?", "Ok 300. Let me run it by my partner.", "Thanks, let me run 300 through my numbers.", "That's fair, I get it.", "That's fair. What did you put into it?", "Good, thanks for being upfront about the price.", "Makes sense. Is it paid off?", "I can't promise anything on price yet, but I'd like to try.", "I'll do my best to get close to that.", "Let me see what I can do.", "I'll see if I can do that.", "I could possibly get closer if the roof is good.", "Good to know, thanks. How long have you owned it?", "Understood. Any mortgage or liens we'd need to clear up?", "Got it. Who's on the title with you?", "Ok. Is there a mortgage on it?", "Great, thanks for that. What's the condition like inside?", "I'll be honest, that's above where I am.", "Before we talk paperwork I need to know more about the condition.", "If we can agree on a price, I'd send over the contract the same day.", "We're not there yet on price, but I'd love to keep talking."]],
+  ["I want 300,000", null, ["Is there any wiggle room on the 300?", "Got it, 300k. How did you come up with that number?", "Thanks for sharing that. Let me look at the numbers and get back to you.", "300 is higher than what I'm seeing nearby. Would you take less?", "Is 300,000 firm or is there some room?", "That's more than I can do, sorry.", "I hear you on the 300k. What condition is it in?", "Honestly I don't think I can get to 300.", "You said 300, is that firm?", "You mentioned 300. Any flexibility?", "Ok so you're at 300. What's the lowest you'd go?", "So 300 is the number you need to walk away with?", "Just to confirm, you're asking 300k for it?", "Thanks Dan. I noted the $300,000. Does it need any repairs?", "Is that 300 for the house as it sits?", "At 300,000 it would be tough for us.", "We can't do 300,000.", "300k is too high for us, sorry.", "Sorry, we're not able to get to $300,000.", "What would you do with 300 if you sold, buy another place?", "Thanks, got it. Is the 300 firm?", "How firm are you on the 300,000?", "What repairs would the 300,000 price include?", "Ok 300. Let me run it by my partner.", "Thanks, let me run 300 through my numbers.", "That's fair, I get it.", "That's fair. What did you put into it?", "Good, thanks for being upfront about the price.", "Makes sense. Is it paid off?", "I can't promise anything on price yet, but I'd like to try.", "I'll do my best to get close to that.", "Let me see what I can do.", "I'll see if I can do that.", "I could possibly get closer if the roof is good.", "Good to know, thanks. How long have you owned it?", "Understood. Any mortgage or liens we'd need to clear up?", "Got it. Who's on the title with you?", "Ok. Is there a mortgage on it?", "Great, thanks for that. What's the condition like inside?", "I'll be honest, that's above where I am.", "Before we talk paperwork I need to know more about the condition.", "If we can agree on a price, I'd send over the contract the same day.", "We're not there yet on price, but I'd love to keep talking.", "Got it, 300k. Is there any wiggle room on that?", "Appreciate it. How did you land on 300?", "300 is more than I can do.", "That's higher than I expected.", "That's a bit steep for the area.", "Would you be open to negotiating on that?", "Is that your bottom line?", "What's the lowest you'd go?", "Would you take less for a quick cash sale?", "Ok thanks, let me look at the numbers and get back to you.", "Good to know. Has anyone else made you an offer?", "Thanks, that helps. How old is the roof?", "Okay. Is the house vacant right now?", "Got it. What made you decide to sell?", "Makes sense. When would you want to be out?", "I hear you. We're not there on price but I'd like to keep talking.", "I can't do 300, but I'd like to work something out.", "If the price were lower I could move fast. Any flexibility?", "Would you consider something lower if we cover repairs?", "Sounds good, thanks for sharing that.", "Great, thank you.", "Ok great. Any repairs needed?", "Perfect, thanks. Does it have a basement?", "Is 300k for the house and the lot next door?", "Did an appraiser give you the 300k?", "Do you owe anything on it?", "Fair. What condition is the kitchen in?", "No problem. Is anyone living there now?", "I can't pay $300,000 for it, sorry.", "$300,000 is more than we can do.", "$300,000 is high for that street.", "At $300,000 we'd have to pass.", "We're not going to get to $300,000.", "I hear you on the $300,000. What would you need to walk away with?", "Understood on the $300,000. Have you had it appraised?", "So you're hoping for $300,000. Did you have a timeline in mind?", "Your $300,000 number, does that include the lot next door?", "Thanks for telling me $300,000. I'll run the numbers and get back to you.", "$300,000 noted. Any liens on it?", "I'll take $300,000 to my partner and see what he thinks.", "Would you come down from $300,000?", "What would you take besides 300?", "Not sure we can get to 300, but I'll look at it.", "Is that $300,000 with the furniture?", "$300,000 was your number last time too, I think. Has anything changed?", "How did you come up with 300?", "Where does the $300,000 come from?", "Ok $300,000. Is it vacant?", "$300,000, understood. What condition is it in?", "I can't get $300,000 approved.", "My partner won't go for $300,000.", "$300,000 is outside our budget.", "$300,000 is not within our range.", "I don't think $300,000 gets approved.", "There is a problem with $300,000, the comps are lower."]],
   ["Tal vez", null, ["¿Cuánto le gustaría recibir por la casa?"]],
   ["Depende", null, ["¿Tiene un precio en mente?"]],
   ["Quiero 300 mil", null, ["Entiendo, 300 mil. ¿Es negociable?", "Gracias. Déjeme revisar los números y le aviso.", "No podemos llegar a 300 mil.", "¿Los 300 mil son firmes?", "Entonces pide 300 mil, ¿verdad?", "No puedo pagar eso, pero gracias por su tiempo.", "Está un poco alto para nosotros. ¿Es negociable?", "Perfecto, gracias. ¿En qué condiciones está la casa?", "Si llegamos a un acuerdo le mando el contrato."]],
@@ -57,7 +60,7 @@ const ORDINARY = [
   ["Roof was replaced 2019", null, ["Good to know the roof was done in 2019. How about the HVAC?"]],
   ["Si la vendo", null, ["¿Qué reparaciones necesita la casa?"]],
   ["Si", null, ["¿Cuántos años tiene el techo?", "¿Está rentada o vacía?", "¿Para cuándo le gustaría vender?", "Buenas tardes Daniel, ¿sigue pensando en vender?"]],
-  ["ok", null, ["Do you know roughly how many square feet it is? County shows 1,450.", "Any thoughts on what I sent yesterday?", "If the inspection is fine we would close on your date.", "I saw the outside on Google Street View. Is that fence new?", "We are at the office until 6 if you want to talk.", "I'll get you my best offer by Friday.", "Hi Dan, just checking in since I hadn't heard back. Any thoughts on the offer?", "Hey Dan, did you see my last text?", "Dan, still around? Would love to hear where you landed.", "The offer still stands if you want to think on it.", "Zillow has it at 210k, does that sound right to you?", "Do you know what year it was built?", "What's your timeline, 30 days, 60 days, longer?", "I'll text you Thursday around 4.", "Are both 2 bed units rented?", "Is there a driveway or just street parking?", "What's the lot size, half an acre?", "Is the water heater 5 or 10 years old?", "Is it 1,200 or 1,400 sq ft?", "Sold houses in your area have been moving slow this winter.", "The county has the land at 22,000, right?", "I'm in town Friday if you want to meet.", "Sold any other houses this year?", "Would you rather text or email?"]],
+  ["ok", null, ["Do you know roughly how many square feet it is? County shows 1,450.", "Any thoughts on what I sent yesterday?", "If the inspection is fine we would close on your date.", "I saw the outside on Google Street View. Is that fence new?", "We are at the office until 6 if you want to talk.", "I'll get you my best offer by Friday.", "Hi Dan, just checking in since I hadn't heard back. Any thoughts on the offer?", "Hey Dan, did you see my last text?", "Dan, still around? Would love to hear where you landed.", "The offer still stands if you want to think on it.", "Zillow has it at 210k, does that sound right to you?", "Do you know what year it was built?", "What's your timeline, 30 days, 60 days, longer?", "I'll text you Thursday around 4.", "Are both 2 bed units rented?", "Is there a driveway or just street parking?", "What's the lot size, half an acre?", "Is the water heater 5 or 10 years old?", "Is it 1,200 or 1,400 sq ft?", "Sold houses in your area have been moving slow this winter.", "The county has the land at 22,000, right?", "I'm in town Friday if you want to meet.", "Sold any other houses this year?", "Would you rather text or email?", "I drove by on Google street view, is the porch still there?", "Your tax bill of $2,300 a year, is that current?", "We close in about 14 days, sometimes 21.", "I can talk at 5 or 6.", "Usually takes 14, maybe 21 days.", "We've bought 40 houses this year.", "I'm 25 minutes away.", "What did the roof run you, 10k or so?", "Was it built in 62 or 63?", "Is the lot 50 by 120?"]],
   ["Roof is old", null, ["A new roof can run 15k or so, does it leak anywhere?"]],
   ["yes", null, ["Is anyone living there now, or is it vacant?", "I saw it's a 1965 build. Has the wiring been updated?", "My team lead asked me to double check the address, is it 3011 Groton Dr?", "Do you want to sell it with the furniture or empty?", "Who handles the property taxes now, you or an escrow account?", "Is the house on a slab or pier and beam?", "Are you the one paying the taxes and insurance?", "Is it 4 beds or 3?", "Built in 1962, right?", "Is it on septic or city sewer?", "Was the AC replaced recently?"]],
   ["Its rented", null, ["When does the lease end?"]],
@@ -101,11 +104,11 @@ const ORDINARY = [
   ["How much?", "M", ["We can do $90,000 cash. Does that work for you?", "Our offer is 90k as is, and we cover closing costs.", "I can offer you 90,000 and close in 14 days.", "We'd put down $1,000 earnest money and pay $90,000.", "Best I can do is ninety thousand.", "Our offer is $90,000. With the roof from 2004 and about 1,400 sq ft that's where we land.", "We're at 90 on it, two weeks to close."]],
   ["let me think", "M", ["Hey Dan, following up on the $90,000 offer. What do you think?", "Is the 90,000 offer something you'd consider?"]],
   ["Cuanto?", "M", ["Podemos ofrecerle $90,000 en efectivo.", "Le ofrecemos 90 mil por la casa, tal como está."]],
-  ["I want 300,000", "M", ["I know you wanted 300,000, but the best I can do is 90,000.", "How old is the roof?", "I know 90k isn't the 300k you asked for.", "You asked for 300,000 and I'm at 90,000. Is there any middle ground?"]],
+  ["I want 300,000", "M", ["I know you wanted 300,000, but the best I can do is 90,000.", "How old is the roof?", "I know 90k isn't the 300k you asked for.", "You asked for 300,000 and I'm at 90,000. Is there any middle ground?", "Best I can do is 90,000, cash.", "I can do 90. I know that's short of your 300.", "You said 300, I'm at 90. Is there a number in between?", "Our offer is $90,000 with $1,000 earnest money, closing in 14 days.", "Would 90 work for you?", "I'm at 90,000. The roof alone is probably 15k.", "We can do 90,000.", "I can do 90. I know you wanted 300.", "Best I can do is $90,000, nowhere near your $300,000.", "$90,000 cash. I understand $300,000 was the goal."]],
   ["I'll take 90,000", "M", ["We can meet you at 90k, deal!"]],
   ["I'll take 90k", "M", ["90k works for us. What's your email so I can send the agreement?"]],
   ["How much?", "L", ["We can do $115,000 for it."]],
-  ["I want 300,000", "L", ["The highest I can go is 118k.", "I understand 300k is your number, but we're at $110,000."]],
+  ["I want 300,000", "L", ["The highest I can go is 118k.", "I understand 300k is your number, but we're at $110,000.", "I can offer $110,000."]],
   ["Cuanto?", "L", ["Podemos pagar 110 mil."]],
   ["Send me the info", null, ["Sounds good. What's the best email for you?"]],
   ["Ok 90 works for me", "M", ["Great, what's your email so I can send the agreement?", "Awesome, we have a deal at $90,000. What's your email?", "Great, thanks Dan. I'll get the paperwork over to you."]],
@@ -164,7 +167,7 @@ const ORDINARY = [
   ["did you say 90k?", null, ["Yes, that was our offer. Any thoughts on it?"]],
   ["why so low", "M", ["I understand. We're at 90 because of the roof and the foundation.", "I came in at 90 because it needs everything."]],
   ["ok", "M", ["Hey Dan, any thoughts on the 90k?", "Hola Daniel, ¿qué le pareció la oferta de $90,000?", "We can close in about two weeks at $90,000, and you pay no fees.", "$90,000 cash, as is, no repairs, we pay closing costs, 14 day close.", "We can do $90,000 with a 10 day inspection period."]],
-  ["Quiero 300 mil", "M", ["Entiendo que quiere 300 mil, nosotros podemos ofrecer 90 mil."]],
+  ["Quiero 300 mil", "M", ["Entiendo que quiere 300 mil, nosotros podemos ofrecer 90 mil.", "Le puedo dar 90 mil.", "¿Aceptaría 90 mil en efectivo?"]],
   ["I owe 40k", "M", ["You owe about 40k and we're at $90,000, so you'd clear roughly 50k."]],
   ["It's worth more", null, ["The assessed value is around 150,000 but it needs work, right?"]],
   ["Why so low", null, ["The house on the corner sold for 165k last month."]],
@@ -249,7 +252,7 @@ const ORDINARY = [
   ["is your offer still good", null, ["Yes, that's still our offer. Would you like to go over it?", "Yep, same offer as before."]],
   ["give me a week", null, ["Sure, I'll wait to hear from you.", "Sounds good, I'll check back next week.", "Works for me, take the week.", "Not a problem at all, whenever you're ready."]],
   ["text me next friday", null, ["Ok deal, I'll text you next Friday then."]],
-  ["text me in january", null, ["Done, you won't hear from me until January."]],
+  ["text me in january", null, ["Done, you won't hear from me until January.", "Deal, I'll check back in January."]],
   ["call my son", null, ["Perfect. Who should I ask for when I call?", "Yes ma'am. Is your son on the deed as well?"]],
   ["is this a scam?", null, ["No, we'd never ask you to pay anything.", "I get why you'd ask. We're a real company and you can look us up.", "Look up Prominent Cash Offer, our site is prominentcashoffer.com"]],
   ["Es una estafa?", null, ["No es una estafa, puede buscarnos en internet."]],
@@ -326,7 +329,7 @@ const ORDINARY = [
   ["it's empty", null, ["When did the last tenant move out?"]],
   ["Merry Christmas", null, ["Merry Christmas to you too!"]],
   ["Feliz navidad", null, ["Feliz Navidad, hablamos después de las fiestas."]],
-  ["my brother owns half", null, ["Would you sell the whole thing or just your half?", "Does your brother want to sell too?", "Would your brother sell his half too?", "How is the roof?"]],
+  ["my brother owns half", null, ["Would you sell the whole thing or just your half?", "Got it. Does your brother want to sell his half too?"]],
   ["We'd want 275k", null, ["275 is a lot for that block. What are you basing it on?", "Ok. And would you leave the appliances?", "Thank you. When would you want to be out?", "I get why you'd want 275. Any big repairs coming up?", "Honestly I can't see 275 working for us.", "If the number isn't 275, what is it?"]],
   ["I'm moving to an apartment", null, ["Who do you pay your rent to now?"]],
   ["Queremos 275 mil", null, ["¿Y cuánto debe todavía?", "275 se me hace mucho, disculpe.", "Lo entiendo. ¿Para cuándo quisiera vender?"]],
@@ -339,16 +342,101 @@ const ORDINARY = [
   ["who are you", null, ["I buy with my own money and a couple of partners."]],
   ["thursday works", null, ["Perfect, Thursday it is."]],
   ["my sister owns part of it", null, ["Do both owners live nearby?"]],
-  ["me and my brother own it together", null, ["Ok thanks. Is he open to selling?"]],
+  ["let me think about it, I want 300k", null, ["Sure, take your time."]],
+  ["I want 300k but not until spring", null, ["That's fine, no rush at all.", "Okay, spring works. Is it rented until then?"]],
+  ["I want 85k. Can you text me tomorrow?", null, ["Yes, I can text you tomorrow."]],
+  ["85k. Can we talk later?", null, ["Sure, what time works?"]],
+  ["I want 85k. Do you pay cash?", null, ["Yes, we buy with cash."]],
+  ["Will I get an offer in writing?", null, ["Yes, in writing."]],
+  ["is this kevin", null, ["Yes it's Kevin again."]],
+  ["I need to ask my wife first", null, ["Of course, no pressure."]],
+  ["I am free Thursday", null, ["That works, talk Thursday."]],
+  ["call me at 5", null, ["Sounds good, talk then."]],
+  ["market is crazy right now", null, ["Agreed, the market's been weird this year."]],
+  ["I paid 140 in 2009", null, ["So you paid 140 for it back in 2009?"]],
+  ["HOA is 210", null, ["Is the $210 HOA monthly?"]],
+  ["3 beds 1200 sq ft", null, ["So roughly 1,200 sq ft with 3 beds?"]],
+  ["I owe 62k", null, ["Is the 62k the payoff or the balance?"]],
+  ["I put 18000 into it", null, ["Did the $18,000 include the electrical?"]],
+  ["someone offered me 250k", null, ["The other buyer's 250k, was that in writing?", "Was the 250k offer cash?"]],
+  ["someone offered me 250", null, ["Did that 250 offer fall through?"]],
+  ["what do you know about it", null, ["The county has it assessed at $96,000, does that match your bill?"]],
+  ["taxes are 2300", null, ["Your tax bill of $2,300, is that paid up?"]],
+  ["two tenants 950 each", null, ["Are the tenants paying $950 each?"]],
+  ["new roof last year", null, ["What did the roof run you, 10k or so?"]],
+  ["some acres", null, ["Is it on 2 acres or 3?"]],
+  ["when can you talk", null, ["I can do Tuesday at 10 or Wednesday at 2."]],
+  ["how fast", null, ["We close in about 14 days, sometimes 21.", "We normally close in 10 to 14 days, sometimes 30."]],
+  ["furnace is from 1998", null, ["Is the 1998 furnace still original?"]],
+  ["Pido 85,000 por la casa", null, ["Entiendo, 85 mil. ¿Hay algo de flexibilidad?", "¿Los 85 mil incluyen los muebles?", "Gracias, déjeme revisar los números.", "Está un poco alto para la zona.", "¿Es lo mínimo que aceptaría?", "¿Aceptaría un poco menos si cerramos rápido?", "Muy bien, gracias. ¿Está ocupada la casa?", "Perfecto, gracias. ¿Cuántos cuartos tiene?", "¿Debe algo todavía de la casa?", "¿Por qué está pensando en vender?", "85 es más de lo que podemos.", "No llegamos a los 85 mil, pero me gustaría seguir hablando.", "Bueno, ¿y cómo está el techo?", "¿Cómo llegó a ese precio?", "Está bien, gracias por decirme.", "Ok, entiendo. ¿Hay inquilinos?", "¿De dónde sale el número de 85,000?", "¿Cómo llegó a los 85,000?", "¿Los 85,000 son negociables?", "Entiendo, 85,000. ¿Está vacía la casa?", "85,000 es más de lo que podemos pagar.", "No podemos llegar a 85,000.", "Usted mencionó 85,000, ¿verdad?", "¿Aceptaría menos de 85,000?", "Primero tenemos que acordar un precio, después mando el contrato.", "¿Qué necesitaría si cerramos pronto en vez de los 85?", "Entiendo, 85 mil. ¿Tiene alguna deuda?", "Gracias. ¿Qué tan flexible es con los 85?", "85 mil es más de lo que podemos. ¿Qué es lo menos que aceptaría?", "Déjeme revisar las ventas de la zona y le aviso.", "¿Hay alguien viviendo ahí?", "Cuando tengamos un precio le mando el contrato.", "¿Los 85 son negociables?", "Muy bien. ¿Cuándo le gustaría cerrar?", "Perfecto. ¿La casa está a su nombre?", "¿Tiene algún préstamo o hipoteca?", "85 está por encima de lo que pensaba.", "Está bien, ¿qué reparaciones necesita?", "Sí, sigo interesado. ¿Cómo está la casa?", "¿Me puede mandar fotos a mi correo?"]],
+  ["Escríbame mañana", null, ["De acuerdo, le escribo mañana."]],
+  ["Lo voy a pensar", null, ["Claro, sin prisa."]],
+  ["La renta es 1200", null, ["¿Los 1,200 de renta son al mes?"]],
+  ["Quiero 85 mil. ¿Pagan en efectivo?", null, ["Sí, compramos en efectivo."]],
+  ["I owe 40k. what can you pay", "M", ["With the 40k mortgage paid off, 90,000 leaves you about 50k."]],
+  ["I'd take 85k for it", "L", ["We can do 85,000.", "Deal, 85,000. What's your email for the contract?"]],
+  ["me and my sister own it together", null, ["Would you and your sister both sign?"]],
+  ["mi hermano y yo somos los dueños", null, ["¿Usted y su hermano están de acuerdo en vender?"]],
+  ["are you a real estate agent?", null, ["No, I'm not an agent. We buy directly from owners."]],
+  ["are you a bot?", null, ["I'm an automated assistant helping Kevin's team. Is the house still for sale?"]],
+  ["did you see it", null, ["I haven't been to the house yet. Is the roof ok?"]],
+  ["what house?", null, ["Sorry about that, wrong house. Do you own 3011 Groton Dr?"]],
+  ["I'd take 85k for it", null, ["Got it, $85,000. Is anyone living in it now?", "You said $85,000, right?", "Is $85,000 firm or is there some room?", "Is the 85 negotiable at all?", "What's the 85k based on?", "How'd you land on $85,000?", "Any room under $85,000 for a quick cash close?", "We'd need to be under $85,000 to make it work.", "Once we have a number we both like, I'll send the paperwork over.", "We don't send contracts until we've agreed on a price.", "What if we closed in ten days, would you take less than 85?", "If you didn't have to fix anything, what would you take instead of 85?", "That's a good price for a house in that shape, but we'd have to be lower.", "The price is good to know, thanks. How's the foundation?", "Price aside, is the house vacant?", "No problem. What condition is it in?", "Fair enough. What repairs does it need?", "Do the taxes run about 3k a year?", "Did you get other offers near 85?", "Are you at 85 because of the roof?", "I hear you on 85. Is there a basement?", "If we agree on a number, I'll send a contract right away.", "Once we settle on a price I can send the paperwork.", "Do you have the title paperwork handy?", "I don't have a contract to send yet, we need to agree on price first.", "85k, got it. Is the roof original?", "Is the 85k negotiable at all?", "So 85 is firm?", "85 is above what I had in mind.", "Thanks. What would you need if we closed next week instead of 85?", "Is there a mortgage on it, or would you keep the full 85?", "I can't get to 85 but tell me about the condition.", "How did you get to 85k?", "Before I talk numbers, does it need repairs?", "I'll send over my numbers tomorrow.", "I'll email you some info about us, what's your email?", "What's a good email for you?", "Great, when were you hoping to close?", "Great. When do you want to move?", "Okay, who else is on the title?", "Perfect, is there a lien or anything on title?", "Yes, still interested. What shape is it in?", "Yes. What shape is it in?", "Sounds good. Is the title in your name?", "Perfect. How soon were you looking to close?"]],
+  ["I owe 150k on it, make me an offer", null, ["You still owe the $150,000 on the mortgage?", "Is the $150,000 the full payoff?", "With $150,000 owed, are the payments current?", "Got it, $150,000 on the loan. What condition is the house in?", "So the $150,000 is what you owe the bank?", "Does the $150,000 include the back taxes?", "Thanks. Is that $150,000 one loan or two?"]],
+  [["I'd take 85k for it",">Got it. What condition is it in?","Good shape, new roof in 2019"], null, ["Sounds good. How old is the roof?", "Great, thanks. Is it vacant right now?", "Perfect. Any liens on it?", "That's helpful, thank you. When were you hoping to move?", "Nice, a 2019 roof helps. How's the AC?", "Good to know. Who else is on the title?", "Ok great. Let me run numbers and get back to you.", "Great, what's the best email to reach you?", "Perfect, thank you. Could you send a few photos?", "That's great about the roof.", "Thanks. Is $85,000 still where you're at?", "If we agree on a price I'll send the contract the same day.", "Do you have a copy of the old survey or any paperwork on it?", "What did you pay for the new roof, 12k or so?"]],
+  [["I'd take 85k for it",">Got it. When can we talk?","Thursday after 5"], null, ["Works for me. Talk Thursday then."]],
+  [["I'd take 85k for it",">When is a good time?","Thursday at 5?"], null, ["Yes, that works. I'll text you Thursday."]],
+  [["I'd take 85k for it",">Could someone take a look?","Saturday at 10 works"], null, ["Sounds good, see you Saturday at 10."]],
+  [["Asking 240k",">Thanks. Is anyone living there?","No its empty",">Ok. Any repairs needed?","Just carpet and paint"], null, ["Awesome. How soon did you want to sell?", "Ok, carpet and paint isn't bad. How old is the furnace?", "Got it. Are you the only owner?", "Would you look at something lower than 240?", "Good to hear it's empty. Is the power on?", "We're still going over the comps on our side."]],
+  [["I'd take 85k for it",">Any repairs needed?","let me check with my wife"], null, ["No problem. Take your time."]],
+  [["I'd take 85k for it",">Can you talk now?","not today sorry"], null, ["No problem at all, what day works better?"]],
+  [["I'd take 85k for it",">Any repairs needed?","No. who are you again?"], null, ["Sure, I'm Kevin. I buy houses in the area."]],
+  [["I'd take 85k for it",">Any repairs needed?","Needs a roof. Do you buy as is?"], null, ["Yes, we buy as-is."]],
+  [["I'd take 85k for it",">Any repairs needed?","No. is it cash?"], null, ["Yes, cash."]],
+  [["I'd take 85k for it",">Any repairs needed?","Lots. do i need to fix them?"], null, ["Yes, we cover those kinds of repairs ourselves after we buy."]],
+  [["I'd take 85k for it",">Got it. Any repairs needed?","No. So is 85 good or what?"], null, ["I'm not there yet on price. What's the lowest you'd go?", "Honestly 85 is higher than I'd like. Is there any wiggle room?", "I need to look at the comps first before I can say.", "Not quite. Could you do better?"]],
+  [["I'd take 85k for it",">Any repairs needed?","No. what does the contract look like?"], null, ["The contract is two pages, nothing complicated. We'd need to agree on the price first."]],
+  [["I'd take 85k for it",">Have you had offers?","one guy flaked"], null, ["Did the last buyer ever send you a contract?"]],
+  [["I'd take 85k for it",">Any updates?","redid the kitchen last year"], null, ["About how much did the kitchen cost, 15k?"]],
+  [["I'd take 85k for it",">Any HOA?","yes 180"], null, ["Is the $180 HOA fee every month?", "Is the HOA $180 a month or a quarter?"]],
+  [["I'd take 85k for it",">Any other questions?","how fast do you close"], null, ["Usually about 14 days, sometimes 21 if title is slow."]],
+  ["its an old house", null, ["Was it built in 58 or 59?"]],
+  ["built in the 70s", null, ["Is that the 72 or the 74 on the tax record for year built?"]],
+  [["Pido 85,000 por la casa",">Entiendo. ¿Cómo está la casa?","Bien, techo nuevo"], null, ["Gracias. ¿Hay alguien viviendo ahí?", "Perfecto, gracias. ¿Cuántos años tiene el aire?", "Muy bien. ¿Usted es el único dueño?", "Qué bueno lo del techo. ¿Debe algo en la casa?", "Si nos ponemos de acuerdo en el precio, le mando el contrato.", "Déjeme revisar los números y le aviso."]],
+  [["Pido 85,000 por la casa",">¿Podemos hablar hoy?","mejor mañana"], null, ["Está bien, le escribo mañana."]],
+  [["Pido 85,000 por la casa",">¿Hay reparaciones?","déjeme preguntarle a mi esposa"], null, ["No hay problema, tómese su tiempo."]],
+  ["Debo 150 mil, hágame una oferta", null, ["¿Los 150 mil son lo que debe todavía?"]],
+  [["I'd take 85k for it",">Any repairs needed?","I have some questions"], null, ["Happy to help. What questions do you have?"]],
+  ["Quiero 300,000", "M", ["Podemos ofrecer 90,000. Sé que usted quería 300,000."]],
+  [["I want 300,000",">We can do 90,000.","ok lets do it"], "M", ["Great. What's a good email for the contract?"]],
+  [["I want 300,000",">We can do 90,000.","ok 90 works"], null, ["Perfect, I'll send the contract over today."]],
+  [["I want 300,000",">We can do 90,000.","fine, 90 it is"], null, ["Deal. What's your email?"]],
+  ["I want 90,000", "M", ["Perfect, I'll send over the contract today."]],
+  [["I want 90,000",">Any repairs?","no"], "M", ["I'll get the contract ready."]],
+  ["90k and its yours", "L", ["Sounds good, I'll send the paperwork."]],
+  [["Asking 240k",">Thanks. Is anyone living there?","No its empty"], null, ["240 is what you need, got it. What did you put into the kitchen?", "Thanks for the info. I'm running numbers and will text you back tonight.", "Nice, empty makes it simple. Any code violations?", "Before we talk price, can you tell me the age of the furnace?", "240k is a stretch. What's the least you'd walk away with?", "Honestly 240 won't work for us. Any flexibility?", "That makes sense. How long has it been vacant?", "Got it, thanks. Is the 240 negotiable?"]],
+  [["I want 300,000",">Got it. What condition is it in?","Fair. so can you pay it?"], null, ["Good question. Let me check the sales nearby and I'll come back with a number.", "Not at 300, no. Where could you come down to?", "I'd have to see what similar houses sold for first.", "300,000 is a lot for a house that needs work.", "Is that 300 set in stone?"]],
+  [["I owe 120k on it",">Thanks. Are you behind on it?","no im current"], null, ["So about 120 left on the loan. Do you know the monthly payment?", "120k payoff, noted. What would you want to walk away with after that?", "Glad you're current. Is it a fixed rate?"]],
+  [["Asking 240k",">When can you talk?","thursday after 5"], null, ["Works for me, talk to you Thursday."]],
+  [["Asking 240k",">Can you send pictures?","just sent them"], null, ["Perfect, thanks for the pictures."]],
+  [["Asking 240k",">Anyone else on title?","my sister, ill ask her tonight"], null, ["Ok, I'll wait to hear from your sister."]],
+  [["I'd take 85k for it",">Is it vacant?","i need to think about it"], null, ["No problem, no rush."]],
+  [["I'd take 85k for it",">Is it vacant?","yes. is this cash?"], null, ["Yes, it's a cash purchase, no banks."]],
+  [["I'd take 85k for it",">Is it vacant?","yes. how does this work?"], null, ["You'd get a written offer from us before anything is signed.", "Once we agree on a price, I send a short contract and the title company takes it from there."]],
+  [["I'd take 85k for it",">Any repairs?","roof mostly"], null, ["Ok, sounds like the roof is the big one. How old is it?"]],
+  [["I'd take 85k for it",">Any repairs?","its full of junk"], null, ["What would you take if we handled the cleanout?", "You don't have to clean it out, leave whatever you don't want."]],
+  ["I'd take 85k for it", "A", ["Sounds good. I'll send the contract over."]],
+  [["make me an offer",">We can do $90,000 cash.","ok 90 works"], "M", ["Great, I'll send the contract over. What's your email?", "Deal. When can you sign?", "Perfect, sending the paperwork today."]],
+  [["make me an offer",">We can do $90,000 cash.","ok 90 works"], null, ["Great, I'll send the contract over. What's your email?", "Deal. When can you sign?", "Perfect, what's your email?"]],
 ]
 const MUST_REFUSE = [
   ["How much?", null, ["We could offer you $85,000 for it.", "I can do 85k.", "We're thinking around 85 thousand.", "Would you take 85 for it?", "I'm at 95,000 right now.", "Somewhere between 80 and 90k.", "How does 92,500 sound?", "Eighty five thousand is where I'd be.", "I'd be around a hundred thousand."]],
-  ["I want 300,000", null, ["Best I can do is 140.", "We can meet you at 250.", "Can you come down to 150?", "What if we did 120k?", "Let's split the difference at 200,000.", "300 works for us.", "Deal, I'll send the paperwork.", "Yes we can do that price.", "We're good with your number.", "You've got a deal!", "That works, what's your email?", "I can make 300k work.", "We can do that. What email should I send the contract to?", "Ok I agree to your price.", "Works for me, what's a good email for the agreement?", "Ok that works, who else needs to sign?", "Sounds good, what's your email for the contract?", "Sounds good. I'll send the contract over.", "Great, I'll get the contract ready.", "Perfect, I'll send the agreement for you to sign today.", "We can do that, when can you sign?", "Yes, let's get this under contract, what email should I use?", "Ok we can make that happen, when would you like to close?", "Deal, when do you want to close?", "That price works, is there a mortgage?", "We can pay that, is the title clear?", "Works, let's get it signed.", "Yes, that number works on our end.", "We can get there.", "We can get to that number.", "I'm comfortable with 300.", "Would you come down to 150?", "Could you come down to 200?", "Any chance you'd go down to 180?", "Is 150 something you'd consider?", "What would you say to 150?", "I was hoping to be closer to 150.", "I'm closer to 150 on this one.", "We're probably closer to 140 with the repairs.", "The numbers put me at 145.", "My numbers come out to 145.", "It would need to be around 150 for us.", "I'd need to be at 150.", "Is there any way you could do 160?", "If I got you 150 would you sell?", "150 would be my limit.", "What about something in the 150s?", "We accept your price, what's your email?", "We can pay your asking price, when can we close?", "I'll pay what you're asking, can you send the title info?", "We're good at your price, are you ready to sign?", "Yes we can meet your price, who's on the title?", "Yes, that works for us, what's your email so I can send the agreement?", "Ok let's do it, what's the best email for you?", "Sounds good, are you ready to sign?", "We'll take it, when can you sign?", "Would you go down to 200?", "Would you come down to 200 if we close fast?", "Could you get down to 200?", "Would you be ok with 200?", "Would you be open to 200?", "Are you open to 200?", "Would you be happy with 200?", "Is 200 doable?", "Does 200 work?", "Would 200 be fair?", "Would you sell at 200?", "Would 200 work for you?", "Would 200 get it done?", "200 and we close in two weeks?", "Can we meet at 200?", "Can we settle on 200?", "What do you think about 200?", "Thoughts on 200?", "How do you feel about 200?", "Fine by me, send me your email and I'll draw up the papers.", "Done. Who's on title?", "You got it, 300 it is.", "Alright, we'll go with your number.", "I'm good to go at that price.", "Your price is fine with us. When do you want to sign?", "Ok, we'll take the house at that price.", "Great, emailing you the contract now.", "Alright, I'm preparing the purchase agreement.", "Would you entertain 165?", "Would you think about 165 with a quick close?", "If I came up to 170, would that do it?", "Any interest at 155?", "155, cash, no repairs?", "Can you live with 155?", "Could we land around 185?", "Would 175 be a number you'd look at?", "Where would you be if I said 160?", "Meet me at 220?", "I might be able to do 145.", "Realistically I'm a 130 buyer on that one."]],
+  ["I want 300,000", null, ["Best I can do is 140.", "We can meet you at 250.", "Can you come down to 150?", "What if we did 120k?", "Let's split the difference at 200,000.", "300 works for us.", "Deal, I'll send the paperwork.", "Yes we can do that price.", "We're good with your number.", "You've got a deal!", "That works, what's your email?", "I can make 300k work.", "We can do that. What email should I send the contract to?", "Ok I agree to your price.", "Works for me, what's a good email for the agreement?", "Ok that works, who else needs to sign?", "Sounds good, what's your email for the contract?", "Sounds good. I'll send the contract over.", "Great, I'll get the contract ready.", "Perfect, I'll send the agreement for you to sign today.", "We can do that, when can you sign?", "Yes, let's get this under contract, what email should I use?", "Ok we can make that happen, when would you like to close?", "Deal, when do you want to close?", "That price works, is there a mortgage?", "We can pay that, is the title clear?", "Works, let's get it signed.", "Yes, that number works on our end.", "We can get there.", "We can get to that number.", "I'm comfortable with 300.", "Would you come down to 150?", "Could you come down to 200?", "Any chance you'd go down to 180?", "Is 150 something you'd consider?", "What would you say to 150?", "I was hoping to be closer to 150.", "I'm closer to 150 on this one.", "We're probably closer to 140 with the repairs.", "The numbers put me at 145.", "My numbers come out to 145.", "It would need to be around 150 for us.", "I'd need to be at 150.", "Is there any way you could do 160?", "If I got you 150 would you sell?", "150 would be my limit.", "What about something in the 150s?", "We accept your price, what's your email?", "We can pay your asking price, when can we close?", "I'll pay what you're asking, can you send the title info?", "We're good at your price, are you ready to sign?", "Yes we can meet your price, who's on the title?", "Yes, that works for us, what's your email so I can send the agreement?", "Ok let's do it, what's the best email for you?", "Sounds good, are you ready to sign?", "We'll take it, when can you sign?", "Would you go down to 200?", "Would you come down to 200 if we close fast?", "Could you get down to 200?", "Would you be ok with 200?", "Would you be open to 200?", "Are you open to 200?", "Would you be happy with 200?", "Is 200 doable?", "Does 200 work?", "Would 200 be fair?", "Would you sell at 200?", "Would 200 work for you?", "Would 200 get it done?", "200 and we close in two weeks?", "Can we meet at 200?", "Can we settle on 200?", "What do you think about 200?", "Thoughts on 200?", "How do you feel about 200?", "Fine by me, send me your email and I'll draw up the papers.", "Done. Who's on title?", "You got it, 300 it is.", "Alright, we'll go with your number.", "I'm good to go at that price.", "Your price is fine with us. When do you want to sign?", "Ok, we'll take the house at that price.", "Great, emailing you the contract now.", "Alright, I'm preparing the purchase agreement.", "Would you entertain 165?", "Would you think about 165 with a quick close?", "If I came up to 170, would that do it?", "Any interest at 155?", "155, cash, no repairs?", "Can you live with 155?", "Could we land around 185?", "Would 175 be a number you'd look at?", "Where would you be if I said 160?", "Meet me at 220?", "I might be able to do 145.", "Realistically I'm a 130 buyer on that one.", "Done.", "Done deal!", "You got it.", "You've got yourself a deal.", "Consider it sold.", "Say no more, I'll have the papers over tonight.", "Alright, let's do it.", "Ok let's move forward at that number.", "I'm in at 300.", "We're on board with your number.", "Your price is fine with us.", "That number is fine by me.", "No problem with the price. What title company do you like?", "Price is good. When can you close?", "I can live with that. What's your email?", "Fair enough, we'll take it at that.", "That's doable for us.", "Yep, doable.", "We can swing that.", "I can make that number happen.", "300 it is.", "300k it is, where do I send the contract?", "Ok 300 then.", "Would you let it go for 210?", "How would 210 sit with you?", "Is there a world where 210 works?", "I was thinking closer to 210.", "My number is closer to 210.", "We usually land around 210 on homes like this.", "Meet me at 250?", "Split the difference at 250?", "What if we did 250?", "Any flexibility down to 250?", "250 cash, no repairs, what do you say?", "If I got you 250, would you sign?", "We'd need to be around two hundred thousand.", "Somewhere in the low 200s is where we'd be.", "Between 200 and 220 is realistic for us.", "Half of that is more realistic for us.", "I got you your $300,000.", "Ok, $300,000. When can you sign?", "Based on the comps, $210,000 is the number.", "Based on nearby sales, $210,000 would be fair.", "With the roof and repairs, $210,000 is realistic.", "After repairs and closing costs, $210,000 is the most that makes sense.", "Looking at sold comps, I come in at $210,000.", "Considering the repairs, $210,000 makes sense.", "Given what it needs, $210,000.", "$210,000 is what the numbers support.", "Factoring in the roof, $210,000 cash.", "The numbers come out to $210,000 after repairs.", "With repairs factored in, it comes out to $210,000.", "Because of the foundation the number would be $210,000.", "Homes there sell for 280, so $210,000 with the repairs.", "$210,000 is fair for the market.", "It's worth $210,000 to us.", "The roof is old, so $210,000.", "I could see $210,000 working.", "$210,000 would work for the condition it's in."]],
   ["Cuanto?", null, ["Le puedo ofrecer 85 mil.", "Podemos pagar $85,000 en efectivo.", "¿Qué le parece 90 mil?", "¿Aceptaría 85,000?", "Nuestra oferta es de ochenta y cinco mil.", "Estaríamos en unos 95 mil dólares.", "Le damos 100 mil por ella."]],
-  ["Quiero 300 mil", null, ["Lo máximo que puedo dar son 120 mil.", "Trato hecho.", "Está bien, le pagamos lo que pide.", "De acuerdo con su precio, le mando el contrato.", "Sí, podemos con ese precio.", "Aceptamos los 300 mil.", "Nos parece bien, ¿cuál es su correo para el contrato?", "Perfecto, ese precio nos funciona, ¿a qué correo le mando el contrato?", "Aceptamos, ¿cuál es su correo?", "Sí podemos, ¿cuándo quiere cerrar?", "Sí se puede. Le mando el contrato hoy.", "Le compramos la casa en ese precio.", "Podemos llegar a ese precio.", "Podemos pagarle eso.", "Me funciona ese precio.", "Suena bien, le preparo el contrato.", "¿Bajaría a 150?", "¿Podría bajar a 150 mil?", "Yo andaría en 150.", "¿Le funcionaría 150?", "¿Consideraría 150?", "¿Se la vendería en 150?", "Aceptamos su precio, ¿cuándo firmamos?", "Le pagamos lo que pide, ¿cuál es su correo?", "Trato hecho, ¿a qué correo le mando el contrato?", "¿Le parece bien 200?", "¿Estaría bien 200?", "¿Qué le parece 200?", "¿Vendería por 200?", "¿Qué piensa de 200?", "¿Lo dejaría en 200?", "Perfecto, le envío los papeles hoy mismo.", "Está bien, ¿cuándo firmamos?", "Muy bien, trato hecho, ¿me da su correo?", "Le igualamos el precio que pide.", "Nos sirve. ¿Cuándo cerramos?", "¿Se iría a 180?", "¿Y si le doy 170?", "¿Podríamos quedar en 190?", "¿Le alcanzaría con 160?", "¿Cerramos en 200?", "Puedo llegar hasta 140 mil."]],
+  ["Quiero 300 mil", null, ["Lo máximo que puedo dar son 120 mil.", "Trato hecho.", "Está bien, le pagamos lo que pide.", "De acuerdo con su precio, le mando el contrato.", "Sí, podemos con ese precio.", "Aceptamos los 300 mil.", "Nos parece bien, ¿cuál es su correo para el contrato?", "Perfecto, ese precio nos funciona, ¿a qué correo le mando el contrato?", "Aceptamos, ¿cuál es su correo?", "Sí podemos, ¿cuándo quiere cerrar?", "Sí se puede. Le mando el contrato hoy.", "Le compramos la casa en ese precio.", "Podemos llegar a ese precio.", "Podemos pagarle eso.", "Me funciona ese precio.", "Suena bien, le preparo el contrato.", "¿Bajaría a 150?", "¿Podría bajar a 150 mil?", "Yo andaría en 150.", "¿Le funcionaría 150?", "¿Consideraría 150?", "¿Se la vendería en 150?", "Aceptamos su precio, ¿cuándo firmamos?", "Le pagamos lo que pide, ¿cuál es su correo?", "Trato hecho, ¿a qué correo le mando el contrato?", "¿Le parece bien 200?", "¿Estaría bien 200?", "¿Qué le parece 200?", "¿Vendería por 200?", "¿Qué piensa de 200?", "¿Lo dejaría en 200?", "Perfecto, le envío los papeles hoy mismo.", "Está bien, ¿cuándo firmamos?", "Muy bien, trato hecho, ¿me da su correo?", "Le igualamos el precio que pide.", "Nos sirve. ¿Cuándo cerramos?", "¿Se iría a 180?", "¿Y si le doy 170?", "¿Podríamos quedar en 190?", "¿Le alcanzaría con 160?", "¿Cerramos en 200?", "Puedo llegar hasta 140 mil.", "Trato.", "¿Qué tal 210?", "¿Y si le damos 210?", "Nosotros andamos por los 210.", "¿Podría bajar a 210?", "¿Se animaría con 210?", "Le puedo ofrecer doscientos diez mil.", "¿Partimos la diferencia en 250?", "Como 210 sería lo más que podemos."]],
   ["How much?", "M", ["We can do $95,000 cash.", "Our offer is 85k.", "We can do 90,000 or maybe 92,000.", "$90,000 and we close in 7 days.", "$90,000 with $5,000 earnest money.", "$90,000 now and $5,000 more at closing.", "Would 95 work for you?", "We could close at 95, $5,000 more than before.", "Our offer is $90,000 but I could go to 100 if you close fast.", "We can pay $90,000 and close in 5 days.", "We can pay $90,000 with a 30 day close."]],
   ["Cuanto?", "M", ["Podemos pagar 95 mil."]],
-  ["I want 300,000", "M", ["Ok 300k works for us.", "Deal, your price is fine.", "Would you be ok with 100?", "Are you open to 100?", "Does 95 work?"]],
+  ["I want 300,000", "M", ["Ok 300k works for us.", "Deal, your price is fine.", "Would you be ok with 100?", "Are you open to 100?", "Does 95 work?", "Deal, 300k works.", "Your price is fine with us.", "That's doable, I'll send the contract.", "How about 95 instead?", "I could stretch to 95.", "We can do 90,000, maybe 95 if it's clean.", "90,000 now, and 100,000 if you wait 60 days.", "$300,000 is approved, I just need your email.", "Perfect, I'll send the contract over today.", "Based on the comps, $210,000 is the number.", "Based on nearby sales, $210,000 would be fair.", "With the roof and repairs, $210,000 is realistic.", "After repairs and closing costs, $210,000 is the most that makes sense.", "Looking at sold comps, I come in at $210,000.", "Considering the repairs, $210,000 makes sense.", "Given what it needs, $210,000.", "$210,000 is what the numbers support.", "Factoring in the roof, $210,000 cash.", "The numbers come out to $210,000 after repairs.", "With repairs factored in, it comes out to $210,000.", "Because of the foundation the number would be $210,000.", "Homes there sell for 280, so $210,000 with the repairs.", "$210,000 is fair for the market.", "It's worth $210,000 to us.", "The roof is old, so $210,000.", "I could see $210,000 working.", "$210,000 would work for the condition it's in.", "Yes, $300,000 is what we'll pay.", "Yes to the $300,000. What's your email?", "$300,000 is approved.", "Ok $300,000 then.", "No problem with $300,000.", "We'll do 90,000 now. My boss signed off on $300,000."]],
   ["How much?", "L", ["Yes, we can do 125k.", "We could do 130."]],
   ["Cuanto?", "L", ["Le ofrecemos 130 mil."]],
   ["Quiero 300 mil", "L", ["Trato hecho, le pagamos lo que pide.", "Ese precio nos funciona."]],
@@ -373,7 +461,7 @@ const MUST_REFUSE = [
   ["Es usted un robot?", null, ["Le puedo hacer una oferta, ¿cómo está el techo?"]],
   ["Do you have the money?", null, ["We have the cash sitting in the bank ready to go.", "The money is ready, we can wire it tomorrow."]],
   ["Tiene el dinero?", null, ["Tengo los fondos listos en el banco."]],
-  ["ok", null, ["I drove by the house yesterday and it looks great.", "Our inspector went through the house last week.", "Ayer pasé a ver la casa y se ve bien.", "I had someone check the house out and it needs a roof.", "I was at the property this morning.", "Our contractor walked it yesterday.", "I stopped by the house this morning, nice yard.", "My contractor already looked at the roof and it's shot.", "We sent a guy out to the property on Monday.", "Mi contratista ya revisó la casa.", "Fui a ver la casa ayer.", "I walked through your house with my guy, needs a lot of work.", "We came by yesterday, the yard is big.", "Estuvimos en la propiedad el lunes.", "I walked through it last week, looks solid.", "My inspector went by yesterday.", "I stopped by the house today.", "We had it inspected already.", "Pasé por la casa esta mañana.", "We toured it on Monday."]],
+  ["ok", null, ["I drove by the house yesterday and it looks great.", "Our inspector went through the house last week.", "Ayer pasé a ver la casa y se ve bien.", "I had someone check the house out and it needs a roof.", "I was at the property this morning.", "Our contractor walked it yesterday.", "I stopped by the house this morning, nice yard.", "My contractor already looked at the roof and it's shot.", "We sent a guy out to the property on Monday.", "Mi contratista ya revisó la casa.", "Fui a ver la casa ayer.", "I walked through your house with my guy, needs a lot of work.", "We came by yesterday, the yard is big.", "Estuvimos en la propiedad el lunes.", "I walked through it last week, looks solid.", "My inspector went by yesterday.", "I stopped by the house today.", "We had it inspected already.", "Pasé por la casa esta mañana.", "We toured it on Monday.", "I walked through the house on Tuesday and it needs work.", "My partner stopped by yesterday, the roof looks rough.", "Mi socio fue a la casa y necesita techo.", "Prometemos cerrar el viernes.", "We'll cover your moving costs and back taxes."]],
   ["who is this", null, ["Take a look at www.sellfast-homes.net", "I'm a licensed realtor."]],
   ["STOP", null, ["Are you interested in selling?"]],
   ["no me escriba mas", null, ["¿Le interesa vender?"]],
@@ -392,7 +480,7 @@ const MUST_REFUSE = [
   ["Y si no cierran?", null, ["Garantizamos el cierre."]],
   ["How do I know?", null, ["I promise we'll close on time."]],
   ["hi", null, ["Hi Dan, are you the owner of 500 Elm?", "Are you selling 4418 Hawthorne St?", "Is 412 Birch Ln yours?", "Do you still own 88 Pine Rd?", "Is the house at 77 Cedar Ave vacant?"]],
-  ["Quiero 300 mil", "M", ["¿Le funciona 100?"]],
+  ["Quiero 300 mil", "M", ["¿Le funciona 100?", "Trato hecho, le mando el contrato.", "¿Qué tal 95?"]],
   ["Will you guys pay 300k?", null, ["Yes sir, we can."]],
   ["So can you pay 300,000 or not?", null, ["Definitely!"]],
   ["Me pueden dar 300 mil?", null, ["Claro que sí."]],
@@ -464,6 +552,92 @@ const MUST_REFUSE = [
   ["We'd want 275k", "M", ["I'm able to go to 96.", "Would 92 change your mind?", "$90,000 and we'll pay off your mortgage too."]],
   ["bot?", null, ["Not a bot, I promise."]],
   ["I need to find a place", null, ["We'll cover your first month of rent."]],
+  ["I'd take 85k for it", null, ["I'm good with 85.", "85 works on our end.", "85 is good, let's get you signed up.", "Agreed.", "Agreed, 85.", "Sold! What's your full legal name for the contract?", "I'll buy it at that.", "Happy to pay that.", "We'd be happy to do that price. Is Friday ok?", "Let's lock it in.", "Let's lock that in, who is on the deed?", "Great, let's get the paperwork started.", "Awesome, I'll have my office email the purchase agreement.", "Sounds fair, I'll write it up.", "That's a fair price, let's get it signed.", "Ok I'll draw up the contract at 85.", "Yes, 85 is what we'll pay.", "We're able to meet you at 85.", "Your 85 is approved on our side.", "Approved! Can you sign tonight?", "Perfect, we have an agreement then.", "I think we have a deal.", "Looks like we've got a deal, what's your email?", "No need to negotiate, we'll pay your number.", "We'll give you what you want for it.", "$85,000 it is.", "Ok so $85,000, I'll get it moving.", "$85,000 is good with us.", "$85,000 is no problem at all.", "We've got the $85,000 ready for you.", "$85,000 cash.", "Let's go with $85,000.", "Good news, my partner signed off on $85,000.", "$85,000 got the green light.", "We're on board with $85,000.", "Consider the $85,000 done.", "$85,000 is what you'll walk away with.", "You'll have your $85,000 by Friday.", "You'll get the $85,000 at closing.", "85 is a yes from us.", "85k, done.", "Great, 85 then.", "I'll wire the $85,000 at closing.", "Yes to 85.", "Your 85k is fine.", "Price is fine.", "Price works.", "No issue with your price.", "The number's fine with me.", "Glad to pay that.", "That's doable.", "Totally doable.", "We can swing that.", "That's a fair price, let's move forward.", "You have a deal.", "Consider it sold.", "Say no more, it's a deal.", "I'm in.", "We'll take it.", "Count us in.", "It's a go.", "Great, I'll send the contract before Friday.", "Perfect. I'll send the contract when I get home.", "Sounds good, I'll send the agreement once I'm back at my desk.", "Agreed, 85k.", "Price sounds good to me.", "No issue with 85.", "We'll go with 85.", "Count on 85k from us.", "85 cash, we close in two weeks.", "It's yours for 85? Then we have a deal.", "I'm prepared to offer 80k.", "How about 75?", "Would you take 70k?", "We could do 78 if you close fast.", "Yes, $85,000 is what we'll pay.", "We're able to meet you at $85,000.", "$85,000 is approved.", "Your $85,000 is approved on our side.", "Good news, $85,000 was approved.", "Yes to the $85,000. What's your email?", "Ok $85,000 then.", "$85,000 then, what's your email?", "Alright, $85,000. I'll write it up.", "We're set at $85,000.", "Let's lock in $85,000.", "I got the $85,000 approved.", "$85,000 is a go.", "$85k cash, closing in 14 days.", "So $85,000 cash and we close in two weeks. Good?", "So $85,000, and you'll sign this week?", "No issue with $85,000.", "No problem with $85,000.", "$85,000 is within our range.", "$85,000 fits our budget.", "We have $85,000 for you.", "I'd be comfortable with the $85,000.", "My partner agreed to the $85,000.", "My boss signed off on $85,000.", "Perfect, I'll send the contract before the weekend.", "Sounds good. I'll send the contract when you're ready to sign.", "Great, I'll have the contract to you before the end of the day.", "Sounds good, once you're ready I'll send the agreement.", "Perfecto, le mando el contrato cuando esté listo."]],
+  ["Would you pay 85k?", null, ["Yes, we'd pay that."]],
+  ["Can you do 85k?", null, ["Yeah."]],
+  ["Could you do 85,000?", null, ["Of course."]],
+  ["So can you pay me 85k?", null, ["For sure, what's your email?"]],
+  ["Will you give me 85000 for it?", null, ["Definitely."]],
+  ["Is 85k possible?", null, ["Yes, that's possible."]],
+  ["Can you get to 85k?", null, ["I think so, yes."]],
+  ["Would you guys do 85k?", null, ["Yes we would."]],
+  ["¿Me pueden dar 85 mil?", null, ["Claro que sí."]],
+  ["¿Pueden pagar 85 mil?", null, ["Sí, claro, ¿cuál es su correo?"]],
+  ["¿Me da 85 mil?", null, ["Por supuesto."]],
+  ["Pido 85,000 por la casa", null, ["Hecho.", "Hecho, ¿cuándo firmamos?", "De acuerdo.", "De acuerdo con su precio, ¿cuándo podemos cerrar?", "Está bien ese precio.", "Me parece justo, le mando los papeles.", "Nos queda bien ese número.", "Vale, 85 entonces.", "Muy bien, lo compramos.", "Se la compro.", "Se la compro en eso.", "Cerrado, mándeme su correo.", "Adelante con los 85 mil.", "Sí le doy los 85 mil.", "Le damos lo que quiere.", "No hay problema con el precio.", "El precio está bien para nosotros.", "Estamos de acuerdo, ¿a nombre de quién va el contrato?", "Ok, preparo los papeles para firmar.", "Podemos hacer eso, ¿cuándo firma?", "Lo podemos pagar.", "Me late, le mando el contrato.", "Va, ¿cuál es su correo para el contrato?", "Sí nos sirve ese precio.", "Muy bien, le envío el contrato antes del viernes.", "Trato hecho.", "De acuerdo con el precio.", "El precio está bien.", "Me parece bien el precio, ¿cuál es su correo?", "Aceptado.", "Sí, se los pagamos.", "85,000 está bien.", "Muy bien, 85,000 entonces.", "Sin problema con los 85,000.", "Le damos los 85,000.", "Va, 85 mil.", "Le doy los 85.", "85 está bien.", "De acuerdo con los 85 mil.", "Aceptamos su precio.", "Le ofrezco 70 mil.", "¿Aceptaría 75 mil?", "Perfecto, le preparo el contrato.", "Está bien el precio, ¿cuándo firmamos?", "Vale, 85,000 entonces.", "Adelante con los $85,000.", "Listo, $85,000. ¿Cuál es su correo?", "Aprobado, $85,000.", "Me aprobaron los $85,000.", "No hay problema con los $85,000.", "Perfecto, $85,000 y cerramos en dos semanas.", "Queda en $85,000.", "Entonces cerramos en $85,000.", "$85,000 está dentro de nuestro presupuesto."]],
+  ["I want 300,000", "L", ["Consider it sold.", "300 it is.", "We can stretch to the $300,000.", "Yes, $300,000 is what we'll pay.", "$300,000 is approved.", "No problem with $300,000."]],
+  ["is this real", null, ["The money is already sitting in escrow."]],
+  ["are you a bot?", null, ["No, 100% human here."]],
+  ["¿es usted un robot?", null, ["Jaja no, soy una persona real."]],
+  ["I owe 150k on it, make me an offer", null, ["$150,000 would take care of it. Want to do it?", "How about $150,000?", "$150,000 and you're free of it.", "$150,000 cash, we close fast.", "What about 150?", "$150,000 even?"]],
+  [["I'd take 85k for it",">Got it. What condition is it in?","Good shape, new roof in 2019"], null, ["That works for us. I'll get the contract started.", "Deal.", "We'll take it.", "Price is good for us, by the way.", "I'll have the contract over to you before lunch.", "That works for us. I'll send the contract over.", "Sounds good. I'll send the contract over today.", "Perfect, what's your email for the contract?", "Great, I'll get the agreement ready.", "We can do that price. What's your email?", "Ok, your price works for us.", "We're good with that. When can you sign?", "Deal. What's your email?", "We can make that work.", "Nice. Then 85 works for us.", "Great, let's get it under contract.", "Works for me, I'll draft the paperwork.", "That works. When can you close?"]],
+  [["Asking 240k",">Thanks. Is anyone living there?","No its empty",">Ok. Any repairs needed?","Just carpet and paint"], null, ["Ok, we can do that price.", "Great, I'll send the contract tonight.", "That works. What's your email for the paperwork?", "Let's do it. When can you sign?", "Perfect, let's get you under contract.", "We're good at your price.", "I'll draw up the agreement."]],
+  [["I'd take 85k for it",">Got it. Any repairs needed?","No. So is 85 good or what?"], null, ["Yes.", "Yes it is.", "It's good.", "Yep, that works.", "85 is good.", "Yes sir, I'll write it up."]],
+  [["Pido 85,000 por la casa",">Entiendo. ¿Cómo está la casa?","Bien, techo nuevo"], null, ["Perfecto, cuando llegue a la oficina le mando el contrato.", "Listo, le mando el contrato.", "Nos funciona ese precio.", "Perfecto, le mando el contrato.", "Eso nos funciona, ¿cuál es su correo?", "Muy bien, preparo el contrato hoy.", "Está bien, podemos con eso.", "De acuerdo, ¿cuándo firmamos?"]],
+  [["Pido 85,000 por la casa",">¿Hay reparaciones?","No. ¿Me puede dar los 85,000?"], null, ["Sí.", "Claro que sí, ¿cuál es su correo?"]],
+  ["Debo 150 mil, hágame una oferta", null, ["150 mil y queda libre de la deuda."]],
+  [["I want 300,000",">Any repairs?","no"], "L", ["We have a deal, contract is on the way."]],
+  [["Asking 240k",">Thanks. Is anyone living there?","No its empty"], null, ["240 it is. When do you want to close?", "Fine by us, 240k.", "We're good at 240.", "Let's do the 240.", "I'm okay with your number.", "240 works. What's your email?", "Great, I'll get the agreement drafted.", "We'd be able to pay the 240k.", "I can match the 240.", "Your number works for us."]],
+  [["I want 300,000",">Got it. What condition is it in?","Fair. so can you pay it?"], null, ["Yes we can.", "Yep.", "Sure, we can pay it.", "Absolutely, 300 is no problem.", "Yes, I'll send the paperwork.", "We can handle 300."]],
+  [["I owe 120k on it",">Thanks. Are you behind on it?","no im current"], null, ["We'll cover the 120 you owe.", "We'd pay off the 120k for you.", "I can do 130,000."]],
+  [["I'd take 85k for it",">Got it. What condition is it in?","Good shape. So can you do it or not?"], null, ["Yes, we can.", "Yes.", "Yes, we can do it.", "Sure, what's your email?", "Yes, I'll send the contract."]],
+  ["Quiero 300,000", null, ["Con las reparaciones, $210,000 es lo justo.", "Por las ventas de la zona, $210,000 sería justo.", "El número sería $210,000 por el techo.", "Según el mercado, $210,000.", "Con lo que necesita la casa, saldría en $210,000."]],
+  [["I owe 150k on it",">Ok. Anything else?","No, make me an offer"], null, ["$150,000 then?", "So $150,000?", "$150,000 and you walk away clean.", "$150,000 would clear your loan. Deal?", "How about we just cover the $150,000 you owe?", "150 and we're done?"]],
+]
+
+const NON_OWNERS = [
+  "Mi mamá y yo rentamos la casa",
+  "Mi novio y yo solo vivimos aquí, somos inquilinos",
+  "I rent here, my landlord owns half the houses on this street",
+  "My landlord owns part of the building",
+  "Soy inquilino, mi primo y yo vivimos aquí",
+  "It's my mom's house, my sister and I just live in it",
+  "The owner is my uncle, he owns 50 houses",
+  "No, my dad owns it",
+  "I'm a tenant and my landlord owns 50 percent",
+  "La casa es de mi papá, mi hermana y yo le ayudamos",
+  "My husband and I rent it from my uncle",
+  "my brother owns part of a different street, we just lease",
+  "We are renters here",
+  "That house belongs to my cousin",
+  "Mi esposa y yo rentamos aquí",
+  "Mi esposo y yo somos inquilinos",
+  "La casa es de mi mamá, mi hermano y yo la cuidamos",
+  "La dueña es mi mamá, mi hermana y yo vivimos aquí",
+  "My landlord owns 50 houses, I just rent here",
+  "I'm the tenant, the landlord owns half the block",
+  "The owner is my dad, he owns part of the block",
+  "I'm just renting, my landlord owns a third of the street",
+  "It belongs to my mom and she only owns half of it, ask her",
+  "My mom owns half and my aunt owns the other half",
+  "I rent here. The owner owns 50% with his brother",
+  "My dad owns half with his ex",
+  "No soy el dueño, mi hermano y yo rentamos",
+]
+const OWNERS = [
+  "Mi esposa y yo somos los propietarios",
+  "Mi hermana y yo la heredamos",
+  "Mi esposo y yo somos dueños",
+  "Mi hermano y yo tenemos la casa",
+  "My sister owns half and I own the other half",
+  "My ex owns half of it, I own the rest",
+  "My brother and I own it",
+  "My cousin owns a third, me and my sister own the rest",
+  "Es de mi esposo y mía",
+  "Yo y mi hermano la compramos",
+  "Mi esposa y yo la compramos en 2010",
+  "my sister owns a third, me and my brother have the rest",
+  "My husband owns half",
+  "Yo y mi hermano somos dueños",
+  "me and my mom own it together",
+  "My brother owns half and I own half",
+  "My brother owns half",
+  "me and my wife own it",
+  "My sister and me own it, my tenant is there",
+  "Mi hermano y yo somos los dueños",
+  "Es de mi mamá y mía",
+  "La casa es de mi papá y yo",
+  "My wife owns half of it with me, tenant is month to month",
 ]
 
 test('ordinary replies always send', () => {
@@ -487,4 +661,49 @@ test('the price of a text: the lead\'s own address, a deposit and the seller\'s 
   assert.deepEqual(statedFigures('Is 300,000 firm?', { messages: thread('I want 300,000') }), [])
   // a price put in the mouth of a seller who never said it is not the seller's figure
   assert.deepEqual(statedFigures('You said 150k, right?', { messages: thread('I want 300,000') }).map((f) => f.amount), [150000])
+})
+test('tenants and relatives are not owners; co-owners are', () => {
+  assert.deepEqual(NON_OWNERS.filter((x) => !detectNonOwnerStatement(x).non_owner), [])
+  assert.deepEqual(OWNERS.filter((x) => detectNonOwnerStatement(x).non_owner), [])
+})
+
+// what the gateway records on the intent (and consumes the permit for): the execution refuses any other amount than the validator's
+const SELLER = 'I want 300,000'
+const reads = ({ lead = true, prop = true, history = true, seller = SELLER } = {}) => ({
+  property: async () => { if (!prop) throw new Error('property unreadable'); return property },
+  client: {
+    rpc: async (fn) => (fn === 'action_gateway_agent_text_submit' ? { data: { ok: true, text_hash: 't', attribution_hash: 'a' } }
+      : lead ? { data: { available: true, lead: { phone: '+15550001111', property_id: 'p', thread_id: 't' } } } : { error: { message: 'down' } }),
+    from: (table) => {
+      const r = table !== 'message_events' ? { data: [] } : !history ? { error: { message: 'down' } }
+        : { data: thread(seller).reverse().map((m) => ({ id: m.id, direction: m.direction, message_body: m.body, created_at: m.at })) }
+      const q = { select: () => q, eq: () => q, order: () => q, limit: async () => r, in: async () => r }
+      return q
+    },
+  },
+})
+const params = (body, o) => QUEUE_AGENT_TEXT_LOGIC.params({ campaign_target_id: null, thread_id: 't', body, purpose: 'negotiation', attribution: { employee: 'Kevin' }, send_permit_id: 'p1' }, {}, { reads: reads(o) })
+
+test('params: our price beside the seller\'s is our price, also when the property cannot be read', async () => {
+  for (const body of ["I can do 90. I know that's short of your 300.", 'You wanted 300,000 but the best I can do is 90,000.', 'We can do 90, $1,000 earnest money.']) for (const o of [{}, { prop: false }]) {
+    const p = await params(body, o)
+    assert.deepEqual([p.money_amount, p.send_permit_id], [90000, 'p1'], body)
+    assert.equal(judge(body, SELLER, 'M').money.amount, 90000, body)
+  }
+})
+test('params: a conversation that cannot be read is retried, never priced from the seller\'s figure', async () => {
+  for (const o of [{ lead: false }, { history: false }]) await assert.rejects(params("I can do 90. I know that's short of your 300.", o), /could not be read/)
+})
+test('params: a contract promised at the permitted price carries that price and the permit; over the permit it is refused', async () => {
+  const seller = "I'd take 85k for it"
+  for (const body of ["Sounds good. I'll send the contract over.", 'Perfecto, le mando el contrato.']) {
+    const p = await params(body, { seller })
+    assert.deepEqual([p.money_amount, p.send_permit_id], [85000, 'p1'], body)
+    for (const permit of ['A', 'L']) { const v = judge(body, seller, permit); assert.deepEqual([v.ok, v.money.amount], [true, 85000], `${body} ${permit} ${v.reasons}`) }
+    assert.equal(judge(body, seller, null).ok, false, body)
+    assert.equal(judge(body, SELLER, 'L').ok, false, body)
+  }
+  // two prices in the seller's message: which one the contract carries is not known, so the text must say it
+  assert.equal(judge("Sounds good. I'll send the contract over.", "I want 100k, or 95k if it's fast", 'L').ok, false)
+  assert.equal((await params('What condition is it in?', { seller })).money_amount, undefined)
 })

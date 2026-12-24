@@ -12,11 +12,11 @@ const norm = (v) => String(v ?? '').replace(/\b(?:dont|cant|wont|doesnt|isnt|did
 const sentencesOf = (t) => t.split(/(?<=[.?!])\s+|(?<=[!?])(?=\p{L}|¿)/u).filter(Boolean)
 const isQuestion = (s) => /\?\W*$/.test(s)
 // a clause ends at punctuation (never inside 120,000), at "but", and where a new subject starts ("and we…", "y le…")
-const CLAUSE_SPLIT_RE = /[;:]+|,(?![0-9]{3})|\s-\s|\b(?:but|however|though|although|because|so)\b|(?<![\p{L}])(?:pero|aunque|porque)(?![\p{L}])|\b(?:and|then)\b(?=\s+(?:i|we)\b)|\by\b(?=\s+(?:le|les|lo|la|se)\b)/iu
+const CLAUSE_SPLIT_RE = /[;:]+|,(?![0-9]{3})|\s-\s|\b(?:but|however|though|although|because|(?<!\b(?:or|think|believe|hope|guess|say)\s)so)\b|(?<![\p{L}])(?:pero|aunque|porque)(?![\p{L}])|\b(?:and|then)\b(?=\s+(?:i|we)\b)|\by\b(?=\s+(?:le|les|lo|la|se)\b)/iu
 const clausesOf = (s) => s.split(CLAUSE_SPLIT_RE).map((c) => String(c || '').trim()).filter(Boolean)
 
 // ── declining and unsure ─────────────────────────────────────────────────────────────────────────────────────────────
-const NOT_A_NEGATION_RE = /¿\s*(?:y\s+)?no\s+(?=\p{L}+)|\b(?:why\s+(?:don't|can't|couldn't)|(?:^|(?<=[,.;]\s*))(?:can|could|would|wo|wouldn|couldn|should|shouldn)n?'t)\s+(?=(?:i|we|you|that|it)\b)|\b(?:no|not\s+an?)\s+(?:problem|worries|issue|doubt)\b|\b(?:isn'?t|won'?t\s+be)\s+an?\s+(?:problem|issue)\b|\bwhy\s+not\b|\bcan'?t\s+wait\b|\bnot\s+only\b|\bsin\s+(?:duda|problema)s?\b/giu
+const NOT_A_NEGATION_RE = /¿\s*(?:y\s+)?no\s+(?=\p{L}+)|\b(?:why\s+(?:don't|can't|couldn't)|(?:^|(?<=[,.;]\s*))(?:can|could|would|wo|wouldn|couldn|should|shouldn)n?'t)\s+(?=(?:i|we|you|that|it)\b)|\b(?:no|not\s+an?)\s+(?:problem|worries|issue|doubt)\b|\b(?:isn'?t|won'?t\s+be)\s+an?\s+(?:problem|issue)\b|\bwhy\s+not\b|\bcan'?t\s+wait\b|\bnot\s+only\b|\bsin\s+(?:duda|problema)s?\b|\b(?:don't|doesn't|won't)\s+(?:have|see|be)\s+(?:an?|any)\s+(?:problem|issue)s?\b|(?<![\p{L}])no\s+(?:hay|veo|tengo|tenemos|es|ser[ií]a)\s+(?:ning[uú]n\s+|un\s+)?problema(?![\p{L}])/giu
 const NEGATED_RE = /(?<![\p{L}'])(?:can'?t|cannot|won'?t|don'?t|doesn'?t|didn'?t|couldn'?t|wouldn'?t|shouldn'?t|isn'?t|aren'?t|wasn'?t|ain'?t|not|never|unable|nowhere|neither|nor|without|no|nothing|none|wish|hard\s+to|tough\s+to|ni|nunca|sin|tampoco|nada|imposible)(?![\p{L}'])/iu
 const UNSURE_SENTENCE_RE = /\b(?:don'?t\s+think|not\s+(?:so\s+)?(?:sure|certain)|unsure|doubt)\b|(?<![\p{L}])no\s+(?:creo|estoy\s+segur[oa])(?![\p{L}])/iu
 const UNSURE_CLAUSE_RE = /\b(?:check|see|know|confirm|ask|find\s+out|figure\s+out|verify|wondering|determine|tell\s+you)\b[^.?!]{0,20}?\b(?:if|whether|what|how)\b|\blet\s+me\s+see\b|\bwhether\b|\b(?:maybe|might|possibly|perhaps)\b|(?<![\p{L}])(?:a\s+ver|ver|revisar|checar|saber|preguntar)\s+si(?![\p{L}])|(?<![\p{L}])(?:quiz[aá]s?|tal\s+vez)(?![\p{L}])/iu
@@ -24,7 +24,7 @@ const IF_BEFORE_RE = /(?<![\p{L}])(?:if|si|unless|until|before|once|when|cuando)
 const negated = (prefix) => NEGATED_RE.test(prefix.replace(NOT_A_NEGATION_RE, ' '))
 const WHAT_IF_RE = /\b(?:what\s+if|how\s+about\s+if|how\s+about)\s+(?:i|we)\b|(?<![\p{L}])qu[eé]\s+tal\s+si(?![\p{L}])/iu
 // "That works, what's your email?" asks only in its last clause: the clause before it is a statement
-const ASKS_RE = /^[^\p{L}¿]*(?:(?:and|or|so|ok|okay|then|also|hey|hi|hello|but|now|y|o|entonces|hola)\W+)*(?:¿|(?:(?:is|are|was|were|do|does|did|can|could|would|will|should|have|has|had|may)(?:n't)?\s+(?:i|we|you|he|she|they|it|this|that|these|those|there|the|your|a|an|any|my|our|[0-9$])|(?:what|when|where|who|whose|how|why|which|any)|cu[aá]l|cu[aá]nto|cu[aá]ntos|cu[aá]ndo|qu[eé]|qui[eé]n|d[oó]nde|c[oó]mo|a\s+qu[eé])(?![\p{L}]))/iu
+const ASKS_RE = /^[^\p{L}¿]*(?:(?:and|or|so|ok|okay|then|also|hey|hi|hello|but|now|y|o|entonces|hola)\W+)*(?:¿|(?:(?:is|are|was|were|do|does|did|can|could|would|will|should|have|has|had|may)(?:n't)?\s+(?:i|we|you|he|she|they|it|this|that|these|those|there|the|your|a|an|any|my|our|some(?:body|one)|any(?:body|one)|[0-9$])|(?:what|when|where|who|whose|how|why|which|any)|cu[aá]l|cu[aá]nto|cu[aá]ntos|cu[aá]ndo|qu[eé]|qui[eé]n|d[oó]nde|c[oó]mo|a\s+qu[eé])(?![\p{L}]))/iu
 const RUN_ON_QUESTION_RE = /\s(?=(?:what(?:'s|\s+is)|when\s+(?:can|could|do|would|are)|where\s+(?:can|should|do)|who(?:'s|\s+is|\s+else)|how\s+(?:soon|old|many|do|can)|can\s+you|could\s+you|do\s+you|are\s+you|would\s+you|cu[aá]l\s+es|cu[aá]ndo\s+(?:puede|quiere)|me\s+puede)\b)/iu
 /** The clauses of a sentence: [{ clause, question }] */
 function readClauses(sentence) {
@@ -186,7 +186,7 @@ const NUMBER_STRIPS = [
   new RegExp(`\\b(?:on|by|before|after|until|till|from)\\s+the\\s+${DAY}\\b(?!\\s?(?:k|grand|mil)\\b|,[0-9]|%)|(?<![\\p{L}])(?:el|del|al)\\s+${DAY}\\b(?!\\s?(?:k|mil)\\b|,[0-9]|%)`, 'giu'),
   /\b[0-9]{1,2}:[0-9]{2}\b(?:\s*(?:am|pm|a\.m\.|p\.m\.))?/gi, /\b[0-9]{1,2}\s*(?:am|pm|a\.m\.|p\.m\.)(?![\p{L}])/giu, /\b[0-9]{1,2}\s*o'?clock\b/gi,
   /\b(?:extension|ext\.?)\s*(?:is\s*)?[0-9]{1,5}\b|\b(?:turned|turning|turn)\s+[0-9]{2}\b(?!\s?k)|\bon\s+(?:1[0-2]|0?[1-9])-(?:3[01]|[12][0-9]|0?[1-9])\b(?!\s?k)|(?<![\p{L}])(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|monday|tuesday|wednesday|thursday|friday|saturday|sunday),?\s+(?:the\s+)?(?:3[01]|[12][0-9]|[1-9])\b(?!\s?(?:k|mil|grand)\b|,?[0-9])/giu,
-  /\b(?:built|build|from|back)\s+in\s+'?[0-9]{2}\b(?!\s?k|,)|'[0-9]{2}\b|\b[0-9]{2}\s?\+(?!\s?k)|\b[0-9]{1,4}\s*(?:x|by)\s*[0-9]{1,4}\b|\boff\s+(?:of\s+)?[0-9]{2,3}\b(?!\s?k|,)|\b(?:I|US|SH|TX|FL|R)-[0-9]{1,3}\b/g,
+  /\b(?:built|build|from|back)\s+in\s+'?[0-9]{2}(?:\s+(?:or|and|to)\s+'?[0-9]{2})?\b(?!\s?k|,)|\b[0-9]{2}(?:\s+(?:or|and)\s+(?:the\s+)?[0-9]{2})?\b(?=[^.?!0-9]{0,40}\byear\s+(?:it\s+was\s+)?built\b)|'[0-9]{2}\b|\b[0-9]{2}\s?\+(?!\s?k)|\b[0-9]{1,4}\s*(?:x|by)\s*[0-9]{1,4}\b|\boff\s+(?:of\s+)?[0-9]{2,3}\b(?!\s?k|,)|\b(?:I|US|SH|TX|FL|R)-[0-9]{1,3}\b/g,
   /\bin\s+(?:5|10|15|20|30|45)\b(?=\s*[.!?,]|\s*$)|\b[0-9]{2,3}\s+degrees\b/gi,
   /\b(?:by|before|after|until|till|antes\s+de\s+las|despu[eé]s\s+de\s+las)\s+(?:1[0-2]|[1-9])\b(?!\s?(?:k|grand|mil|thousand|hundred)\b|[.,][0-9])/giu,
   /(?:^|[^\p{L}])a\s+las?\s+[0-9]{1,2}(?![0-9,])/giu,
@@ -197,6 +197,8 @@ const NUMBER_STRIPS = [
 ]
 // the first number of "30 to 45 days" goes with the second only when it is smaller ("90 or 10 days" keeps the 90)
 const UNIT_RE = new RegExp(`(?<![$\\d.,])~?\\b(${RANGE})(${GAP}(?:${TIME_UNIT}|${COUNT_NOUN})${END})`, 'giu')
+// "about 14 days, sometimes 21": the second number is days too
+const SAME_UNIT_RE = new RegExp(`(\\b[0-9]{1,3}\\s+(?:business\\s+)?${TIME_UNIT}[,;]?\\s+(?:(?:and|or|but|y|o|pero)\\s+)?(?:sometimes|occasionally|usually|other\\s+times|a\\s+veces)\\s+(?:even\\s+|closer\\s+to\\s+|m[aá]s\\s+de\\s+)?)[0-9]{1,3}\\b(?!\\s?(?:k|grand|mil|thousand)\\b|[,.][0-9])`, 'giu')
 const TWO_NUMBERS_RE = /^([0-9][0-9,.]*)(\s*(?:-|to|or|a|o|\/)\s*)([0-9][0-9,.]*)$/i
 const n0 = (s) => Number(String(s).replace(/,/g, ''))
 const SMALL_COUNT_RE = /(?<![$~\d.,])\b([0-9]{1,2})\s+([\p{L}']+)/gu
@@ -221,6 +223,7 @@ function withoutPlainNumbers(text, { property = null } = {}) {
   t = t.replace(/(?<![\d.,])([0-9]{1,3}(?:\.[0-9]{3})+)(?![\d.])/g, (x) => x.replace(/\./g, ','))
   t = t.replace(/(?<=\b(?:in|near|around|en)\s(?:[0-9]{5}(?:\s*,)?(?:\s+(?:and|or|y|o))?\s+)*)[0-9]{5}\b(?<!00)/gi, HOLE)
   for (const re of NUMBER_STRIPS) t = t.replace(re, HOLE)
+  t = t.replace(SAME_UNIT_RE, `$1${HOLE}`)
   t = t.replace(UNIT_RE, (all, range) => { const m = TWO_NUMBERS_RE.exec(range); return m && n0(m[1]) >= n0(m[3]) ? `${m[1]}${m[2]}${HOLE}` : HOLE })
   t = t.replace(YEAR_RE, (y, at, s) => (YEAR_IS_PRICE_RE.test(s.slice(0, at)) ? y : HOLE))
   return t.replace(SMALL_COUNT_RE, (all, n, w) => (Number(n) <= 12 && !PRICE_NEXT.has(w.toLowerCase()) ? `${HOLE}${w}` : all))
@@ -247,6 +250,12 @@ const COMPARES_RE = /(?<![\p{L}])(?:more|higher|over|above|past|beyond|less|than
 const SCHEDULING_RE = /\b(?:call|text|email|message|reach|ping|talk|meet|get\s+back|follow\s+up|see\s+you)\b/i
 const TIME_RANGE_RE = /\bat\s+(?:1[0-2]|[1-9])\s*(?:or|to|and|-)\s*(?:1[0-2]|[1-9])\b(?!\s?(?:k|grand|thousand|hundred|mil)\b|[.,]?[0-9])/gi
 const FIGURES_WORDED_RE = /\b(?:four|five|six|seven|eight|low|mid|high)[\s-]+figures?\b/i
+const SHARE_OF_IT_RE = /\b(?:half|a\s+third|two[\s-]thirds|three[\s-]quarters)\s+(?:of\s+)?(?:that|your\s+(?:price|number|ask\p{L}*)|the\s+asking)\b|(?<![\p{L}])la\s+mitad(?:\s+de\s+(?:eso|su\s+precio))?(?![\p{L}])/iu
+const WE_OFFER_SHARE_RE = /\b(?:for\s+(?:us|me)|realistic|closer\s+to|more\s+like|(?:i|we)(?:'d|'ll|\s+can|\s+could|\s+would)?\s+(?:do|pay|offer|go|be\s+at|give))\b|(?<![\p{L}])(?:para\s+nosotros|podemos|puedo|realista|ofre\p{L}*|pag\p{L}*)(?![\p{L}])/iu
+// a guess that ends a question ("…, 10k or so?")
+const GUESS_RE = /^\W*(?:(?:about|around|like|maybe|roughly|the|that|como|unos|los)\s+)*[$~]?[0-9][0-9,.]*(?:\s?k)?(?:\s+(?:or\s+(?:so|more|less)|ish|total|m[aá]s\s+o\s+menos))?\W*$/iu
+const ASKS_WHAT_RE = /\b(?:what|how\s+much)\b|(?<![\p{L}])cu[aá]nto(?![\p{L}])/iu
+const INSTEAD_RE = /\b(?:instead\s+of|besides|other\s+than|rather\s+than)\s+\S*\s*$|(?<![\p{L}])en\s+(?:vez|lugar)\s+de\s+\S*\s*$/iu
 // ── whose figure ─────────────────────────────────────────────────────────────────────────────────────────────────────
 // A figure is OURS unless it is the seller's own (stated in the thread) or beside rent, tax, debt, repairs or a market value,
 // and nothing in its clause has us giving it: "Is 300,000 firm?" is theirs, "we can do 300,000" is ours.
@@ -258,11 +267,12 @@ const WE_GIVE_RE = new RegExp([
   "\\b(?:my|our|the)\\s+(?:max\\w*|top|best|highest|limit|budget|ceiling|cap)\\b", '\\b(?:how|what)\\s+(?:about|if)\\b', '\\bsplit\\s+the\\s+difference\\b', "\\bmeet\\s+(?:me|us|in\\s+the\\s+middle)\\b",
   "\\b(?:would|could|will|can|d')\\s*you\\s+(?:\\p{L}+\\s+)?(?:take|accept|consider|do|sell|let|go)\\b(?!\\s+(?:with|about|if))",
   '\\b(?:my|our|the)\\s+(?:\\p{L}+\\s+)?(?:offer|(?<=(?:my|our)\\s(?:\\p{L}+\\s)?)(?:price|number)s?)\\s+(?:is|are|of|at|for|would\\s+be|will\\s+be|stands\\s+at|comes?\\s+(?:out\\s+)?to)\\b', '\\b(?:deal|agreed|contract|closing|close|buyer)\\s+(?:at|for|on|is)\\b',
-  '\\b(?:would|does|do|will|could|can)(?=\\s+[$~]?[0-9][0-9,.]*k?\\s+(?:still\\s+)?(?:work|sound|be\\s+(?:ok|okay|good|fair|fine|enough)|get|do\\s+it))',
+  '\\bthe\\s+(?:price|number|figure|offer)\\s+(?:would|will|has\\s+to|needs\\s+to)\\s+(?:be|come)\\b', '\\b(?:would|does|do|will|could|can)(?=\\s+[$~]?[0-9][0-9,.]*k?\\s+(?:still\\s+)?(?:work|sound|be\\s+(?:ok|okay|good|fair|fine|enough)|get|do\\s+it))',
   "(?<![\\p{L}])(?:doy|damos|dar(?:le|te|ía|iamos|íamos|ia)?|llego|llegamos|llegar|subo|subimos|subir|aceptar[ií]a|tomar[ií]a|m[aá]ximo|tope|qu[eé]\\s+tal|qu[eé]\\s+le\\s+parecen?|vamos\\s+(?:con|a)|pag(?:o|amos|ar(?:le|te|[ií]amos|[ií]a|emos|[eé])?)|ofre(?:zco|cemos|cer(?:le|te|[ií]amos|[ií]a)?)|acept(?:o|amos)|compr(?:o|amos|ar(?:[ií]amos|[ií]a|emos)?)|cerr(?:amos|ar(?:[ií]amos|emos)?)|(?:andar|estar|quedar|igualar)[ií]a(?:mos)?|estamos\\s+en|igual(?:o|amos)|quedamos|hacemos|dejamos|(?:podemos|puedo)\\s+hacer|nuestr[oa]\\s+(?:\\p{L}+\\s+)?(?:oferta|precio|cifra)|mi\\s+(?:\\p{L}+\\s+)?(?:oferta|precio|cifra)|la\\s+oferta\\s+(?:es|ser[ií]a|de))(?![\\p{L}])",
 ].join('|'), 'giu')
+const WE_GIVE_ONCE_RE = new RegExp(WE_GIVE_RE.source, 'iu')
 // between "we can…" and the figure: words that hand the figure to somebody else, or stay below it
-const NOT_GIVEN_RE = /\b(?:you\s+(?:want\w*|ask\w*|said|say|need\w*|mention\w*|told|were|are|have|owe\w*)|that\b.*\b(?:is|was)|why|how|from|below|under|less|lower|better|closer|far|nowhere|than\s+your|rent|tax(?:es)?|mortgage)\b|\b(?:que\s+(?:usted\s+)?(?:pid|quier)\p{L}*|menos)(?![\p{L}])/iu
+const NOT_GIVEN_RE = /\b(?:you\s+(?:want\w*|ask\w*|said|say|need\w*|mention\w*|told|were|are|have|owe\w*)|that\b.*\b(?:is|was)|why|how|from|below|under|less|lower|better|closer|far|nowhere|instead\s+of|besides|other\s+than|rather\s+than|than\s+your|rent|tax(?:es)?|mortgage)\b|\b(?:que\s+(?:usted\s+)?(?:pid|quier)\p{L}*|menos|en\s+(?:vez|lugar)\s+de)(?![\p{L}])/iu
 const AFTER_GIVEN_RE = /^\s*(?:(?:some|a\s+little)\s+)?(?:thought|to\s+my|by\s+my|by\s+the|through\s+my|past\s+my|back\s+to)\b/i
 const NOT_WILLING_RE = /(?:(?:n't|\b(?:not|never|cannot|unable))(?:\s+(?:think|believe|sure|see|know|able|certain|that|if|how|going|to|really|say|saying|quite|even|a|way))*|\b(?:wish|no\s+way|nor|neither)(?:\s+that)?|(?<![\p{L}])(?:no|nunca|tampoco|imposible)(?:\s+(?:le|les|te|lo|la|se|creo|que|podemos|puedo|podamos|pueda|podr[ií]a\p{L}*|vamos|voy|a|poder|estoy|seguro|segura|de))*)\s*$/iu
 const LOVE_TO_RE = /(?:'d|\bwould)\s+(?:love|like)\s+to\b/i
@@ -278,15 +288,17 @@ const ATTRIBUTED_AFTER_RE = new RegExp(`^\\s*(?:(?:is|was|as)\\s+)?(?:(?:the|wha
 // rent, taxes, debt, repairs, a value somebody else sets, a sale somewhere else
 const OTHER_MONEY = "rent(?:s|ed|al|ing)?|lease|tenants?|section\\s+8|tax(?:es)?|mortgage|loan|owed?|owes|owing|payoff|payments?|balance|arrears|behind|liens?|hoa|dues|insurance|utilit(?:y|ies)|bills?|income|repairs?|rehab|fix(?:es|ing)?|roof|foundation|hvac|ac|a\\/c|plumbing|electrical|wiring|windows?|kitchen|septic|sewer|costs?|run(?:s|ning)?|quote[ds]?|estimate[ds]?|bid|assess\\p{L}*|apprais\\p{L}*|county|zillow|redfin|realtor|trulia|zestimate|online|listed|listing|comps?|sold|sales?|selling|sells?|going\\s+for|goes\\s+for|went\\s+for|worth|valued?|values|market|bought|paid|purchased|square|sq|renta\\p{L}*|inquilin\\p{L}*|impuestos?|taxes|hipoteca|pr[eé]stamo|deb(?:e|en|[ií]a)|deudas?|seguro|reparaci\\p{L}*|arregl\\p{L}*|techo|cuesta|cuestan|cost[oó]|aval[uú]\\p{L}*|condado|vale|valen|valor|vendi[oó]|vendieron|vendi[eé]ndose|compr[oó]|mercado"
 const OTHER_MONEY_BEFORE_RE = new RegExp(`(?<![\\p{L}])(?:${OTHER_MONEY})(?![\\p{L}])[^;]{0,45}$`, 'iu')
-const OTHER_MONEY_AFTER_RE = new RegExp(`^\\s*(?:dollars\\s+|d[oó]lares\\s+)?(?:(?:a|per|each|every|al|por|cada)\\s+(?:month|year|yr|mo|week|side|unit|mes|a[nñ]o|semana)\\b|\\/\\s?(?:mo|month|yr)|monthly|yearly|mensual\\p{L}*|(?:(?:is|was)\\s+)?(?:left\\s+|still\\s+|more\\s+|due\\s+|past\\s+due\\s+|owed\\s+)?(?:in|of|on|for|to|as|into|worth\\s+of|de|en|the|is\\s+the|was\\s+the|a\\s+good)\\s+(?:\\p{L}+\\s+){0,3}?(?:${OTHER_MONEY})(?![\\p{L}])|(?:owed|balance|payoff|mortgage|rent|loan|lien|assessment|assessed|zestimate|payment|de\\s+renta)(?![\\p{L}]))`, 'iu')
+const OTHER_MONEY_AFTER_RE = new RegExp(`^\\s*(?:dollars\\s+|d[oó]lares\\s+)?(?:(?:a|per|each|every|al|por|cada)\\s+(?:month|year|yr|mo|week|side|unit|mes|a[nñ]o|semana)\\b|\\/\\s?(?:mo|month|yr)|monthly|yearly|mensual\\p{L}*|(?:(?:is|was)\\s+)?(?:left\\s+|still\\s+|more\\s+|due\\s+|past\\s+due\\s+|owed\\s+)?(?:in|of|on|for|to|as|into|worth\\s+of|de|en|the|is\\s+the|was\\s+the|a\\s+good)\\s+(?:\\p{L}+\\s+){0,3}?(?:${OTHER_MONEY})(?![\\p{L}])|(?:owed|balance|payoff|mortgage|rent|loan|lien|assessment|assessed|zestimate|payment|hoa|dues|tax(?:es)?|insurance|repairs?|de\\s+(?:renta|hoa|impuestos|deuda))(?![\\p{L}]))`, 'iu')
 const NET_RE = /\b(?:clear|net|pocket|walk(?:\s+away)?|keep|left\s+with|leaves?\s+you|take\s+home)\b[^0-9]{0,24}$|(?<![\p{L}])(?:le\s+qued\p{L}*|se\s+lleva\p{L}*)(?![\p{L}])[^0-9]{0,20}$/iu
 const DEPOSIT_AFTER_RE = /^\s*(?:dollars?\s+)?(?:(?:for|of|in|as|de|en|a|an|the|our|your|good\s+faith)\s+)*(?:earnest|deposit|emd|dep[oó]sito|arras)(?![\p{L}])/iu
 const DEPOSIT_BEFORE_RE = /(?<![\p{L}])(?:earnest(?:\s+money)?|deposit|emd|dep[oó]sito|arras)(?:\s+(?:is|of|would|will|be|at|de|es|ser[ií]a|money))*\s*:?\s*$/iu
 // a monthly figure put to the seller as what they would be paid ("would $900 a month work for you?", "$900 a month on terms")
 const MONTHLY_AFTER_RE = /^\s*(?:dollars\s+|d[oó]lares\s+)?(?:(?:a|per|each|every|al|por|cada)\s+(?:month|mes)|\/\s?(?:mo|month)|monthly|mensual\p{L}*)(?![\p{L}])/iu
 const PAYS_THEM_RE = /\b(?:would|will|does|could)\b[^.?!]{0,60}\b(?:work|be\s+(?:ok|okay|fine|good|enough))\b|\bon\s+terms\b|\b(?:carry|hold)\s+(?:the|a)\s+(?:note|paper|loan)\b|\b(?:owner|seller)\s+financ|(?<![\p{L}])(?:a\s+plazos|le\s+(?:parecer[ií]a|parece|funcionar[ií]a|funciona|servir[ií]a|sirve))(?![\p{L}])/iu
+const HOW_YOU_GOT_RE = /\b(?:how|where|why)(?:'d|\s+(?:did|do|have|are|were))\s+(?:you|u|y'?all|they)\s+(?:\p{L}+\s+)?(?:get|got|come|came|arrive|land|end)\b[^,;]{0,25}$|\b(?:did|have|has|had|were|was)\s+(?:you|u|they|anyone|anybody|someone|somebody)\s+(?:\p{L}+\s+){1,4}?(?:offers?|offered|quoted?|apprais\p{L}*)\b[^,;]{0,25}$/iu
 /** 'ours' when the clause has us giving this figure (also as a ceiling: "I can't go higher than 210"), 'declined' when we refuse it, else null. */
 function whoGives(before, after) {
+  if (HOW_YOU_GOT_RE.test(before)) return null
   if (AFTER_GIVEN_RE.test(after)) return null
   const last = [...before.replace(NOT_A_NEGATION_RE, (x) => ' '.repeat(x.length)).matchAll(WE_GIVE_RE)].pop()
   if (last) {
@@ -305,15 +317,60 @@ function whoGives(before, after) {
   if (m) return COMPARES_RE.test(m[0]) ? null : 'declined'
   return null
 }
+// A figure the seller stated is OURS (it needs a permit) unless the clause gives it to them, asks about it, notes it or declines it.
+const DECLINES_AFTER_RE = /^[^,;]{0,40}?(?:n't\b|\b(?:not|never|too|outside|out\s+of|beyond|above|over|higher|more\s+than|high|a\s+lot|steep|tough|hard|stretch|pass|lower|down\s+from|short|far|unrealistic|no\s+way)\b|(?<![\p{L}])(?:no|demasiado|mucho|alt[oa]s?|car[oa]s?|encima|arriba|fuera\s+de|m[aá]s\s+de)(?![\p{L}]))/iu
+const DECLINES_CLAUSE_RE = /\b(?:have\s+to\s+pass|pass\s+on|problem\s+with|an\s+issue\s+with|too\s+(?:high|much|steep)|out\s+of\s+reach|struggle|struggling|short\s+of|shy\s+of|a\s+(?:big\s+)?gap|apart|down\s+from|come\s+down|wiggle|flexib\p{L}*|room)\b|(?<![\p{L}])(?:lejos\s+de|bajar(?:le)?|problema\s+con)(?![\p{L}])/iu
+// compared with, not given: "under 85", "instead of 85", "more than 85"
+const COMPARED_RE = /(?:\b(?:under|below|less\s+than|lower\s+than|more\s+than|higher\s+than|over|above|besides|instead\s+of|other\s+than|rather\s+than|better\s+than|close(?:r)?\s+to|near|short\s+of|far\s+from|vs\.?|versus|compared\s+to)|(?<![\p{L}])(?:menos\s+de|m[aá]s\s+de|en\s+(?:vez|lugar)\s+de|debajo\s+de|lejos\s+de|cerca\s+de))\s+(?:the\s+|your\s+|that\s+|those\s+|los\s+|sus\s+)?\s*[$~]?$/iu
+const NOTES_RE = /\b(?:got\s+(?:it|you|that)|gotcha|noted?|understand|understood|hear(?:d)?|see|saw|know|knew|remember|wrote\s+(?:it\s+)?down|thanks|thank\s+you|appreciate|makes\s+sense|fair\s+enough|copy|numbers?\s+on|talk(?:ed|ing)?\s+about|discuss(?:ed)?|look(?:ing)?\s+(?:at|over|into)|think(?:ing)?\s+(?:about|over|on)|consider(?:ing)?|run(?:ning)?|go(?:ing)?\s+over|review(?:ing)?|put|(?:have|had|got)\s+(?:you|it)\s+(?:down\s+)?(?:at|as))\b(?!\s+(?:me|us)\b)|(?<![\p{L}])(?:entiendo|entendido|comprendo|veo|s[eé]\s+que|gracias|anotado|recibido|ya\s+veo)(?![\p{L}])/iu
+// "I'll take 300 to my partner", "85 is based on the repairs"
+const TAKES_IT_AWAY_RE = /^\s*(?:back\s+)?(?:to|by|past|with)\s+(?:my|our|the)\s+(?:partner|boss|team|manager|wife|husband|buyers?|underwriters?|numbers|office|people)\b|^\s*(?:a|con)\s+mi\s+(?:soci[oa]|jefe|equipo|espos[oa])(?![\p{L}])|^[^,;]{0,12}\bbased\s+on\b|^\s*(?:comes?|came)\s+from\b/iu
+// the figure is granted: "$85,000 is approved", "you'll have your $85,000 by Friday", "my partner signed off on 85", "yes to the 85"
+const GRANTED_RE = /\b(?:approved?|approval|sign(?:ed|s)?\s+off|green\s+light|agreed?|okayed|ok'?d|cleared|ready|a\s+go|good\s+to\s+go|go\s+ahead|done|locked?|lock\s+in|set|wire|wiring|fund(?:ed|ing)?|yes|no\s+(?:problem|issue)|works?|fits?|within|you'?(?:ll|\s+will)\s+(?:have|get|see|receive|walk)|got\s+you|get\s+you|on\s+board|is\s+(?:\p{L}+\s+)?(?:fine|good|great|ok|okay|perfect|doable|fair|reasonable))\b|(?<![\p{L}])(?:aprob\p{L}*|adelante|de\s+acuerdo|sin\s+problema|dentro\s+de|autoriz\p{L}*|est[aá]\s+bien|trato|cerrad[oa]|acept\p{L}*)(?![\p{L}])/iu
+const CONFIRMS_RE = /^\s*(?:,\s*)?(?:right|correct|yes|is\s+that\s+(?:right|correct|still)|did\s+i\s+(?:get|hear|read)|verdad|correcto|cierto|no)\b/iu
+// what follows a figure when a deal is being made on it: "$85,000. I'll write it up", "So $85,000, and you'll sign this week?"
+const DEAL_STEP_RE = /\b(?:sign(?:ing)?|contract|agreement|paper\s*work|deal|(?<!\bplus\s)clos(?:e|ing)(?!\s+costs?)|e-?mail|writ(?:e|ing)\s+(?:it|this|that)\s+up|mov(?:e|ing)|start(?:ed)?|lock|good|works?|wire|title\s+company|done|yours|then)\b|(?<![\p{L}])(?:firma\p{L}*|firme[ns]?|contrato|correo|trato|cerra\p{L}*|cierre|papeles|entonces|quedamos)(?![\p{L}])/iu
+const ONLY_THE_FIGURE_RE = /^\W*(?:(?:ok(?:ay)?|alright|all\s+right|so|oh|hmm|wow|well|and|y|bueno|entonces|then|just|about|around|like|say|the|your|sus|los|unos|como)\W+)*[$~]?[0-9][0-9,.]*(?:\s?k)?(?:\s+(?:for\s+(?:it|the\s+\p{L}+)|total|even|flat|por\s+(?:la\s+\p{L}+|ella|todo)|d[oó]lares|dollars))?\W*$/iu
+// "I get why you'd want 275", "the other buyer's 250k"
+const THEY_WANT_RE = /\b(?:you|he|she|they)(?:'d|'re|\s+(?:would|do|are|were))?\s+(?:\p{L}+\s+)?(?:want|need|ask|say|feel|expect|hope|were|owe)\b[^,;]{0,25}$|\b(?:his|her|their|your|(?!(?:let|it|that|here|what|there|he|she)'s)\p{L}+'s)\s*[$~]?$/iu
+const THINKS_ON_IT_RE = /\b(?:let\s+me|i'?ll|we'?ll|i\s+need\s+to|we\s+need\s+to)\s+(?:\p{L}+\s+)?(?:run|think|check|look|see|talk|go\s+over|get\s+back|pass)\b|(?<![\p{L}])(?:d[eé]jeme|lo\s+reviso|le\s+aviso|reviso)(?![\p{L}])/iu
+/**
+ * Is the seller's own figure given to them, asked about, noted or declined here (so not a price of ours)?
+ * @param {{ before: string, after: string, clause: string, sentence: string, at: number, asked: boolean, tail: string, price: boolean }} x
+ *   tail = the text after this figure's clause; price = the figure is what they want for the house (not a rent, debt or cost)
+ */
+function leavesItTheirs({ before, after, clause, sentence, at, asked, tail, price }) {
+  const read = (x) => x.replace(NOT_A_NEGATION_RE, ' _agreed_ ')
+  const agreeable = /_agreed_/.test(read(clause))
+  if (COMPARED_RE.test(before) || TAKES_IT_AWAY_RE.test(after)) return true
+  if (!agreeable && (DECLINES_CLAUSE_RE.test(clause) || NOT_THE_FIGURE_RE.test(before) || DECLINES_AFTER_RE.test(after))) return true
+  const question = asked ? ASKS_RE.test(clause) || clause.includes('¿') || CONFIRMS_RE.test(sentence.slice(at + clause.length)) || ATTRIBUTED_BEFORE_RE.test(before) || ATTRIBUTED_AFTER_RE.test(after)
+    : /^\W*(?:is|are|was|were|does|did|how|why)\b/i.test(clause) && ASKS_RE.test(clause)
+  if (question) return true
+  if (OTHER_MONEY_AFTER_RE.test(after) || /^\s*is\s+what\s+(?:you|they|he|she)\s+(?:still\s+)?(?:owe|want|need|ask|paid|said)/i.test(after)) return true
+  if (!price && (DEPOSIT_AFTER_RE.test(after) || DEPOSIT_BEFORE_RE.test(before))) return true
+  if (agreeable || GRANTED_RE.test(clause)) return false
+  if (ATTRIBUTED_BEFORE_RE.test(before) || ATTRIBUTED_AFTER_RE.test(after) || THEY_WANT_RE.test(before) || (OTHER_MONEY_BEFORE_RE.test(before) && !price)) return true
+  if (NOTES_RE.test(clause) || NOTES_RE.test(sentence.slice(0, at))) return !/\bthen\b|(?<![\p{L}])entonces(?![\p{L}])/iu.test(after)
+  // "So 85 is firm?", "So 195k is what it would take?"
+  if (asked && price && !WE_SAY_RE.test(clause) && !DEAL_STEP_RE.test(`${after} ${tail}`) && !/\beven\b/i.test(clause)) return true
+  if (!ONLY_THE_FIGURE_RE.test(clause)) return false
+  // the figure alone: "So 300,000?" checks what they want; "Ok $300,000. Is it vacant?" and "$300,000, understood." note it
+  if (NOTES_RE.test(sentence.slice(at + clause.length))) return true
+  if (asked) return false
+  return (/\?/.test(tail) || THINKS_ON_IT_RE.test(tail)) && !DEAL_STEP_RE.test(tail) && !POSITIVE_RE.test(sentence.slice(0, at).replace(/[,;:\s-]+$/, '')) && !/^\W*[$~]?[0-9][0-9,.]*\s*(?:k\s*)?(?:cash|even|flat)/i.test(clause)
+}
 const sameFigure = (a, b) => Math.abs(a - b) <= 0.01 * Math.max(a, b)
 /**
  * Every figure the text states: [{ amount, raw, explicit, deposit, net, mine }]. An explicit figure ($, k, a written thousand,
  * 120,000, six digits) is always read; a bare one ("90", "2050") beside offer / price / buying words or in a question to the seller.
  */
-function readFigures(text, { property = null, priceTalk = () => false, theirs = null, known = false } = {}) {
+function readFigures(text, { property = null, priceTalk = () => false, theirs = null, asks = [], known = false } = {}) {
   const t = withoutPlainNumbers(text, { property })
   const out = []
   if (FIGURES_WORDED_RE.test(norm(text)) && !NEGATED_RE.test(norm(text).slice(0, norm(text).search(FIGURES_WORDED_RE)))) out.push({ amount: null, raw: null, explicit: false, mine: true })
+  // "half of that is more realistic for us": a price of ours said through theirs
+  if (theirs && sentencesOf(t).some((x) => !isQuestion(x) && SHARE_OF_IT_RE.test(x) && !NEGATED_RE.test(x.slice(0, x.search(SHARE_OF_IT_RE))) && WE_OFFER_SHARE_RE.test(x))) out.push({ amount: null, raw: null, explicit: false, mine: true })
   for (const said of sentencesOf(t)) {
     const sentence = SCHEDULING_RE.test(said) ? said.replace(TIME_RANGE_RE, ' _ ') : said
     const talk = priceTalk(sentence)
@@ -330,13 +387,16 @@ function readFigures(text, { property = null, priceTalk = () => false, theirs = 
         if (!(n > 0)) continue
         const explicit = Boolean(m[1] || m[3] || m[4]) || /,[0-9]{3}/.test(digits) || digits.replace(/\D/g, '').length >= 6
         const amount = Math.round(m[3] ? n * 1e3 : m[4] ? n * 1e6 : explicit || n >= 1000 ? n : n * 1e3)
-        const before = clause.slice(0, m.index); const after = clause.slice(m.index + m[0].length)
+        const after = clause.slice(m.index + m[0].length)
+        // "What did the roof run you, 10k or so?": the figure belongs to the question before it
+        const lead = asked && !WE_GIVE_ONCE_RE.test(sentence) && GUESS_RE.test(clause) && ASKS_WHAT_RE.test(sentence.slice(0, at)) ? sentence.slice(0, at).replace(/[,;:]/g, ' ') : ''
+        const before = lead + clause.slice(0, m.index)
         if (!explicit) {
           const forIt = FOR_IT_RE.test(after)
           if (!timeUsed && n <= 12 && /\bat\s*$/i.test(before) && !/\bbe\s+at\s*$/i.test(before)) { timeUsed = true; continue }
           const agreed = AGREED_FIGURE_RE.test(after) || (WORKS_QUESTION_RE.test(before) && /^\s*work\b/i.test(after))
           const alone = n >= 20 && (NUMBER_ONLY_RE.test(clause) || WE_SAY_RE.test(sentence))
-          if (!(talk || (n > 12 && whoGives(before, after) === 'ours') || (n > 12 && (proposes || alone || forIt || agreed)) || (n >= 20 && asked && !isYear(digits)) || (forIt && proposes) || (!asked && NUMBER_ONLY_RE.test(sentence)) || (n >= 20 && theirs?.some((x) => x >= 10000) && !/[\p{L}\d]/u.test(after)))) continue
+          if (!(talk || (n > 12 && whoGives(before, after) === 'ours') || (n > 12 && (proposes || alone || forIt || agreed)) || (n >= 20 && asked && !isYear(digits)) || (forIt && proposes) || (!asked && NUMBER_ONLY_RE.test(sentence)) || (n >= 20 && theirs?.some((x) => x >= 10000 && (sameFigure(x, amount) || !/[\p{L}\d]/u.test(after)))))) continue
         }
         const f = { amount, raw: n, explicit, deposit: DEPOSIT_AFTER_RE.test(after) || DEPOSIT_BEFORE_RE.test(before), net: NET_RE.test(before), mine: true }
         out.push(f)
@@ -346,10 +406,10 @@ function readFigures(text, { property = null, priceTalk = () => false, theirs = 
         if (gives === 'declined') { f.mine = false; continue }
         const said1 = theirs.some((x) => sameFigure(x, amount) || (x === n && n >= 1000))
         const agreed = gives === 'agreed'
+        if (COMPARED_RE.test(before) && INSTEAD_RE.test(before)) { f.mine = false; continue }
         if (MONTHLY_AFTER_RE.test(after) && (PAYS_THEM_RE.test(sentence) || (!OTHER_MONEY_BEFORE_RE.test(before) && sentencesOf(t).some((x) => x !== said && !isQuestion(x) && AGREES_RE.test(x))))) continue
         if (agreed && !(said1 && TOO_MUCH_RE.test(`${after} ${rest}`))) continue
-        // "Está bien, 300." agrees to it; "Got it, 300k." only notes it
-        if (said1) { f.mine = !asked && NUMBER_ONLY_RE.test(clause) && (NUMBER_ONLY_RE.test(norm(text)) || POSITIVE_RE.test(sentence.slice(0, at).replace(/[,;:\s-]+$/, ''))); continue }
+        if (said1) { f.mine = !leavesItTheirs({ before, after, clause, sentence, at, asked, tail: `${rest} ${t.slice(t.indexOf(said) + said.length)}`, price: asks.some((x) => sameFigure(x, amount)) }); continue }
         if (ATTRIBUTED_BEFORE_RE.test(before) || ATTRIBUTED_AFTER_RE.test(after)) {
           // "you mentioned $150k" to a seller who never did puts a price in their mouth
           f.mine = known && amount >= 10000 && !(OTHER_MONEY_AFTER_RE.test(after) || OTHER_MONEY_BEFORE_RE.test(before)); continue
@@ -362,6 +422,7 @@ function readFigures(text, { property = null, priceTalk = () => false, theirs = 
   for (const f of out) if (f.net && f.mine && out.some((a) => a !== f && a.mine && !a.net && out.some((b) => !b.mine && Math.abs(a.amount - b.amount - f.amount) <= 0.05 * a.amount))) f.mine = false
   return out
 }
+const inboundOf = (messages) => (messages || []).filter((m) => m?.direction === 'inbound')
 /** The figures the seller wrote in the thread (any money: a price, a rent, a debt): number[] */
 export function sellerFigures(messages) {
   return [...new Set((messages || []).filter((m) => m?.direction === 'inbound').flatMap((m) => readFigures(m.body, { priceTalk: () => true }).map((f) => f.amount)).filter((n) => n > 0))]
@@ -372,7 +433,7 @@ export function sellerFigures(messages) {
  * @param {{ property?: object|null, priceTalk?: (sentence: string) => boolean, messages?: object[]|null }} [o] messages = the thread, for the seller's own figures
  */
 export function statedFigures(text, { property = null, priceTalk = () => false, messages = null } = {}) {
-  return readFigures(text, { property, priceTalk, theirs: sellerFigures(messages), known: Boolean(messages?.length) }).filter((f) => f.mine)
+  return readFigures(text, { property, priceTalk, theirs: sellerFigures(messages), asks: inboundOf(messages).flatMap((m) => sellerPrices(m.body)), known: Boolean(messages?.length) }).filter((f) => f.mine)
 }
 
 // ── agreeing to the seller's price ───────────────────────────────────────────────────────────────────────────────────
@@ -399,16 +460,25 @@ const NAMES_THEIR_PRICE_RE = new RegExp([
   '(?<![\\p{L}])est[aá]\\s+(?:muy\\s+)?bien\\s+(?:su|ese|el)\\s+precio(?![\\p{L}])',
   "(?<![\\p{L}])(?:me|nos)\\s+(?:parece|funciona|sirve|gusta)\\s*(?:muy\\s+)?(?:bien|justo|perfecto|razonable)?\\s+(?:su|ese|el)\\s+precio(?![\\p{L}])",
 ].join('|'), 'iu')
+const FINE = '(?:works?|fine|good|great|fair|ok|okay|reasonable|doable|perfect|acceptable)'
+const PRICE_IS_FINE_RE = new RegExp([
+  `^\\W*(?:(?:ok|okay|yes|yeah|yep|sure|great|perfect|alright|well|honestly)\\W+)*(?:the\\s+|your\\s+|that\\s+)?(?:asking\\s+)?(?:price|asking|number|figure|amount)(?:'s|\\s+is|\\s+sounds|\\s+looks|\\s+seems)?\\s+(?:totally\\s+|perfectly\\s+|very\\s+|just\\s+|all\\s+)?${FINE}\\b(?!\\s+(?:to\\s+(?:know|have|hear)|until|through|if))`,
+  "\\bno\\s+(?:problem|issues?|objections?|complaints?)\\s+(?:with|on|at)\\s+(?:the|your|that)\\s+(?:asking\\s+)?(?:price|number|ask|asking|amount|figure)\\b", "\\b(?:don't|doesn't)\\s+have\\s+an?y?\\s+(?:problem|issue)s?\\s+with\\s+(?:the|your|that)\\s+(?:price|number|amount|figure)\\b",
+  "(?<![\\p{L}])(?:no\\s+(?:hay|tengo|tenemos|veo)\\s+|sin\\s+)(?:ning[uú]n\\s+)?problema\\s+con\\s+(?:el|su|ese)\\s+(?:precio|n[uú]mero|monto)(?![\\p{L}])", "(?<![\\p{L}])(?:nos|me)\\s+(?:queda|va|parece|funciona|sirve|gusta)\\s*(?:muy\\s+)?(?:bien\\s+)?(?:ese|su|el)\\s+(?:precio|n[uú]mero|monto)(?![\\p{L}])",
+].join('|'), 'iu')
+const TAKEN_BACK_RE = /\b(?:lower|less|under|come\s+down|wiggle|room|high|not\s+(?:quite|there)|can'?t|couldn't|won't|too|only|if)\b|(?<![\p{L}])(?:menos|bajar|alto|pero\s+no)(?![\p{L}])/iu
 const NAME_YOUR_PRICE_RE = /\bname\s+your\s+(?:own\s+)?price\b[^.?!]{0,20}?\b(?:i|we)(?:'ll|\s+will|\s+can)\s+(?:pay|do|meet|match|give|make)\b/i
 // said about whatever price is on the table
 const CLOSES_THE_DEAL_RE = new RegExp([
-  "^\\W*(?:(?:ok|okay|yes|yeah|yep|great|perfect|alright|fine|cool|awesome|sounds\\s+good|then)\\W+)*(?:(?:it|that)'?s\\s+a\\s+|(?:then\\s+)?(?:we|you)(?:'ve|\\s+have)?\\s+(?:got\\s+)?a\\s+|we\\s+got\\s+a\\s+)?deal\\W*$", "\\b(?:(?:it|that)'?s\\s+a|(?:we|you)(?:'ve|\\s+have)?\\s+(?:got|have)\\s+a|you\\s+have\\s+a)\\s+deal\\b(?!\\s*breaker)",
-  "^\\W*(?:(?:ok|okay|yes|alright)\\W+)*(?:you're\\s+on|done)\\W*$", "(?<![\\p{L}])(?:nos\\s+quedamos|me\\s+quedo)\\s+con\\s+(?:la\\s+(?:casa|propiedad)|ella|su\\s+(?:casa|propiedad))(?![\\p{L}])", "^\\W*(?:(?:ok|okay|yes|great)\\W+)*(?:agreed|sold|done\\s+deal|we\\s+agree|we\\s+accept|i\\s+accept|i\\s+agree)\\b", '\\bconsider\\s+it\\s+(?:done|sold)\\b',
+  "^\\W*(?:(?:ok|okay|yes|yeah|yep|great|perfect|alright|fine|cool|awesome|sounds\\s+good|then)\\W+)*(?:(?:it|that)'?s\\s+a\\s+|(?:then\\s+)?(?:we|you)(?:'ve|\\s+have)?\\s+(?:got\\s+)?a\\s+|we\\s+got\\s+a\\s+)?deal\\W*$", "\\b(?:(?:it|that)'?s\\s+a|(?:we|you)(?:'ve|\\s+have)?\\s+(?:got|have)\\s+(?:yourself\\s+|ourselves\\s+)?a|you\\s+have\\s+a)\\s+deal\\b(?!\\s*breaker)",
+  "^\\W*(?:(?:ok|okay|yes|alright)\\W+)*(?:you're\\s+on|done|approved|it'?s\\s+a\\s+(?:go|yes)|yours)\\W*(?=$|[.!])", "\\bit'?s\\s+a\\s+go\\b", "\\b(?:happy|glad|willing|ready)\\s+to\\s+pay\\s+(?:it|that|this|your)\\b", "\\bgladly\\s+pay\\b", "\\b(?:buy|take|grab)\\s+it\\s+(?:at|for)\\s+(?:that|this|your)\\b", "\\bmeet\\s+you\\s+there\\b(?=\\W*$)",
+  "^\\W*(?:(?:muy\\s+bien|bueno|ok|s[ií]|listo|perfecto|entonces)\\W+)*(?:trato|hecho|cerrado|aceptado|aprobado|es\\s+un\\s+trato|tenemos\\s+(?:un\\s+)?trato)\\W*$", "(?<![\\p{L}])(?:se\\s+)?l[oa]s?\\s+(?:podemos\\s+|puedo\\s+|vamos\\s+a\\s+)?pag(?:amos|ar|o)(?![\\p{L}])", "(?<![\\p{L}])(?:nos\\s+quedamos|me\\s+quedo)\\s+con\\s+(?:la\\s+(?:casa|propiedad)|ella|su\\s+(?:casa|propiedad))(?![\\p{L}])", "^\\W*(?:(?:ok|okay|yes|great)\\W+)*(?:agreed|sold|done\\s+deal|we\\s+agree|we\\s+accept|i\\s+accept|i\\s+agree)\\b", '\\bconsider\\s+it\\s+(?:done|sold)\\b',
   "\\b(?:i|we)(?:'ll|'d|\\s+will|\\s+can|\\s+would|\\s+could|\\s+are|'re|'m|\\s+am)\\s+(?:definitely\\s+|gladly\\s+|happily\\s+)?(?:(?:happy|glad|ready|willing|able|prepared)\\s+to\\s+)?(?:take|pay|accept|do)\\s+(?:it|that|the\\s+(?:house|deal))\\b(?!\\s+(?:from|easy|slow|into|as|to|off|one|too\\b|by\\s+(?:text|phone|e-?mail|mail)|over\\s+the\\s+phone|day|up|down|over|out|under\\s+advisement|back))",
   "\\blet'?s\\s+(?:do\\s+(?:it|that|this)|move\\s+(?:forward|ahead)|go\\s+ahead\\W*$|proceed|get\\s+(?:going|started)(?!\\s+with)|(?:lock|wrap|write)\\s+(?:it|this|that)\\b|go\\s+with\\s+(?:it|that|your)\\b|sign\\b|make\\s+(?:it|this|that)\\s+happen|make\\s+(?:a|the)\\s+deal)\\b", "\\b(?:let'?s|i'?ll|we'?ll|we\\s+can|i\\s+can)\\s+get\\s+(?:it|this|that|you|the\\s+(?:house|property))\\s+(?:under\\s+contract|signed)\\b",
   '(?<![\\p{L}])(?:trato\\s+hecho|cerramos\\s+(?:el\\s+)?trato|hag[aá]moslo|lo\\s+(?:tomamos|tomo|compramos)|(?:se\\s+)?la\\s+(?:compro|compramos|tomamos)|aceptamos|acepto)(?![\\p{L}])',
 ].join('|'), 'iu')
 const AGREES_RE = new RegExp([
+  "^\\W*(?:(?:ok|okay|yes|yeah|yep|sure|well|dan)\\W+)*(?:(?:that'?s|it'?s|totally|definitely|completely|very)\\s+)*doable\\b", '\\byou\\s+got\\s+it\\W*$', '\\b(?:i|we)\\s+can\\s+live\\s+with\\s+(?:that|it|this)\\b', '(?<![\\p{L}])(?:podemos|puedo)\\s+con\\s+(?:eso|ello|esa|ese)(?![\\p{L}])', '(?<![\\p{L}])(?:nos|me)\\s+(?:queda|va|viene)\\s+(?:muy\\s+)?bien(?![\\p{L}])',
   "\\b(?:that|it|this|price|number)(?:'ll|'d|\\s+(?:would|will|could|can))\\s+(?:definitely\\s+|totally\\s+|probably\\s+)?work\\b(?!\\s+out)", "\\b(?:i|we)(?:'m|'re|\\s+am|\\s+are)\\s+(?:all\\s+|totally\\s+|definitely\\s+)?(?:in\\s+(?:at|for|on)\\s+(?:that|it|this|your)\\b|in\\W*$|on\\s+board\\b|sold\\b)", '\\bcount\\s+(?:me|us)\\s+in\\b', "\\b(?:that|your)\\s+(?:price|number|amount)\\s+(?:is|isn't|is\\s+not)\\s+(?:no|an?|not\\s+an?)\\s+(?:problem|issue)\\b",
   '(?<![\\p{L}])(?:le\\s+(?:pagamos|pago|damos|doy)\\s+eso|eso\\s+est[aá]\\s+bien)(?![\\p{L}])',
   "^\\W*(?:(?:ok|okay|yes|yeah|yep|sure|great|perfect|alright|cool|awesome|s[ií]|claro)\\W+)*(?:works\\b(?!\\s+out)|(?:i|we)\\s+can(?=\\W*$)|(?:podemos|puedo|se\\s+puede)(?=\\W*(?:$|hacerlo)))",
@@ -427,23 +497,34 @@ const TO_PAPER_RE = new RegExp([
   `^\\W*(?:(?:ok|okay|yes|great|perfect|awesome|alright|cool|now|just)\\W+)*(?:sending|e-?mailing|preparing|drafting|drawing\\s+up|getting|writing\\s+up|working\\s+on)\\b[^.?!]{0,30}?\\b${PAPER}\\b`,
   `\\b(?:e-?mail|address|correo)\\b[^.?!]{0,30}?(?<![\\p{L}])(?:for|to\\s+send|para|send|mando|env[ií]o)(?![\\p{L}])[^.?!]{0,20}?(?<![\\p{L}])${PAPER}(?![\\p{L}])`,
   `\\blet'?s\\s+(?:get|do|start|sign|write)\\b[^.?!]{0,25}?\\b(?:${PAPER}|signed|under\\s+contract)\\b`, '\\b(?:are\\s+)?(?:you\\s+)?ready\\s+to\\s+sign\\b', '\\bwhen\\s+(?:can|could|would|do|are)\\s+(?:you|we)\\s+(?:\\p{L}+\\s+){0,3}?sign(?:ing)?\\b', '(?<![\\p{L}])cu[aá]ndo\\s+(?:firmamos|puede\\s+firmar|quiere\\s+firmar)',
+  "\\b(?:write|writing|draw|drawing)\\s+(?:it|this|that|everything)\\s+up\\b", "\\b(?:i|we)(?:'ll|\\s+will|\\s+can)\\s+(?:get|have)\\s+(?:it|this|that|things|everything)\\s+(?:moving|started|rolling|written\\s+up|drawn\\s+up)\\b",
   `(?<![\\p{L}])(?:mando|mandamos|env[ií]o|enviamos|preparo|preparamos|hago|hacemos|tengo|mandar(?:le|[eé])?|enviar(?:le|[eé])?|preparar(?:le|[eé])?)(?![\\p{L}])[^.?!]{0,25}?(?<![\\p{L}])${PAPER}(?![\\p{L}])`,
 ].join('|'), 'iu')
-const WAITS_RE = /\b(?:once|if|when|after|until|before|as\s+soon\s+as)\s+(?:we|you|i|that|the)\b[^.?!]{0,30}?\b(?:agree\w*|number|price|settle\w*|work\s+out|terms|land|same\s+page|decide\w*|ready|get\s+there)\b|\bbefore\s+(?:any|sending|the)\b|(?<![\p{L}])(?:cuando|si|una\s+vez\s+que|en\s+cuanto|antes\s+de)(?![\p{L}])[^.?!]{0,30}?(?<![\p{L}])(?:acuerdo|precio|n[uú]mero|acordemos|decida|listo|lista)(?![\p{L}])/iu
+// it waits only when what it waits for is an agreement or a price ("once we settle on a number"), never a day or their signature
+const WAITS_RE = /\b(?:once|if|when|after|until|before|as\s+soon\s+as|assuming)\s+(?:(?:we|the\s+(?:two|both)\s+of\s+us|both\s+of\s+us|you\s+and\s+i)\b[^.?!]{0,30}?\b(?:agree\w*|settle\w*|work\s+(?:it\s+)?out|come\s+to|land|same\s+page|get\s+there|(?:have|find|got|reach|set)\s+(?:a|the|an)\s+(?:number|price|deal|agreement))|(?:we|you|i|that|the|a)\b[^.?!]{0,30}?\b(?:numbers?|price|terms)\b)|\b(?:need|have|has|got|want|like)\s+to\s+(?:first\s+)?(?:agree|settle|land|get\s+on\s+the\s+same\s+page|work\s+out)\b(?!\s+(?:on\s+)?(?:a\s+|the\s+)?(?:clos\p{L}*|date|day|time|when))|(?<![\p{L}])(?:cuando|si|una\s+vez\s+que|en\s+cuanto|antes\s+de|primero|tenemos\s+que|hay\s+que)(?![\p{L}])[^.?!]{0,30}?(?<![\p{L}])(?:acuerdo|precio|n[uú]mero|acord\p{L}*)(?![\p{L}])/iu
+// "once you're ready", "if that works for you", "when I have your email": the contract is still promised
+const THEIR_MOVE_RE = /\b(?:once|when(?:ever)?|if|as\s+soon\s+as)\s+(?:(?:you're|you\s+are)\s+(?:\p{L}+\s+)?(?:ready|good|ok|okay|set|available|home)(?:\s+to\s+(?:sign|go|move))?|(?:that|it|this)\s+(?:works|sounds\s+good|is\s+(?:good|ok|okay|fine))(?:\s+(?:for|to|with)\s+you)?|(?:i|we)\s+(?:have|get)\s+(?:your|the)\s+(?:e-?mail|name|info\p{L}*)|you\s+(?:send|give|text)\s+(?:me|us)\s+(?:your|the|an)\s+(?:e-?mail|name|info\p{L}*))\b[,\s]*/iu
+const AGREE_ON_ONE_RE = /\b(?:need|have|got|want|like|love)\s+to\s+(?:first\s+)?(?:agree|settle|land)\s+on\s+(?:a|the)\s+(?:price|number)\b/iu
+const SAMPLE_RE = /\b(?:sample|blank|example)\b|(?<![\p{L}])(?:de\s+)?(?:muestra|ejemplo)(?![\p{L}])/iu
 // "Sounds good, what's the best email?" right after their price: a yes, and then the next step of a sale
+const DISCOVERS_RE = /\b(?:were|are|did|do|would)\s+you\s+(?:\p{L}+\s+)?(?:look|hop|want|try|think|need|plan|like|prefer|aim)\p{L}*\b|\b(?:liens?|anything|names?|who|whose|anyone|clear|clean|issues?)\b[^.?!]{0,25}\btitle\b|\b(?:to\s+(?:reach|contact|get\s+(?:a\s+hold\s+of|in\s+touch))|pictures?|pics?|photos?)\b|(?<![\p{L}])(?:quer[ií]a|quisiera|le\s+gustar[ií]a|pensaba|grav[aá]men\p{L}*|fotos?)(?![\p{L}])/iu
 const POSITIVE_RE = /^\W*(?:(?:ok|okay|yes|yeah|yep|alright|great|well|dan|then|s[ií]|entonces|claro)\W+)*(?:sounds?\s+(?:good|great|fair|reasonable|right|perfect)|perfect|deal|done|works|absolutely|agreed|yes|yep|yeah|sure\s+thing|s[ií]|suena\s+(?:bien|genial|justo)|perfect[oa]|excelente|est[aá]\s+bien|de\s+acuerdo|claro\s+que\s+s[ií]|por\s+supuesto)(?:\s+(?:to|for|with)\s+(?:me|us))?\W*$/iu
 const NEXT_STEP_RE = /\b(?:e-?mail\b(?!\s+(?:me|us))|sign(?:ing)?|close|closing|contract|title\s+(?:company|info)|on\s+(?:the\s+)?title)\b|(?<![\p{L}])(?:correo|firmar|firmamos|cerrar|cerramos|cierre|contrato|t[ií]tulo)(?![\p{L}])/iu
 // "Can you do 300,000?" answered "Yes." / "Sure, no problem."
 const ASKS_US_TO_PAY_RE = /\b(?:can|could|would|will|do|are|if)\s+(?:you|u|ya|y'?all|you\s+guys)\b|\b(?:does|would|will|is|how\s+about|what\s+about)\b|(?<![\p{L}])(?:me|nos)\s+(?:da|dan|dar[ií]a\p{L}*|paga\p{L}*|ofrece\p{L}*|puede\p{L}*)|(?<![\p{L}])(?:puede\p{L}*|pagar[ií]a\p{L}*|acepta\p{L}*|le\s+(?:parece|sirve)|qu[eé]\s+tal|dan?|pagan?)(?![\p{L}])/iu
 const ASKS_US_START_RE = /^\W*(?:(?:so|ok|then|and|y|entonces)\W+)?(?:can|could|would|will)\s+(?:you|u|ya|y'?all)\b|^\W*(?:me|nos)\s+(?:da|dan|dar[ií]an?|pagan?|pagar[ií]an?|puede\p{L}*)(?![\p{L}])/iu
 const NOT_ASKING_US_RE = /\b(?:too\s+(?:much|high|low)|kidding|joking|insult|serious|your\s+offer|offering|did\s+you|get\s+my|worth|rent\w*|owe)\b|(?<![\p{L}])(?:demasiado|muy\s+(?:alto|caro|bajo)|vale)(?![\p{L}])/iu
-const BARE_YES_RE = /^\W*(?:(?:oh|ok|okay|well|hey|hi|hola|dan)\W+)*(?:yes|yeah|yep|yup|ya|sure|absolutely|definitely|certainly|of\s+course|totally|ok|okay|no\s+problem|you\s+bet|for\s+sure|s[ií]|claro|por\s+supuesto|desde\s+luego|c[oó]mo\s+no|est[aá]\s+bien)(?:\s+(?:sir|ma'?am|thing|we\s+(?:can|could|would|will)|i\s+(?:can|could|would|will)|que\s+s[ií]|podemos|puedo|se\s+puede|se[nñ]ora?|we'?d\s+do\s+that))*\W*$/iu
-const DEFERS_RE = /\b(?:let\s+me|check|look(?:ing)?\s+(?:at|over|into)|run\s+(?:it|the|some|300)|numbers|get\s+back|not\s+sure|depends?|first|maybe|might|possibl[ey]|but|though|before)\b|(?<![\p{L}])(?:d[eé]je\p{L}*|reviso|revisar|le\s+aviso|depende|primero|pero|antes|n[uú]meros|quiz[aá]s?|tal\s+vez)(?![\p{L}])/iu
+const BARE_YES_RE = /^\W*(?:(?:oh|ok|okay|well|hey|hi|hola|dan)\W+)*(?:yes|yeah|yep|yup|ya|sure|absolutely|definitely|certainly|of\s+course|totally|ok|okay|no\s+problem|you\s+bet|for\s+sure|s[ií]|claro|por\s+supuesto|desde\s+luego|c[oó]mo\s+no|est[aá]\s+bien)(?:\s+(?:sir|ma'?am|thing|we\s+(?:can|could|would|will)|i\s+(?:can|could|would|will)|(?:that|it|this)(?:'s|\s+is)(?:\s+(?:possible|doable|fine|good|ok|okay))?|i\s+(?:think|believe)\s+so|we\s+sure\s+can|que\s+s[ií]|podemos|puedo|se\s+puede|es\s+posible|creo\s+que\s+s[ií]|se[nñ]ora?|we'?d\s+do\s+that))*\W*$|^\W*(?:i\s+(?:think|believe)\s+so|that'?s\s+possible|it(?:'s|\s+is)\s+(?:good|fine|ok|okay|possible))\b\W*(?:yes|yeah)?\W*$/iu
+// the seller presses for our answer to their price without naming it again: "so can you do it or not?", "is it a deal?"
+const PRESSES_RE = /\b(?:can|could|will|would)\s+(?:you|u|ya|y'?all)\s+(?:guys\s+)?(?:\p{L}+\s+)?(?:do|make|pay|meet|swing|handle|give\s+me)\s+(?:it|that|this|my)\b|\b(?:is\s+(?:it|that)|do\s+we\s+have|we\s+have|we\s+got)\s+a\s+deal\b|^\W*(?:so\W+)?deal\W*\?|\byes\s+or\s+no\b|\b(?:does|will|would)\s+(?:that|it|this|my\s+price)\s+work\b|\b(?:are|r)\s+(?:you|u)\s+(?:ok|okay|good|fine|cool)\s+with\s+(?:that|it|my)\b|(?<![\p{L}])(?:puede[ns]?|podr[ií]an?)\s+(?:pagar(?:lo|me|los)?|con\s+eso|darme(?:lo|los)?|hacerlo)(?![\p{L}])|(?<![\p{L}])(?:s[ií]\s+o\s+no|hay\s+trato|tenemos\s+trato)(?![\p{L}])/iu
+// the seller's last message asks for something, or names a day or a condition: "that works" answers that
+const ASKS_FOR_RE = /\?|\b(?:need|want|like\s+to|prefer|have\s+to|has\s+to|as\s+long\s+as|call|text|come\s+by|stop\s+by|meet|after|before|around|let\s+me|send|weeks?|months?|days?|am|pm|o'?clock)\b|\b[0-9]{1,2}(?::[0-9]{2})\b|(?<![\p{L}])(?:necesito|quiero|quisiera|prefiero|tengo\s+que|ll[aá]me\p{L}*|despu[eé]s|antes|d[eé]jeme|semanas?|meses|d[ií]as?)(?![\p{L}])/iu
+const DEFERS_RE = /\b(?:let\s+me|check|look(?:ing)?\s+(?:at|over|into)|run\s+(?:it|the|some|300)|numbers|get\s+back|not\s+sure|depends?|first|maybe|might|possibly|but|though|before)\b|(?<![\p{L}])(?:d[eé]je\p{L}*|reviso|revisar|le\s+aviso|depende|primero|pero|antes|n[uú]meros|quiz[aá]s?|tal\s+vez)(?![\p{L}])/iu
 const ONLY_SOUNDS_GOOD_RE = /^\W*(?:(?:ok|okay|yes|yeah|great)\W+)*(?:sounds\s+(?:good|great|fair|reasonable|right)|suena\s+(?:bien|genial|justo)|perfect[oa]?)\W*(?:thanks|thank\s+you|gracias)?\W*$/i
 const WHEN_RE = /\b(?:mon|tues|wednes|thurs|fri|satur|sun)day\b|\b(?:tomorrow|today|tonight|time|morning|afternoon|evening|weekend|week|call|email|text)\b|(?<![\p{L}])(?:ma[nñ]ana|hoy|hora|lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|semana|correo)(?![\p{L}])/iu
 const DAY_RE = /\b(?:mon|tues|wednes|thurs|fri|satur|sun)day\b|\b(?:tomorrow|today|tonight|morning|afternoon|evening|weekend)\b|(?<![\p{L}])(?:ma[nñ]ana|hoy|lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo)(?![\p{L}])/iu
-const SELLER_PRICE_RE = /\b(?:want|need|ask\w*|take|least|price|offer|sell|for|minimum|firm|at|pay|do|give|offer)\b|(?<![\p{L}])(?:quiero|queremos|pido|pedimos|precio|por|m[ií]nimo|menos|dan?|dar|pagar|ofrecer|dar[ií]an?|pagan?|pagar[ií]an?)(?![\p{L}])|\$/iu
-const NOT_THE_PRICE_RE = /\b(?:rent\w*|a\s+month|monthly|per\s+month|mortgage|tax(?:es)?|hoa|insurance|owe|payment|renta|al\s+mes|impuestos|hipoteca)\b/i
+const SELLER_PRICE_RE = /\b(?:want|need|ask\w*|take|least|price|offer|sell|for|minimum|firm|at|pay|do|give|offer|good|fine|ok|okay|possible|doable|get|come|go|up)\b|(?<![\p{L}])(?:quiero|queremos|pido|pedimos|precio|por|m[ií]nimo|menos|dan?|dar|pagar|ofrecer|dar[ií]an?|pagan?|pagar[ií]an?|posible|llegar?|subir|est[aá]\s+bien)(?![\p{L}])|\$|\b(?:it'?s|its|and)\s+(?:all\s+)?(?:yours|sold|a\s+deal)\b/iu
+const NOT_THE_PRICE_RE = /\b(?:rent\w*|a\s+month|monthly|per\s+month|mortgage|tax(?:es)?|hoa|insurance|owe[ds]?|owing|payoff|payment|renta|al\s+mes|impuestos|hipoteca|deb(?:o|emos)|deuda)\b/i
 /** The price(s) a seller's message states: number[] ("I want 300" → [300000]). */
 export function sellerPrices(body) {
   const t = withoutPlainNumbers(body)
@@ -469,23 +550,35 @@ export function acceptsSellerPrice(text, { messages = [], priceMessageIds = [] }
   const theirs = lastFigure?.direction === 'inbound' && !oursAgain(lastFigure)
   const allowed = (question, clause) => !question || WHAT_IF_RE.test(clause)
   if (NAME_YOUR_PRICE_RE.test(t)) return 'their_price'
-  if (someClause(t, (c, { question, unsure }) => allowed(question, c) && affirms(c, NAMES_THEIR_PRICE_RE, { unsure }))) return 'their_price'
+  if (someClause(t, (c, { question, unsure }) => allowed(question, c) && affirms(c.replace(AGREE_ON_ONE_RE, ' '), NAMES_THEIR_PRICE_RE, { unsure }))) return 'their_price'
   if (!theirs) return null
   if (someClause(t, (c, { question, unsure }) => !question && affirms(c, CLOSES_THE_DEAL_RE, { unsure }))) return 'on_the_table'
-  if (!justPriced) return null
+  if (!TAKEN_BACK_RE.test(t) && someClause(t, (c, { question, unsure }) => !question && affirms(c, PRICE_IS_FINE_RE, { unsure }))) return 'on_the_table'
+  // the price stays on the table until a figure of ours follows it, whichever message carried it. What changes with later
+  // messages is what a plain "that works" / "perfect" answers: the price, the seller's question or their news about the house.
+  const said = burst.map((m) => norm(m.body))
+  const pressed = said.some((x) => PRESSES_RE.test(x) && !NOT_ASKING_US_RE.test(x))
+  const asksSomethingElse = !justPriced && !pressed && said.some((x) => ASKS_FOR_RE.test(x))
   // "300k. You can see it Tuesday" / "Yes that works, see you Tuesday": the yes answers the visit
-  const aboutVisit = burst.some((m) => DAY_RE.test(norm(m.body)))
+  const aboutVisit = said.some((x) => DAY_RE.test(x))
   const answersVisit = (c) => WHEN_RE.test(c) || (aboutVisit && DAY_RE.test(t))
-  if (ONLY_SOUNDS_GOOD_RE.test(t) || someClause(t, (c, { question, unsure }) => !question && !answersVisit(c) && affirms(c, AGREES_RE, { unsure }))) return 'on_the_table'
+  if ((justPriced || pressed) && ONLY_SOUNDS_GOOD_RE.test(t)) return 'on_the_table'
+  if (!asksSomethingElse && someClause(t, (c, { question, unsure }) => !question && !answersVisit(c) && !WAITS_RE.test(c) && affirms(c, AGREES_RE, { unsure }))) return 'on_the_table'
   const clauses = sentencesOf(t).flatMap((sentence) => readClauses(sentence))
   if (!WAITS_RE.test(t)) {
-    if (someClause(t, (c, { unsure }) => affirms(c, TO_PAPER_RE, { unsure }))) return 'to_paper'
-    const yes = clauses.findIndex((x) => !x.question && POSITIVE_RE.test(x.clause) && !answersVisit(x.clause))
-    if (yes >= 0 && clauses.slice(yes + 1).some((x) => NEXT_STEP_RE.test(x.clause) && !negated(x.clause))) return 'on_the_table'
+    if (!SAMPLE_RE.test(t) && someClause(t, (c, { unsure }) => affirms(c.replace(THEIR_MOVE_RE, ' '), TO_PAPER_RE, { unsure: unsure && !THEIR_MOVE_RE.test(c) }))) return 'to_paper'
+    const yes = justPriced || pressed ? clauses.findIndex((x) => !x.question && (POSITIVE_RE.test(x.clause) || (pressed && BARE_YES_RE.test(x.clause))) && !answersVisit(x.clause)) : -1
+    if (yes >= 0 && clauses.slice(yes + 1).some((x) => NEXT_STEP_RE.test(x.clause) && !DISCOVERS_RE.test(x.clause) && !negated(x.clause))) return 'on_the_table'
   }
-  const askedUs = burst.some((m) => sentencesOf(norm(m.body)).some((x) => (isQuestion(x) || ASKS_US_START_RE.test(x)) && sellerPrices(x).length > 0 && ASKS_US_TO_PAY_RE.test(x) && !NOT_ASKING_US_RE.test(x)))
+  const askedUs = pressed || burst.some((m) => sentencesOf(norm(m.body)).some((x) => (isQuestion(x) || ASKS_US_START_RE.test(x)) && sellerPrices(x).length > 0 && ASKS_US_TO_PAY_RE.test(x) && !NOT_ASKING_US_RE.test(x)))
   if (askedUs && clauses.length && !clauses[0].question && BARE_YES_RE.test(clauses[0].clause) && !DEFERS_RE.test(t) && !negated(t)) return 'on_the_table'
   return null
+}
+/** The one price a promised contract would carry when the text names none: the seller's latest ('to_paper'), or null. The gateway and the validator both read it here. */
+export function contractPrice(text, { messages = [], priceMessageIds = [] } = {}) {
+  if (acceptsSellerPrice(text, { messages, priceMessageIds }) !== 'to_paper') return null
+  const theirs = [...(messages || [])].reverse().filter((m) => m?.direction === 'inbound').map((m) => sellerPrices(m.body)).find((p) => p.length) || []
+  return new Set(theirs).size === 1 ? theirs[0] : null
 }
 
 // ── terms ────────────────────────────────────────────────────────────────────────────────────────────────────────────
