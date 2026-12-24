@@ -501,8 +501,7 @@ for (const [where, fault] of Object.entries(FAULTS)) {
       { ...queueRow("retry", { now: NOW, overdue_minutes: 0 }), next_retry_at: "2026-12-23T23:00:00.000Z" },
       { ...queueRow("blank", { now: NOW, overdue_minutes: 0 }), message_body: "", message_text: "" },
     ];
-    // The drain plans every overdue row, so there only the future row is outside its reach.
-    for (const rows of [due, [...due, ...(where === "drain" ? not_due.slice(0, 1) : not_due)], due.slice(0, 1)]) {
+    for (const rows of [due, [...due, ...not_due], due.slice(0, 1)]) {
       const { world, result, sent } = await oneRun(rows.map((row) => structuredClone(row)), fault(isBad));
       assert.match(result.threw?.message || "", /no_due_row_could_be_checked .*(unplannable|uncheckable)/);
       assert.deepEqual(sent, []);
@@ -513,10 +512,15 @@ for (const [where, fault] of Object.entries(FAULTS)) {
   });
 }
 
-test("drain: when it plans only rows that cannot be sent, the run completes and records that nothing sendable was checked", async () => {
-  const { world, sent } = await oneRun([queueRow("bad-1", { now: NOW }), queueRow("bad-2", { now: NOW }), { ...queueRow("retry", { now: NOW }), next_retry_at: "2026-12-23T23:00:00.000Z" }], FAULTS.drain(isBad));
-  assert.deepEqual(sent, []);
-  assert.deepEqual([lastOutcome(world).outcome, lastOutcome(world).unchecked_rows, lastOutcome(world).checked_rows], ["completed", 2, 0]);
+test("drain: an overdue row that can never be sent does not make a full stop look healthy", async () => {
+  for (const stuck of [{ metadata: { no_send: true } }, { routing_allowed: false }, { lock_token: "left-over" }, { next_retry_at: "2026-12-23T23:00:00.000Z" }]) {
+    const base = queueRow("stuck", { now: NOW });
+    const { world, result, sent } = await oneRun([queueRow("bad-1", { now: NOW }), queueRow("bad-2", { now: NOW }), { ...base, ...stuck, metadata: { ...base.metadata, ...stuck.metadata } }], FAULTS.drain(isBad));
+    assert.match(result.threw?.message || "", /no_due_row_could_be_checked \(2\): unplannable/, JSON.stringify(stuck));
+    assert.deepEqual(sent, []);
+    assert.equal(lastOutcome(world).outcome, "crashed");
+    assert.equal(world.value("queue_processor_heartbeat_at"), null);
+  }
 });
 
 test("a queue with nothing due is a healthy run", async () => {

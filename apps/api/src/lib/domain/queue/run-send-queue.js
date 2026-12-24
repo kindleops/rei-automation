@@ -494,7 +494,7 @@ export async function runSendQueue(
   // this tick if the overdue rows cannot be read, and an overdue row the drain
   // did not clear (not read, not reached, not written) is not sent this tick.
   const drain_test_fake = !deps.applyResumeDrain && process.env.NODE_ENV === "test" && supabase !== defaultSupabase;
-  let drain_undecided = { rows: 0, all: false, error: null };
+  let drain_undecided = { rows: 0, error: null };
   let drain_cleared_ids = null; // null = no drain ran, or an injected one that cleared everything
   if (!(await enterPhase("resume_drain"))) return lockLost();
   if (!dry_run && supabase && !drain_test_fake) {
@@ -511,8 +511,7 @@ export async function runSendQueue(
       };
     }
     if (Array.isArray(drain.cleared_ids)) drain_cleared_ids = new Set(drain.cleared_ids.map(String));
-    const undecided_rows = drain.undecided_rows || 0;
-    drain_undecided = { rows: undecided_rows, all: undecided_rows > 0 && undecided_rows === drain.scanned, error: drain.undecided_error || null };
+    drain_undecided = { rows: drain.undecided_rows || 0, error: drain.undecided_error || null };
   }
 
   // 2. Fetch candidates (no global lock skip)
@@ -526,10 +525,10 @@ export async function runSendQueue(
   // Checks that throw for some rows cost only those rows. When they throw and not one due row passes, the
   // checks are broken, not the rows: that run fails, so it is never recorded as a healthy one. (Rows that are
   // not due yet, held back or paused prove nothing.) A single bad row with nothing else due fails it too:
-  // nothing could be sent, and somebody has to look at that row. When only the drain threw and it did plan
-  // other rows, the run stands and the stall check raises the alert from the recorded counts.
+  // nothing could be sent, and somebody has to look at that row. Rows the drain did plan do not
+  // excuse it: one overdue row that can never be sent would make a full stop look healthy forever.
   const unchecked_rows = drain_undecided.rows + candidates.preclaim_check_failed_count;
-  if (candidates.preclaim_checked_count === 0 && (candidates.preclaim_check_failed_count > 0 || drain_undecided.all)) {
+  if (unchecked_rows > 0 && candidates.preclaim_checked_count === 0) {
     throw new Error(`no_due_row_could_be_checked (${unchecked_rows}): ${candidates.preclaim_check_error?.message || drain_undecided.error || "unknown_error"}`);
   }
   const candidateRows = normalizeRows(candidates.rows);
