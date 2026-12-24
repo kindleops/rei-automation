@@ -670,6 +670,47 @@ test("paused_operator_review / quarantine rows never dispatch", async () => {
   }
 });
 
+test("the automatic needs_review label never stops an agent's text; a person's hold and every other hold still do", async () => {
+  const label = { thread_key: PHONE, status: "needs_review", operational_status: "needs_review", status_source: "autopilot", automation_state: "running", contactability_status: "contactable", metadata: {} };
+  const send = async (thread, { row = { metadata: { agent_text_intent_id: "intent-1" } }, manual = { value: null }, readers = {} } = {}) => {
+    const { result, provider } = await dispatchQueue(queueRow(row), { readers: healthyReaders({
+      readThreadState: async () => ({ ...label, ...thread }),
+      readLastManualStatus: async () => { if (manual instanceof Error) throw manual; return manual; },
+      ...readers,
+    }) });
+    return { reason: result.reason, calls: provider.calls.length };
+  };
+  const held = { reason: GATE_REASONS.THREAD_PAUSED_REVIEW, calls: 0 };
+  for (const status_source of ["autopilot", "ai", "system"]) assert.equal((await send({ status_source })).calls, 1, status_source);
+  assert.equal((await send({ operational_status: "waiting_on_seller" })).calls, 1, "the agent moved the working status on");
+  assert.equal((await send({}, { manual: { value: "active_communication" } })).calls, 1, "a person's last choice was to work the thread");
+
+  // the label written by a person, or by nobody we can name
+  for (const status_source of ["manual", null, "", "import"]) assert.deepEqual(await send({ status_source }), held, String(status_source));
+  // a person's hold that software later re-stamped as its own
+  for (const value of ["needs_review", "paused", "paused_operator_review", "review_hold"]) assert.deepEqual(await send({ status_source: "ai" }, { manual: { value } }), held, value);
+  // the history cannot be read
+  assert.deepEqual(await send({}, { manual: new Error("down") }), held);
+  assert.deepEqual(await send({}, { manual: null }), held);
+  // the real review and pause states
+  for (const status of ["paused_review", "paused_operator_review", "operator_review", "review_hold"]) assert.deepEqual(await send({ status }), held, status);
+  for (const over of [{ paused_reason: "paused_review" }, { paused_reason: "operator_hold" }, { automation_state: "paused" }, { operational_status: "paused" }, { operational_status: "snoozed" }]) assert.deepEqual(await send(over), held, JSON.stringify(over));
+  // templates and campaigns are not an agent's answer
+  assert.deepEqual(await send({}, { row: {} }), held);
+  // every other stop outranks the label
+  for (const [over, reason] of [
+    [{ is_archived: true }, GATE_REASONS.THREAD_ARCHIVED],
+    [{ is_suppressed: true }, GATE_REASONS.THREAD_SUPPRESSED],
+    [{ contactability_status: "opted_out" }, `${GATE_REASONS.THREAD_TERMINAL}:opted_out`],
+    [{ contactability_status: "wrong_number" }, `${GATE_REASONS.THREAD_TERMINAL}:wrong_number`],
+    [{ paused_reason: "legal_hold" }, GATE_REASONS.LEGAL_HOLD],
+    [{ metadata: { repair_hold: true } }, GATE_REASONS.REPAIR_HOLD],
+    [{ metadata: { incident_quarantine: true } }, GATE_REASONS.THREAD_QUARANTINED],
+  ]) assert.deepEqual(await send(over), { reason, calls: 0 }, JSON.stringify(over));
+  assert.equal((await send({}, { readers: { readSuppression: async () => ({ suppressed: true }) } })).reason, GATE_REASONS.SUPPRESSED);
+  assert.equal((await send({}, { readers: { readAutomationHold: async () => ({ held: true, hold_type: "ownership" }) } })).reason, GATE_REASONS.AUTOMATION_HOLD);
+});
+
 test("thread paused review / quarantine / terminal: automation refused; operator may answer review, never quarantine", async () => {
   const review = healthyReaders({ readThreadState: async () => ({ thread_key: PHONE, status: "paused_operator_review", metadata: {} }) });
   assert.equal((await dispatchQueue(queueRow(), { readers: review })).result.reason, GATE_REASONS.THREAD_PAUSED_REVIEW);

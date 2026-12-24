@@ -84,6 +84,7 @@
 
 import { normalizePhone } from "@/lib/utils/phones.js";
 import { verifyOwnerReleaseRecord } from "@/lib/domain/queue/owner-release-signature.js";
+import { isAgentTextRow } from "@/lib/domain/queue/agent-text-row-gate.js";
 import {
   contentFilterDispatchRefusal,
   readThreadSendHistory,
@@ -388,8 +389,39 @@ const BLOCKING_CONTACTABILITY = new Set([
 const LEGAL_RE = /legal/;
 const REPAIR_RE = /repair|rehab/;
 
+/** Who wrote a thread status, as recorded in inbox_thread_state.status_source: software, never a person. */
+const AUTOMATIC_STATUS_SOURCES = new Set(["ai", "autopilot", "system"]);
+/** A person's own status decision that keeps automation off the thread until a person changes it. */
+const PERSON_HOLD_STATUS_RE = /^(needs_review|review_hold|operator_review|paused.*)$/;
+
+/**
+ * `needs_review` on a thread is a filing label: the inbound classifier writes it
+ * for "who is this?", an unclear reply, a referral and so on. It says a reply is
+ * owed, and an agent answering is that reply, so the label alone never stops an
+ * agent-composed text. This is true only for the plain label written by software;
+ * every other review status, and a paused_reason naming one, still holds.
+ */
+export function isAutomaticReviewLabel(thread = null) {
+  return lower(thread?.status) === "needs_review"
+    && AUTOMATIC_STATUS_SOURCES.has(lower(thread?.status_source))
+    && !lower(thread?.paused_reason)
+    && !["paused", "snoozed"].includes(lower(thread?.automation_state))
+    && !["paused", "snoozed"].includes(lower(thread?.operational_status));
+}
+
+/**
+ * Does a person's own decision stand behind the review? status_source alone cannot
+ * say: action_gateway_dw_record_change stamps 'ai' on it without looking at who set
+ * the label. The audit trail can: the last status a PERSON chose for the thread.
+ * last_manual_status = { value, error } from readLastManualStatus; unread = held.
+ */
+export function personHoldsReview(last_manual_status = null) {
+  if (!last_manual_status || last_manual_status.error) return true;
+  return PERSON_HOLD_STATUS_RE.test(lower(last_manual_status.value));
+}
+
 /** Thread-level refusal from a fresh inbox_thread_state row (null row = no evidence of a block). */
-export function threadStateRefusal(thread = null, { automated = true } = {}) {
+export function threadStateRefusal(thread = null, { automated = true, agent_text = false, last_manual_status = null } = {}) {
   if (!thread) return null;
   const meta = obj(thread.metadata);
   if (thread.is_archived === true || clean(thread.archived_at) && thread.is_archived !== false) return GATE_REASONS.THREAD_ARCHIVED;
@@ -403,6 +435,7 @@ export function threadStateRefusal(thread = null, { automated = true } = {}) {
   if (REPAIR_RE.test(paused) || meta.repair_hold === true || meta.rehab_hold === true) return GATE_REASONS.REPAIR_HOLD;
   if (meta.incident_quarantine === true || QUARANTINE_STATUSES.has(status)) return GATE_REASONS.THREAD_QUARANTINED;
   // An operator answering a thread in review is the purpose of review; automation is not.
+  if (automated && agent_text && isAutomaticReviewLabel(thread) && !personHoldsReview(last_manual_status)) return null;
   if (automated && (PAUSED_REVIEW_STATUSES.has(status) || PAUSED_REVIEW_STATUSES.has(paused))) return GATE_REASONS.THREAD_PAUSED_REVIEW;
   return null;
 }
@@ -504,7 +537,7 @@ export function decideFinalDispatch(facts = {}) {
     }
     // 7-8. archive / terminal / legal / repair / review / quarantine on the thread
     if (facts.thread_error) push(GATE_REASONS.THREAD_STATE_UNREADABLE);
-    else push(threadStateRefusal(facts.thread, { automated }));
+    else push(threadStateRefusal(facts.thread, { automated, agent_text: isAgentTextRow(row), last_manual_status: facts.last_manual_status }));
     // 9. automation holds
     push(automationHoldRefusal(facts.hold, { automated }));
     // 10. campaign
@@ -743,8 +776,24 @@ export async function loadFinalDispatchFacts({ to = null, thread_key = null, row
     }),
   ]);
 
+  // Read only when it decides something: an agent's text on a thread carrying the automatic review label.
+  let last_manual_status = null;
+  if (path !== "manual" && !thread.error && isAgentTextRow(subject) && isAutomaticReviewLabel(thread.value)) {
+    const read = await settle(async () => {
+      if (typeof deps.readLastManualStatus === "function") return deps.readLastManualStatus(key);
+      const r = await supabase.from("universal_lead_state_events").select("new_value,created_at")
+        .eq("thread_key", key).eq("field_name", "operational_status").eq("change_source", "manual")
+        .order("created_at", { ascending: false }).limit(1);
+      if (r?.error) throw r.error;
+      if (!Array.isArray(r?.data)) throw new Error("manual_status_history_unreadable");
+      return { value: r.data[0]?.new_value ?? null };
+    });
+    last_manual_status = read.error ? { value: null, error: clean(read.error?.message) || "manual_status_history_read_failed" } : read.value;
+  }
+
   return {
     facts_loaded: true,
+    last_manual_status,
     fresh_row,
     row_error,
     history,
@@ -845,7 +894,7 @@ export async function evaluateReleaseGate(row = {}, deps = {}) {
       if (!a || a.error) refusals.push(GATE_REASONS.SUPPRESSION_UNREADABLE);
       else if (a.active) refusals.push(GATE_REASONS.AUTOMATION_SUPPRESSED);
       if (loaded.thread_error) refusals.push(GATE_REASONS.THREAD_STATE_UNREADABLE);
-      else { const t = threadStateRefusal(loaded.thread, { automated: true }); if (t) refusals.push(t); }
+      else { const t = threadStateRefusal(loaded.thread, { automated: true, agent_text: isAgentTextRow(row), last_manual_status: loaded.last_manual_status }); if (t) refusals.push(t); }
       const h = automationHoldRefusal(loaded.hold, { automated: true }); if (h) refusals.push(h);
       if (loaded.row_error) refusals.push(GATE_REASONS.ROW_UNREADABLE);
     }
