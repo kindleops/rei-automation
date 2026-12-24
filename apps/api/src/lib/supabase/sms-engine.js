@@ -1192,7 +1192,6 @@ export async function loadRunnableSendQueueRows(limit = 50, deps = {}) {
   let preclaim_held_back_count = 0;
   let preclaim_check_failed_count = 0;
   let last_check_error = null;
-  let preclaim_checked_count = 0; // rows that got the full check, window verdict included
   let preclaim_outside_window_excluded_count = 0;
   let preclaim_retry_pending_excluded_count = 0;
   let preclaim_paused_name_missing_count = 0;
@@ -1297,7 +1296,6 @@ export async function loadRunnableSendQueueRows(limit = 50, deps = {}) {
         propertyGeography: property_geography.get(clean(decision.row?.property_id)) || null,
         mailingGeography: mailing_geography.get(clean(decision.row?.property_id)) || deps.mailingGeography || null,
       });
-      preclaim_checked_count += 1;
       const contact_window = dispatch_window.contact_window;
       const manual_inbox_send = isManualInboxSend(decision.row);
       // A reply to a seller who just texted us (IN SESSION: inbound-linked,
@@ -1372,7 +1370,6 @@ export async function loadRunnableSendQueueRows(limit = 50, deps = {}) {
     preclaim_scanned_count,
     preclaim_held_back_count,
     preclaim_check_failed_count,
-    preclaim_checked_count,
     preclaim_check_error: last_check_error,
     skipped_invalid_phone_count,
     skipped_missing_body_count,

@@ -477,8 +477,8 @@ const FAULTS = {
   drain: (bad) => ({ applyResumeDrain: drainFailing(bad) }),
   loader: (bad) => ({ loadRunnableSendQueueRows: loaderFailing(bad) }),
 };
-async function oneRun(rows, overrides) {
-  const world = makeWorld({ tables: { send_queue: rows }, latency_ms: 10 });
+async function oneRun(rows, overrides, tables = {}) {
+  const world = makeWorld({ tables: { send_queue: rows, ...tables }, latency_ms: 10 });
   const runs = [];
   startRun(world, runs, overrides);
   await clock.run(MINUTE);
@@ -491,7 +491,7 @@ for (const [where, fault] of Object.entries(FAULTS)) {
     assert.equal(result.threw, undefined, result.threw?.stack);
     assert.deepEqual(sent, ["r-1", "r-2"]);
     assert.equal(world.row("bad").queue_status, "queued", "still waiting, and checked again next run");
-    assert.deepEqual([lastOutcome(world).outcome, lastOutcome(world).unchecked_rows, lastOutcome(world).checked_rows], ["completed", 1, 2]);
+    assert.deepEqual([lastOutcome(world).outcome, lastOutcome(world).unchecked_rows, lastOutcome(world).sendable_rows], ["completed", 1, 2]);
   });
 
   test(`${where}: when the check throws for every due row the run fails, whatever else is in the queue`, async () => {
@@ -512,15 +512,33 @@ for (const [where, fault] of Object.entries(FAULTS)) {
   });
 }
 
-test("drain: an overdue row that can never be sent does not make a full stop look healthy", async () => {
-  for (const stuck of [{ metadata: { no_send: true } }, { routing_allowed: false }, { lock_token: "left-over" }, { next_retry_at: "2026-12-23T23:00:00.000Z" }]) {
-    const base = queueRow("stuck", { now: NOW });
-    const { world, result, sent } = await oneRun([queueRow("bad-1", { now: NOW }), queueRow("bad-2", { now: NOW }), { ...base, ...stuck, metadata: { ...base.metadata, ...stuck.metadata } }], FAULTS.drain(isBad));
-    assert.match(result.threw?.message || "", /no_due_row_could_be_checked \(2\): unplannable/, JSON.stringify(stuck));
-    assert.deepEqual(sent, []);
-    assert.equal(lastOutcome(world).outcome, "crashed");
-    assert.equal(world.value("queue_processor_heartbeat_at"), null);
-  }
+for (const [where, fault] of Object.entries(FAULTS)) {
+  test(`${where}: a row that can never be sent does not make a full stop look healthy`, async () => {
+    const stuck = {
+      no_send: { metadata: { no_send: true } },
+      routing: { routing_allowed: false },
+      locked: { lock_token: "left-over" },
+      retry: { next_retry_at: "2026-12-23T23:00:00.000Z" },
+      paused_campaign: { campaign_id: "camp-paused" },
+    };
+    for (const [name, over] of Object.entries(stuck)) {
+      const base = queueRow("stuck", { now: NOW });
+      const rows = [queueRow("bad-1", { now: NOW }), queueRow("bad-2", { now: NOW }), { ...base, ...over, metadata: { ...base.metadata, ...over.metadata } }];
+      const { world, result, sent } = await oneRun(rows, fault(isBad), { campaigns: [{ id: "camp-paused", status: "paused" }, { id: "camp-live", status: "active" }] });
+      assert.match(result.threw?.message || "", /no_due_row_could_be_checked \(2\)/, name);
+      assert.deepEqual(sent, [], name);
+      assert.equal(lastOutcome(world).outcome, "crashed", name);
+      assert.equal(world.value("queue_processor_heartbeat_at"), null, name);
+      assert.equal(world.row("stuck").queue_status, "queued", name);
+    }
+  });
+}
+
+test("texts held by a paused campaign, with nothing failing, are a healthy run", async () => {
+  const { world, result, sent } = await oneRun([{ ...queueRow("held", { now: NOW }), campaign_id: "camp-paused" }], {}, { campaigns: [{ id: "camp-paused", status: "paused" }] });
+  assert.equal(result.threw, undefined);
+  assert.deepEqual(sent, []);
+  assert.equal(lastOutcome(world).outcome, "completed");
 });
 
 test("a queue with nothing due is a healthy run", async () => {

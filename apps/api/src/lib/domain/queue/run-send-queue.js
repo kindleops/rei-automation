@@ -146,7 +146,6 @@ async function buildSupabaseCandidateSummary(limit = 50, now = nowIso(), deps = 
     skipped_invalid_phone_count: loaded.skipped_invalid_phone_count || 0,
     skipped_missing_body_count: loaded.skipped_missing_body_count || 0,
     preclaim_check_failed_count: loaded.preclaim_check_failed_count || 0,
-    preclaim_checked_count: loaded.preclaim_checked_count || 0,
     preclaim_check_error: loaded.preclaim_check_error || null,
     eligible_claim_count: loaded.eligible_claim_count || 0,
     skipped,
@@ -522,15 +521,6 @@ export async function runSendQueue(
     return null;
   };
   const candidates = await buildQueueCandidates(limit, now, { ...deps, dry_run, supabaseClient: supabase, holdBackRow });
-  // Checks that throw for some rows cost only those rows. When they throw and not one due row passes, the
-  // checks are broken, not the rows: that run fails, so it is never recorded as a healthy one. (Rows that are
-  // not due yet, held back or paused prove nothing.) A single bad row with nothing else due fails it too:
-  // nothing could be sent, and somebody has to look at that row. Rows the drain did plan do not
-  // excuse it: one overdue row that can never be sent would make a full stop look healthy forever.
-  const unchecked_rows = drain_undecided.rows + candidates.preclaim_check_failed_count;
-  if (unchecked_rows > 0 && candidates.preclaim_checked_count === 0) {
-    throw new Error(`no_due_row_could_be_checked (${unchecked_rows}): ${candidates.preclaim_check_error?.message || drain_undecided.error || "unknown_error"}`);
-  }
   const candidateRows = normalizeRows(candidates.rows);
 
   // 2b. Campaign-gated dispatch. Rows belonging to a campaign only send while
@@ -541,6 +531,14 @@ export async function runSendQueue(
   const deduped = dedupeRunnableRows(campaign_filtered, log_warn);
   const rows = deduped.rows;
   const batch_duplicate_suppressed_count = deduped.duplicate_count;
+  // Checks that throw for some rows cost only those rows. When they throw and nothing at all is left to send,
+  // the run fails, so it is never recorded as a healthy one. Any other row proves nothing, whatever keeps it
+  // back (not due, no_send, a paused campaign): one such row would make a full stop look healthy forever.
+  // A single bad row with nothing else to send fails the run too: somebody has to look at that row.
+  const unchecked_rows = drain_undecided.rows + candidates.preclaim_check_failed_count;
+  if (unchecked_rows > 0 && rows.length === 0) {
+    throw new Error(`no_due_row_could_be_checked (${unchecked_rows}): ${candidates.preclaim_check_error?.message || drain_undecided.error || "unknown_error"}`);
+  }
   if (campaign_gated_held_back > 0) {
     log_info("queue.campaign_gated_rows_held", {
       held_back: campaign_gated_held_back,
@@ -662,7 +660,7 @@ export async function runSendQueue(
 
   run_outcome = "completed";
   // Rows left out because checking them threw: the run went on without them, and says so where it is looked for.
-  if (unchecked_rows) run_detail = { unchecked_rows, checked_rows: candidates.preclaim_checked_count };
+  if (unchecked_rows) run_detail = { unchecked_rows, sendable_rows: rows.length };
   log_info("queue_run_completed", {
       processing_run_id,
       claimed_count: rows.length,
