@@ -322,10 +322,15 @@ test("emergency-stop recovery does not expire held runnable rows", async () => {
             }),
           }),
           update: (patch) => ({
-            eq: async (col, id) => {
-              updates.push({ id, patch });
-              return { data: null, error: null };
-            },
+            // lifecycle writes are guarded on the status they were decided on: .eq(id).eq(queue_status).select()
+            eq: (col, id) => ({
+              eq: () => ({
+                select: async () => {
+                  updates.push({ id, patch });
+                  return { data: [{ id }], error: null };
+                },
+              }),
+            }),
           }),
         };
       }
@@ -396,10 +401,15 @@ test("emergency stop: brake-held processing row with an expired lease is held, n
             }),
           }),
           update: (patch) => ({
-            eq: async (col, id) => {
-              updates.push({ id, patch });
-              return { data: null, error: null };
-            },
+            // lifecycle writes are guarded on the status they were decided on: .eq(id).eq(queue_status).select()
+            eq: (col, id) => ({
+              eq: () => ({
+                select: async () => {
+                  updates.push({ id, patch });
+                  return { data: [{ id }], error: null };
+                },
+              }),
+            }),
           }),
         };
       }
@@ -468,10 +478,15 @@ test("a processing row with send evidence reconciles to sent, never expired", as
             }),
           }),
           update: (patch) => ({
-            eq: async (col, id) => {
-              updates.push({ id, patch });
-              return { data: null, error: null };
-            },
+            // lifecycle writes are guarded on the status they were decided on: .eq(id).eq(queue_status).select()
+            eq: (col, id) => ({
+              eq: () => ({
+                select: async () => {
+                  updates.push({ id, patch });
+                  return { data: [{ id }], error: null };
+                },
+              }),
+            }),
           }),
         };
       }
@@ -534,10 +549,15 @@ test("reconcile does not expire future-scheduled LA-style rows at reconcile time
             }),
           }),
           update: (patch) => ({
-            eq: async (col, id) => {
-              updates.push({ id, patch });
-              return { data: null, error: null };
-            },
+            // lifecycle writes are guarded on the status they were decided on: .eq(id).eq(queue_status).select()
+            eq: (col, id) => ({
+              eq: () => ({
+                select: async () => {
+                  updates.push({ id, patch });
+                  return { data: [{ id }], error: null };
+                },
+              }),
+            }),
           }),
         };
       }

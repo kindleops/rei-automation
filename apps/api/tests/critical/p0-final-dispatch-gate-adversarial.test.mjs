@@ -185,7 +185,7 @@ function reconcileDb({ active = [], expired = [] } = {}) {
             in: () => ({ order: () => ({ limit: async () => ({ data: active, error: null }) }) }),
             eq: () => ({ in: () => ({ order: () => ({ limit: async () => ({ data: expired, error: null }) }) }) }),
           }),
-          update: (patch) => ({ eq: async (_col, id) => { updates.push({ id, patch }); return { data: null, error: null }; } }),
+          update: (patch) => ({ eq: (_col, id) => ({ eq: () => ({ select: async () => { updates.push({ id, patch }); return { data: [{ id }], error: null }; } }) }) }),
         };
       }
       if (table === "campaigns") return { select: () => ({ in: async () => ({ data: [], error: null }) }) };

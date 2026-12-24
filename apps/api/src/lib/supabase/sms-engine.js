@@ -20,7 +20,7 @@ import { info, warn } from "@/lib/logging/logger.js";
 import { isManualInboxSend, isUnknownAutoReply } from "@/lib/domain/queue/is-manual-inbox-send.js";
 import { isVerifiedAiGeneratedRow } from "@/lib/domain/messages/ai-generated-message.js";
 import { recordAgentDeliveryVerdict } from "@/lib/domain/outreach/lead-events.js";
-import { evaluateInSessionReply, loadConversationalReplyWindowMinutes } from "@/lib/domain/queue/conversational-reply-window.js";
+import { evaluateInSessionReply, isOutreachTouch, isReplyShape, loadConversationalReplyWindowMinutes } from "@/lib/domain/queue/conversational-reply-window.js";
 import { isInternalTestPhone } from "@/lib/config/internal-phones.js";
 import { isUuid } from "@/lib/utils/is-uuid.js";
 import { resolveConversationalCeiling, withDerivedSentToday } from "@/lib/domain/delivery/sender-sent-today.js";
@@ -59,6 +59,8 @@ import {
 } from "@/lib/domain/delivery/delivery-receipt-reconcile.js";
 import { getSystemValue } from "@/lib/system-control.js";
 import { evaluateSenderDispatchEligibility, loadDispatchBlockedSenders } from "@/lib/domain/delivery/sender-dispatch-eligibility.js";
+import { isConversationResponseRow } from "@/lib/domain/queue/campaign-execution-authority.js";
+import { runBounded } from "@/lib/utils/run-bounded.js";
 import { SENDER_CONTINUITY_MISMATCH, SENDER_CONTINUITY_UNREADABLE, SENDER_UNAVAILABLE, checkContinuityStamp, continuityStamp, evaluateSenderContinuity, isContinuityBoundRow } from "@/lib/domain/delivery/sender-continuity.js";
 import {
   evaluateGlobalSendBrakeState,
@@ -395,7 +397,7 @@ function emitFutureRowExpirationBlocked(row = {}, context = {}) {
   });
 }
 
-async function applySendQueueLifecyclePatch(supabase, { id, patch, expect = null, context = {} }) {
+async function applySendQueueLifecyclePatch(supabase, { id, patch, expect = null, observed_status = null, context = {} }) {
   // a compare-and-set patch (rc-8.5.21 RUN-09 lease re-dispatch): applied only while the row is still in
   // the expected state; zero rows ⇒ not applied (the row moved on)
   if (expect && typeof expect === "object") {
@@ -406,9 +408,7 @@ async function applySendQueueLifecyclePatch(supabase, { id, patch, expect = null
     if (error) throw error;
     return { applied: Array.isArray(data) && data.length === 1, blocked: false };
   }
-  const is_stale_runnable_expire =
-    lowerStatus(patch.queue_status) === "expired" &&
-    clean(patch.failed_reason) === STALE_RUNNABLE_FAILED_REASON;
+  const is_stale_runnable_expire = isStaleRunnableExpirePatch(patch);
 
   if (is_stale_runnable_expire) {
     const stale_cutoff =
@@ -443,11 +443,103 @@ async function applySendQueueLifecyclePatch(supabase, { id, patch, expect = null
     return { applied: Boolean(data?.applied), blocked: false };
   }
 
+  // The status this patch was decided on, when known: a row another run has since claimed, sent or
+  // held is left alone (this used to be guarded by id only).
+  if (observed_status) {
+    const { data, error } = await supabase
+      .from(SEND_QUEUE_TABLE)
+      .update(patch)
+      .eq("id", id)
+      .eq("queue_status", observed_status)
+      .select("id");
+    if (error) throw error;
+    return { applied: Array.isArray(data) && data.length > 0, blocked: false };
+  }
+
   const { error } = await supabase.from(SEND_QUEUE_TABLE).update(patch).eq("id", id);
   if (error) {
     throw error;
   }
   return { applied: true, blocked: false };
+}
+
+const LIFECYCLE_BULK_CHUNK = 100;
+const LIFECYCLE_PATCH_CONCURRENCY = 8;
+
+function isStaleRunnableExpirePatch(patch = {}) {
+  return lowerStatus(patch.queue_status) === "expired" && clean(patch.failed_reason) === STALE_RUNNABLE_FAILED_REASON;
+}
+
+/**
+ * Apply the decided lifecycle patches (incident 2026-12-23: one PATCH per overdue row, awaited one
+ * by one, held the queue run's lock for minutes). Rows that get the SAME patch from the SAME observed
+ * status go out as one guarded update per 100 ids. Everything with a per-row patch, a compare-and-set
+ * `expect`, an operator item or the stale-expiration RPC keeps its own write, a few at a time.
+ *
+ * `deadline_ms` (optional): no new write starts after it; the ids not written are returned in
+ * `deferred_ids` so the caller can keep them out of this tick. The next pass decides them afresh.
+ * The first failed write stops the pass and is rethrown, as before.
+ */
+async function applyLifecycleUpdates(supabase, entries, { context, deadline_ms = null, onApplied = null } = {}) {
+  const groups = new Map();
+  const singles = [];
+  for (const entry of entries) {
+    const groupable = entry.observed_status && !entry.expect && !entry.lease_manual_review && !isStaleRunnableExpirePatch(entry.patch);
+    if (!groupable) {
+      singles.push(entry);
+      continue;
+    }
+    const key = `${entry.observed_status}|${JSON.stringify(entry.patch)}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(entry);
+  }
+
+  let applied = 0;
+  let blocked = 0;
+  const jobs = [];
+  for (const group of groups.values()) {
+    if (group.length === 1) {
+      singles.push(group[0]);
+      continue;
+    }
+    for (let i = 0; i < group.length; i += LIFECYCLE_BULK_CHUNK) {
+      const chunk = group.slice(i, i + LIFECYCLE_BULK_CHUNK);
+      jobs.push({
+        ids: chunk.map((entry) => entry.id),
+        run: async () => {
+          const { data, error } = await supabase
+            .from(SEND_QUEUE_TABLE)
+            .update(chunk[0].patch)
+            .in("id", chunk.map((entry) => entry.id))
+            .eq("queue_status", chunk[0].observed_status)
+            .select("id");
+          if (error) throw error;
+          applied += Array.isArray(data) ? data.length : 0;
+        },
+      });
+    }
+  }
+  for (const entry of singles) {
+    jobs.push({
+      ids: [entry.id],
+      run: async () => {
+        const result = await applySendQueueLifecyclePatch(supabase, { ...entry, context });
+        if (result.blocked) blocked += 1;
+        else if (result.applied) {
+          applied += 1;
+          if (onApplied) await onApplied(entry);
+        }
+      },
+    });
+  }
+
+  const outcome = await runBounded(jobs, (job) => job.run(), {
+    concurrency: LIFECYCLE_PATCH_CONCURRENCY,
+    deadline_ms,
+    stopOnError: true,
+  });
+  if (outcome.error) throw outcome.error;
+  return { applied, blocked, deferred_ids: outcome.not_started.flatMap((job) => job.ids) };
 }
 
 function toIsoOrNull(value) {
@@ -914,8 +1006,21 @@ function getQueueSortValues(row) {
   };
 }
 
+// Seller replies, by the `type` the reply writers stamp (auto-reply, agent text answer, inbox reply).
+const SELLER_REPLY_TYPES = ["auto_reply", "reply", "inbox_reply", "manual_reply"];
+
+/** A message that answers a seller (or an operator's own inbox send), not outreach we started. */
+export function isSellerReplyRow(row = {}) {
+  const message_type = lower(row?.message_type || row?.metadata?.message_type);
+  if (message_type === "manual_scheduled_reply") return false; // bulk "Conversation Restart" is outreach
+  return isConversationResponseRow(row) || (isReplyShape(row) && !isOutreachTouch(row));
+}
+
+/** Seller replies first; then send_priority, then the oldest schedule, as before. */
 export function sortQueuedRows(rows = []) {
+  const reply_rank = new Map(rows.map((row) => [row, isSellerReplyRow(row) ? 0 : 1]));
   return [...rows].sort((left, right) => {
+    if (reply_rank.get(left) !== reply_rank.get(right)) return reply_rank.get(left) - reply_rank.get(right);
     const left_values = getQueueSortValues(left);
     const right_values = getQueueSortValues(right);
 
@@ -1032,7 +1137,27 @@ export async function loadRunnableSendQueueRows(limit = 50, deps = {}) {
 
   if (error) throw error;
 
-  const raw_rows = Array.isArray(data) ? data : [];
+  const raw_rows = Array.isArray(data) ? [...data] : [];
+  // A full page means the backlog is larger than the scan, so a fresh seller reply can sit behind it
+  // unseen. Read the due replies on their own and add them. A failed read only loses this extra look.
+  if (raw_rows.length >= preclaim_scan_limit && !(Array.isArray(deps.queue_types) && deps.queue_types.length)) {
+    try {
+      const { data: reply_rows, error: reply_error } = await supabase
+        .from(SEND_QUEUE_TABLE)
+        .select("*")
+        .in("queue_status", ["queued", "pending", "approved", "ready", "scheduled"])
+        .not("is_locked", "is", "true")
+        .in("type", SELLER_REPLY_TYPES)
+        .lte("scheduled_for", now)
+        .order("scheduled_for", { ascending: false })
+        .limit(requested_limit * 2);
+      if (reply_error) throw reply_error;
+      const seen_ids = new Set(raw_rows.map((row) => String(row.id)));
+      for (const row of reply_rows || []) if (!seen_ids.has(String(row.id))) raw_rows.push(row);
+    } catch (reply_scan_error) {
+      log_warn("queue.reply_scan_failed", { message: reply_scan_error?.message || "unknown_error" });
+    }
+  }
   // rc-7.1 D10: one read places every candidate whose row carries no usable
   // property geography (auto-replies, follow-ups, inbox rows carry only a
   // property_id). A failed read leaves the row to its stored zone — or a hold.
@@ -1064,6 +1189,7 @@ export async function loadRunnableSendQueueRows(limit = 50, deps = {}) {
   const seen_batch_dedupe_keys = new Set();
   let batch_duplicate_suppressed_count = 0;
   let preclaim_scanned_count = 0;
+  let preclaim_held_back_count = 0;
   let preclaim_outside_window_excluded_count = 0;
   let preclaim_retry_pending_excluded_count = 0;
   let preclaim_paused_name_missing_count = 0;
@@ -1117,6 +1243,14 @@ export async function loadRunnableSendQueueRows(limit = 50, deps = {}) {
 
   for (const row of sortQueuedRows(raw_rows)) {
     preclaim_scanned_count += 1;
+    // Rows the run could not finish checking this tick (unfinished resume drain or lifecycle
+    // cleanup). Not touched and not counted towards the limit: the next tick checks them again.
+    const holdback_reason = typeof deps.holdBackRow === "function" ? deps.holdBackRow(row) : null;
+    if (holdback_reason) {
+      preclaim_held_back_count += 1;
+      skipped.push({ id: row?.id || null, reason: holdback_reason, row });
+      continue;
+    }
     const decision = shouldRunSendQueueRow(row, now);
     if (!decision.ok) {
       if (decision.reason === "next_retry_pending") {
@@ -1224,6 +1358,7 @@ export async function loadRunnableSendQueueRows(limit = 50, deps = {}) {
     preclaim_paused_invalid_count,
     preclaim_paused_max_retries_count,
     preclaim_scanned_count,
+    preclaim_held_back_count,
     skipped_invalid_phone_count,
     skipped_missing_body_count,
     eligible_claim_count: Math.min(runnable.length, requested_limit),
@@ -3110,6 +3245,8 @@ export async function reconcileCanonicalQueueLifecycle(options = {}) {
   const lease_cutoff = new Date(new Date(now).getTime() - lease_minutes * 60 * 1000).toISOString();
   const max_rows = Math.max(Number(options.max_rows ?? 500), 1);
   const dry_run = Boolean(options.dry_run);
+  // Optional wall-clock budget for the writes (the queue runner passes one; the reconcile cron does not).
+  const apply_deadline_ms = Number(options.time_budget_ms) > 0 ? Date.now() + Number(options.time_budget_ms) : null;
 
   const { data: active_rows, error: active_error } = await supabase
     .from(SEND_QUEUE_TABLE)
@@ -3349,6 +3486,7 @@ export async function reconcileCanonicalQueueLifecycle(options = {}) {
       // Annotate only. The row stays expired; its evidence is preserved.
       updates.push({
         id: row.id,
+        observed_status: "expired",
         patch: {
           metadata: {
             ...metadata,
@@ -3459,26 +3597,27 @@ export async function reconcileCanonicalQueueLifecycle(options = {}) {
     const key = String(entry.id);
     if (!deduped_map.has(key)) deduped_map.set(key, entry);
   }
-  const deduped_updates = Array.from(deduped_map.values());
+  const observed_status_by_id = new Map(rows.map((row) => [String(row.id), row.queue_status]));
+  const deduped_updates = Array.from(deduped_map.values()).map((entry) => ({
+    ...entry,
+    observed_status: observed_status_by_id.get(String(entry.id)) || entry.observed_status || null,
+  }));
 
   let blocked_expiration_count = 0;
   let applied_patch_count = 0;
+  let deferred_row_ids = [];
 
   if (!dry_run) {
-    for (const { id, patch, expect, lease_manual_review } of deduped_updates) {
-      const patch_result = await applySendQueueLifecyclePatch(supabase, {
-        id,
-        patch,
-        expect,
-        context: lifecycle_context,
-      });
-      if (patch_result.blocked) {
-        blocked_expiration_count += 1;
-      } else if (patch_result.applied) {
-        applied_patch_count += 1;
+    const applied = await applyLifecycleUpdates(supabase, deduped_updates, {
+      context: lifecycle_context,
+      deadline_ms: apply_deadline_ms,
+      onApplied: async ({ id, lease_manual_review }) => {
         if (lease_manual_review) await raiseLeaseManualReviewItem({ id, ...lease_manual_review, now }, options);
-      }
-    }
+      },
+    });
+    applied_patch_count = applied.applied;
+    blocked_expiration_count = applied.blocked;
+    deferred_row_ids = applied.deferred_ids;
   }
 
   // AGENT-TEXT RECOVERY (founder 2026-12-22): once the brake is clear, an agent reply the brake held does not wait in
@@ -3513,6 +3652,8 @@ export async function reconcileCanonicalQueueLifecycle(options = {}) {
     blocked_expiration_count,
     future_row_expiration_blocked,
     lock_conflicts: 0,
+    // decided but not written inside the caller's time budget: must not be sent this tick
+    deferred_row_ids,
     send_brake_state: brakeState,
     brake_held_rows,
     brake_rows_held_for_reauthorization,
