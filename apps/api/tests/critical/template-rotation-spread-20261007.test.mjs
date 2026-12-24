@@ -20,6 +20,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { renderOutboundTemplate } from "@/lib/domain/outbound/supabase-candidate-feeder.js";
 import {
+  DAILY_CAP_UNCOUNTED_STATUSES,
   GOVERNANCE_REASONS,
   UNGOVERNED_POLICY,
   applyGovernance,
@@ -165,27 +166,74 @@ test("one verdict: enqueue-one (applyGovernance default) still fails closed; the
   assert.equal(evaluateRotationEligibility({ ...t, template_id: "200001" }, GOVERNANCE.get("200001"), { ungoverned: UNGOVERNED_POLICY.ALLOW }).ok, false, "paused stays paused");
 });
 
-test("daily usage: only capped sendable ids are counted, from the UTC day start, one head count each", async () => {
-  assert.deepEqual(cappedSendableTemplateIds(GOVERNANCE), ["204273", "204529", "207985", "208481", "211393"]);
-  assert.equal(utcDayStartIso("2026-10-07T23:59:00-05:00"), "2026-10-08T00:00:00.000Z");
-  const calls = [];
-  const supabase = {
+// PostgREST-shaped send_queue read: applies every filter, caps a page at maxRows whatever was asked.
+function usageStore(rows, { maxRows = 1000, failOnRequest = null } = {}) {
+  const requests = [];
+  return {
+    requests,
     from(table) {
-      const q = { table, filters: [] };
-      const b = {
-        select(_c, opts) { q.opts = opts; return b; },
-        eq(c, v) { q.filters.push(["eq", c, v]); return b; },
-        gte(c, v) { q.filters.push(["gte", c, v]); return b; },
-        not(c, op, v) { q.filters.push(["not", c, op, v]); calls.push(q); return Promise.resolve({ count: q.filters[0][2] === "208481" ? 12 : 0, error: null }); },
+      assert.equal(table, "send_queue");
+      const filters = [];
+      let limit = Infinity;
+      const q = {
+        select(columns, opts) { assert.equal(opts?.head, undefined, "rows, not one count per template"); assert.equal(columns, "id,template_id"); return q; },
+        gte(c, v) { filters.push((r) => r[c] >= v); return q; },
+        gt(c, v) { filters.push((r) => r[c] > v); return q; },
+        not(c, op, v) {
+          filters.push(op === "is" ? (r) => r[c] !== v : (r) => r[c] !== null && !v.slice(1, -1).split(",").includes(r[c]));
+          return q;
+        },
+        order(c, { ascending }) { assert.equal(c, "id"); assert.equal(ascending, true); return q; },
+        limit(n) { limit = n; return q; },
+        then(resolve) {
+          requests.push(1);
+          if (failOnRequest === requests.length) return resolve({ data: null, error: new Error("read failed") });
+          const data = rows.filter((r) => filters.every((f) => f(r))).sort((x, y) => (x.id < y.id ? -1 : 1)).slice(0, Math.min(limit, maxRows));
+          return resolve({ data: data.map(({ id, template_id }) => ({ id, template_id })), error: null });
+        },
       };
-      return b;
+      return q;
     },
   };
-  const used = await loadTemplateUsedToday(supabase, ["208481", "211393"], NOW);
-  assert.equal(used.get("208481"), 12);
-  assert.equal(used.get("211393"), 0);
-  assert.ok(calls.every((c) => c.table === "send_queue" && c.opts?.head === true && c.filters.some((f) => f[0] === "gte" && f[2] === "2026-10-07T00:00:00.000Z")));
-  await assert.rejects(loadTemplateUsedToday({ from: () => ({ select: () => ({ eq: () => ({ gte: () => ({ not: async () => ({ error: new Error("x") }) }) }) }) }) }, ["1"], NOW));
+}
+const rowId = (i) => `row-${String(i).padStart(6, "0")}`;
+
+test("daily usage: only capped sendable ids are counted, from the UTC day start, uncounted states excluded", async () => {
+  assert.deepEqual(cappedSendableTemplateIds(GOVERNANCE), ["204273", "204529", "207985", "208481", "211393"]);
+  assert.equal(utcDayStartIso("2026-10-07T23:59:00-05:00"), "2026-10-08T00:00:00.000Z");
+  const row = (i, template_id, queue_status = "sent", created_at = "2026-10-07T10:00:00.000Z") => ({ id: rowId(i), template_id, queue_status, created_at });
+  const store = usageStore([
+    row(1, "208481"), row(2, "208481", "queued"), row(3, "208481", "failed"),
+    row(4, "208481", "sent", "2026-10-06T23:59:59.999Z"), // yesterday (UTC)
+    ...DAILY_CAP_UNCOUNTED_STATUSES.map((status, i) => row(10 + i, "208481", status)),
+    row(30, "208481", null), // a null status never matched the count's NOT IN either
+    row(31, "999999"), row(32, null), // not asked for / no template
+  ]);
+  const used = await loadTemplateUsedToday(store, ["208481", "211393"], NOW);
+  assert.deepEqual([...used], [["208481", 3], ["211393", 0]]);
+});
+
+test("daily usage: 1,000 capped templates cost a handful of requests, and a low max-rows never truncates the figure", async () => {
+  const ids = Array.from({ length: 1000 }, (_, i) => String(300000 + i));
+  const rows = Array.from({ length: 2600 }, (_, i) => ({ id: rowId(i), template_id: ids[i % 1000], queue_status: "sent", created_at: "2026-10-07T10:00:00.000Z" }));
+  for (const [maxRows, expected_requests] of [[1000, 4], [400, 8]]) {
+    const store = usageStore(rows, { maxRows });
+    const used = await loadTemplateUsedToday(store, ids, NOW);
+    assert.equal(used.size, 1000);
+    assert.equal(used.get(ids[0]), 3);
+    assert.equal(used.get(ids[999]), 2);
+    assert.equal([...used.values()].reduce((a, b) => a + b, 0), 2600);
+    assert.equal(store.requests.length, expected_requests);
+  }
+});
+
+test("daily usage: a failed read on any page throws; nothing capped asks nothing", async () => {
+  const rows = Array.from({ length: 1500 }, (_, i) => ({ id: rowId(i), template_id: "1", queue_status: "sent", created_at: "2026-10-07T10:00:00.000Z" }));
+  await assert.rejects(loadTemplateUsedToday(usageStore(rows, { failOnRequest: 1 }), ["1"], NOW));
+  await assert.rejects(loadTemplateUsedToday(usageStore(rows, { failOnRequest: 2 }), ["1"], NOW));
+  const store = usageStore(rows);
+  assert.equal((await loadTemplateUsedToday(store, [], NOW)).size, 0);
+  assert.equal(store.requests.length, 0);
 });
 
 // ── Planner wiring (createCampaignQueuePlan) ─────────────────────────────────

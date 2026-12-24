@@ -348,24 +348,38 @@ export function cappedSendableTemplateIds(governanceById = new Map()) {
   return ids.sort();
 }
 
+const USED_TODAY_PAGE = 1000;
+
 /**
- * Sends placed today (UTC day) per capped template: one head-count per id
- * (the capped set is tens of rows), so PostgREST's max-rows never truncates
- * the figure. Throws on a read failure — an unmeasured cap is not "zero used".
+ * Sends placed today (UTC day) per capped template: ONE paged read of today's
+ * counted rows, tallied here. (It was one count request per template, written
+ * for tens of capped templates; production has about 1,000, which made it half
+ * of all database requests.) Pages follow the last id and end only on an empty
+ * page, so PostgREST's max-rows can shorten a page but never the figure.
+ * Throws on a read failure — an unmeasured cap is not "zero used".
  */
 export async function loadTemplateUsedToday(supabase, templateIds = [], nowIso = new Date().toISOString()) {
+  const used = new Map(templateIds.map((templateId) => [String(templateId), 0]));
+  if (!used.size) return used;
   const since = utcDayStartIso(nowIso);
   const excluded = `(${DAILY_CAP_UNCOUNTED_STATUSES.join(",")})`;
-  const used = new Map();
-  await Promise.all(templateIds.map(async (templateId) => {
-    const { count, error } = await supabase
+  let last_id = null;
+  for (;;) {
+    let query = supabase
       .from("send_queue")
-      .select("id", { count: "exact", head: true })
-      .eq("template_id", String(templateId))
+      .select("id,template_id")
       .gte("created_at", since)
+      .not("template_id", "is", null)
       .not("queue_status", "in", excluded);
+    if (last_id !== null) query = query.gt("id", last_id);
+    const { data, error } = await query.order("id", { ascending: true }).limit(USED_TODAY_PAGE);
     if (error) throw error;
-    used.set(String(templateId), Number(count || 0));
-  }));
-  return used;
+    if (!Array.isArray(data)) throw new Error("template_daily_usage_unreadable");
+    if (!data.length) return used;
+    for (const row of data) {
+      const templateId = String(row.template_id);
+      if (used.has(templateId)) used.set(templateId, used.get(templateId) + 1);
+    }
+    last_id = data[data.length - 1].id;
+  }
 }
