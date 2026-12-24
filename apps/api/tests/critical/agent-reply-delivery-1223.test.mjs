@@ -391,6 +391,35 @@ test('L3 review 5cb8bffe: the runner\'s release after its own cancel applies the
   assert.equal((await releaseCancelledAgentTextRow({ from() { throw new Error('down') }, rpc() { throw new Error('down') } }, { row: answer(A, '+10000000000'), reason: 'r' })).ok, false)
 })
 
+test('L3 review 73c3b869: the runner\'s release leaves the reservation when the history is unreadable (OUTBOUND_HISTORY_UNREADABLE), never "unanswered"', async () => {
+  const row = Q(A, { thread_key: '+10000000000', metadata: { agent_text: { purpose: 'reply', in_reply_to_message_id: `in-${A.slice(0, 4)}` } } })
+  const left = { ok: false, code: 'OUTBOUND_HISTORY_UNREADABLE', allowance_released: false }
+  const release = (sb, r = row) => releaseCancelledAgentTextRow(sb, { row: r, reason: 'row_gate_agent_text_expired' })
+  // control: with a readable history the same row IS released, so each refusal below is the unreadable history's doing
+  const open = fake({ tables: tables3(), rpcs: releaseOk })
+  assert.equal((await release(open)).ok, true)
+  assert.deepEqual(releasedIds(open), [A])
+  // the inbound is unknown
+  const t = tables3(); t.message_events = t.message_events.filter((m) => m.id !== `in-${A.slice(0, 4)}`)
+  const unknown = fake({ tables: t, rpcs: releaseOk })
+  assert.deepEqual(await release(unknown), left)
+  assert.deepEqual(releasedIds(unknown), [])
+  // the inbound is on another thread than the row
+  const other = fake({ tables: tables3(), rpcs: releaseOk })
+  assert.deepEqual(await release(other, { ...row, thread_key: '+19999999999' }), left)
+  assert.deepEqual(releasedIds(other), [])
+  // the database answers an error: on the inbound read (the 1st), then on the outbound-history read (the 2nd)
+  for (const failing of [1, 2]) {
+    const sb = fake({ tables: tables3(), rpcs: releaseOk })
+    let reads = 0
+    const failed = { select: () => failed, eq: () => failed, gt: () => failed, limit: async () => ({ data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' } }) }
+    const client = { rpc: (...a) => sb.rpc(...a), from: (table) => (table === 'message_events' && ++reads === failing ? failed : sb.from(table)) }
+    assert.deepEqual(await release(client), left, `read ${failing}`)
+    assert.equal(reads, failing, 'the failing read was reached')
+    assert.deepEqual(releasedIds(sb), [], `read ${failing}`)
+  }
+})
+
 test('L3 sweep: the database writer can still refuse; nothing is reported released', async () => {
   const sb = fake({ tables: tables3(), rpcs: { lc_agent_text_release_unsent: () => ({ data: { ok: false, code: 'PROVIDER_ATTEMPT_EVIDENCE', delivery_state: 'uncertain' }, error: null }) } })
   const out = await releaseStrandedAgentTextAllowances(sb, { now: NOW3 })
