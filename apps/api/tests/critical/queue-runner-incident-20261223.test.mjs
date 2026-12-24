@@ -1,0 +1,369 @@
+/**
+ * Incident 2026-12-23 23:54:57Z: automatic texting stopped. A cron starts a queue run every minute with
+ * no overlap check. Each run first did unlocked planning work, then spent its 300 s lock on one PATCH
+ * per overdue row, so runs piled up and nothing was sent.
+ *
+ * These tests run the REAL runSendQueue, lifecycle reconcile, resume drain, row loader and lock guard
+ * against a store with simulated latency on a virtual clock (tests/helpers/queue-incident-world.mjs).
+ * Only the per-row send (claim, last lock check, provider) and the planner's page are stand-ins.
+ */
+import "../helpers/critical-test-environment.mjs";
+import test, { afterEach, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+
+import { runSendQueue } from "@/lib/domain/queue/run-send-queue.js";
+import { applyResumeDrain } from "@/lib/domain/queue/apply-resume-drain.js";
+import { __resetRunLockTestDeps } from "@/lib/domain/runs/run-locks.js";
+import { makeLiveQueueSystemValue } from "../helpers/queue-run-test-harness.js";
+import { makeWorld, queueRow, sleep, startClock } from "../helpers/queue-incident-world.mjs";
+
+const NOW = "2026-12-23T18:00:00.000Z"; // noon in Chicago
+const START = Date.parse(NOW);
+const MINUTE = 60_000;
+
+let clock;
+beforeEach(() => { __resetRunLockTestDeps(); clock = startClock(NOW); });
+afterEach(() => clock.stop());
+
+function deps(world, overrides = {}) {
+  return {
+    getSystemFlag: async () => true,
+    getSystemValue: makeLiveQueueSystemValue(),
+    supabaseClient: world.supabase,
+    applyResumeDrain,
+    processSendQueueItem: world.processSendQueueItem,
+    recordSystemAlert: async () => ({}),
+    resolveSystemAlert: async () => ({}),
+    info: () => {},
+    warn: (event, detail) => (world.warnings ||= []).push({ event, detail }),
+    error: (event, detail) => (world.errors ||= []).push({ event, detail }),
+    firstTouchPlanner: false,
+    readFollowUpLifecycleSwitch: async () => "off",
+    ...overrides,
+  };
+}
+// The cron: a run every minute, whatever the others are doing.
+function startRun(world, results, overrides) {
+  const started = Date.now();
+  const run = { started, ended: null, result: null };
+  results.push(run);
+  runSendQueue({ limit: 50, now: new Date(started).toISOString() }, deps(world, overrides)).then(
+    (result) => { run.result = result; run.ended = Date.now(); },
+    (error) => { run.result = { threw: error }; run.ended = Date.now(); },
+  );
+  return run;
+}
+async function cron(world, minutes, overrides) {
+  const runs = [];
+  for (let i = 0; i < minutes; i += 1) {
+    startRun(world, runs, overrides);
+    await clock.run(MINUTE);
+  }
+  for (const run of runs) assert.equal(run.result?.threw, undefined, run.result?.threw?.stack);
+  return runs;
+}
+// The incident's queue: 1,100 overdue `scheduled` rows, and 20 texts that are due right now.
+function incidentQueue() {
+  const rows = [];
+  for (let i = 0; i < 1100; i += 1) rows.push(queueRow(`old-${i}`, { now: NOW, overdue_minutes: 600 + (i % 300), queue_status: "scheduled" }));
+  for (let i = 0; i < 20; i += 1) rows.push(queueRow(`due-${5000 + i}`, { now: NOW, overdue_minutes: 2 }));
+  return rows;
+}
+// A planner page as in production: 500 candidates, one after another, three calls each. Like the real
+// planner it stops at its time budget when it is given one.
+const plannerPage = (world) => async ({ time_budget_ms } = {}) => {
+  const started = Date.now();
+  let examined = 0;
+  for (; examined < 500; examined += 1) {
+    if (time_budget_ms && examined && Date.now() - started >= time_budget_ms) break;
+    for (let call = 0; call < 3; call += 1) await world.supabase.from("planner_reads").select("id").limit(1);
+  }
+  return { code: "FIRST_TOUCH_PAGE_DONE", mode: "live", page: { examined } };
+};
+const firstSendMs = (world) => (world.provider.length ? world.provider[0].at - START : Infinity);
+const assertEachRowSentOnce = (world) => {
+  const ids = world.provider.map((send) => send.id);
+  assert.equal(new Set(ids).size, ids.length, "no row reached the provider twice");
+};
+
+// ── Reproduction. On the base commit all three fail (the first text goes out after 5 min 52 s, never, never) ──
+
+test("reproduction: 1,100 overdue rows, 100 ms per database call, a run every minute: texts go out within the first minute", async () => {
+  const world = makeWorld({ tables: { send_queue: incidentQueue() }, latency_ms: 100 });
+  await cron(world, 6, { firstTouchPlanner: true, runFirstTouchSilencePass: plannerPage(world) });
+  assert.ok(firstSendMs(world) < MINUTE, `first text after ${firstSendMs(world)} ms`);
+  assert.equal(world.provider.filter((send) => send.id.startsWith("due-")).length, 20, "every text that was due went out");
+  assertEachRowSentOnce(world);
+  for (const send of world.provider.filter((s) => s.id.startsWith("old-"))) {
+    assert.ok(world.row(send.id).metadata.resume_drain, "an overdue row is sent only after the drain gave it a new time");
+  }
+});
+
+test("reproduction: 3 s per call (production cleaned 16 to 27 rows a minute): texts still go out", async () => {
+  const world = makeWorld({ tables: { send_queue: incidentQueue() }, latency_ms: 3000 });
+  await cron(world, 12, { firstTouchPlanner: true, runFirstTouchSilencePass: plannerPage(world) });
+  assert.ok(firstSendMs(world) < 5 * MINUTE, `first text after ${firstSendMs(world)} ms`);
+  assertEachRowSentOnce(world);
+});
+
+test("reproduction: the row cleanup alone (planner off), 3 s per call, for 12 minutes: texts still go out", async () => {
+  const world = makeWorld({ tables: { send_queue: incidentQueue() }, latency_ms: 3000 });
+  await cron(world, 12);
+  assert.ok(firstSendMs(world) < 5 * MINUTE, `first text after ${firstSendMs(world)} ms`);
+});
+
+// ── One run at a time ──
+
+test("overlap: a run arriving while another works returns after one lock call; both together send each row once", async () => {
+  const rows = Array.from({ length: 12 }, (_, i) => queueRow(`r-${i}`, { now: NOW }));
+  const world = makeWorld({ tables: { send_queue: rows }, latency_ms: 100 });
+  const runs = [];
+  startRun(world, runs);
+  await clock.run(2000);
+  const before = world.requests.length;
+  const second = [];
+  const other = makeWorld(); // count the second run's own calls: same store and lock, separate counter
+  const client = { from: (t) => { other.requests.push(t); return world.supabase.from(t); }, rpc: (n, a) => { other.requests.push(n); return world.supabase.rpc(n, a); } };
+  startRun(world, second, { supabaseClient: client });
+  await clock.run(1000);
+  assert.ok(world.requests.length > before);
+  assert.equal(second[0].result.reason, "global_execution_lock_held");
+  assert.equal(second[0].result.sent_count, 0);
+  assert.deepEqual(other.requests.filter((name) => name !== "system_control"), ["queue_acquire_global_execution_lock"], "one lock call, no other work");
+  await clock.run(MINUTE);
+  assert.equal(runs[0].result.sent_count, 12);
+  assertEachRowSentOnce(world);
+});
+
+test("two runs started at the same instant: one sends, the other returns; planning and materialization run once, not twice at the same time", async () => {
+  const rows = Array.from({ length: 6 }, (_, i) => queueRow(`r-${i}`, { now: NOW }));
+  const world = makeWorld({ tables: { send_queue: rows }, latency_ms: 100 });
+  let active = 0; let most = 0; const planned = [];
+  const planner = async () => {
+    active += 1; most = Math.max(most, active);
+    for (let i = 0; i < 30; i += 1) { await sleep(5000); planned.push(i); } // 150 s: three more runs arrive meanwhile
+    active -= 1;
+    return { code: "FIRST_TOUCH_PAGE_DONE" };
+  };
+  const runs = [];
+  startRun(world, runs, { firstTouchPlanner: true, runFirstTouchSilencePass: planner });
+  startRun(world, runs, { firstTouchPlanner: true, runFirstTouchSilencePass: planner });
+  await clock.run(20_000);
+  assert.deepEqual(runs.map((r) => r.result?.reason || "working").sort(), ["global_execution_lock_held", "working"]);
+  assert.equal(world.lock, null, "the send lock is free while the first run still plans");
+  world.rows("send_queue").push(queueRow("r-late", { now: NOW }));
+  await clock.run(40_000);
+  for (let i = 0; i < 3; i += 1) { startRun(world, runs, { firstTouchPlanner: true, runFirstTouchSilencePass: planner }); await clock.run(MINUTE); }
+  assert.equal(most, 1, "never two planners at once");
+  assert.ok(world.provider.some((send) => send.id === "r-late"), "a run sends while an earlier run still plans");
+  assertEachRowSentOnce(world);
+});
+
+test("planning can never delay or stop a send: a planner that hangs or throws comes after the texts", async () => {
+  for (const planner of [() => new Promise(() => {}), async () => { throw new Error("planner down"); }]) {
+    __resetRunLockTestDeps();
+    const world = makeWorld({ tables: { send_queue: [queueRow("r-1", { now: new Date().toISOString() })] }, latency_ms: 100 });
+    const at_planner = [];
+    const runs = [];
+    const overrides = { firstTouchPlanner: true, runFirstTouchSilencePass: (...a) => { at_planner.push([world.provider.length, world.lock]); return planner(...a); } };
+    startRun(world, runs, overrides);
+    await clock.run(MINUTE);
+    assert.deepEqual(at_planner, [[1, null]], "the text was out and the lock released before planning began");
+    world.rows("send_queue").push(queueRow("r-2", { now: new Date().toISOString() }));
+    startRun(world, runs, overrides);
+    await clock.run(MINUTE);
+    assert.equal(world.provider.length, 2);
+  }
+});
+
+test("follow-up materialization works in small batches until nothing is due, and stops at its time budget without a daily limit", async () => {
+  const run = async (due, budget) => {
+    __resetRunLockTestDeps();
+    const world = makeWorld({ latency_ms: 0 });
+    const made = [];
+    const materialize = async ({ limit }) => {
+      await sleep(1000);
+      const batch = Array.from({ length: Math.min(limit, due - made.length) }, (_, i) => ({ intent_id: `i-${made.length + i}`, code: "MATERIALIZED" }));
+      made.push(...batch);
+      return { code: "PASS", counts: { claimed: batch.length }, results: batch };
+    };
+    const runs = [];
+    const overrides = { readFollowUpLifecycleSwitch: async () => "live", runFollowUpMaterialization: materialize, ...(budget ? { materializationBudgetMs: budget } : {}) };
+    startRun(world, runs, overrides);
+    await clock.run(MINUTE);
+    const first = made.length;
+    startRun(world, runs, overrides);
+    await clock.run(MINUTE);
+    return [first, made.length];
+  };
+  assert.deepEqual(await run(23), [23, 23]);
+  assert.deepEqual(await run(23, 2000), [10, 20], "the next pass continues where the budget ended this one");
+});
+
+// ── Crash recovery and lock loss ──
+
+test("crash: a run that dies holding the lock blocks others for the lock's 300 s only, then sending resumes by itself", async () => {
+  const world = makeWorld({ tables: { send_queue: [queueRow("r-1", { now: NOW })] }, latency_ms: 100 });
+  world.lock = { token: "crashed-run", owner_type: "unrestricted", heartbeat_at: START };
+  const runs = await cron(world, 7);
+  assert.deepEqual(runs.map((r) => r.result.reason || "sent"), ["global_execution_lock_held", "global_execution_lock_held", "global_execution_lock_held", "global_execution_lock_held", "global_execution_lock_held", "sent", "sent"]);
+  assert.equal(world.provider.length, 1);
+});
+
+test("lock lost between two rows: nothing more is sent, the new holder's lock is not released, no completed run is recorded, nothing is planned", async () => {
+  const rows = Array.from({ length: 10 }, (_, i) => queueRow(`r-${i}`, { now: NOW }));
+  const world = makeWorld({ tables: { send_queue: rows }, latency_ms: 100 });
+  let planned = 0;
+  const runs = [];
+  startRun(world, runs, {
+    firstTouchPlanner: true,
+    runFirstTouchSilencePass: async () => { planned += 1; return {}; },
+    processSendQueueItem: async (row, d) => {
+      const sent = await world.processSendQueueItem(row, d);
+      if (world.provider.length === 3) world.lock = { token: "another-run", owner_type: "scoped_canary", heartbeat_at: Date.now() };
+      return sent;
+    },
+  });
+  await clock.run(MINUTE);
+  const { result } = runs[0];
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, "global_execution_lock_lost");
+  assert.equal(result.sent_count, 3);
+  assert.equal(world.provider.length, 3);
+  assert.equal(world.lock.token, "another-run");
+  assert.equal(world.value("queue_processor_heartbeat_at"), null);
+  assert.equal(JSON.parse(world.value("queue_runner_last_outcome")).outcome, "lock_lost");
+  assert.equal(planned, 0);
+});
+
+test("lock lost during cleanup, before any row: the run sends nothing", async () => {
+  const world = makeWorld({ tables: { send_queue: [queueRow("r-1", { now: NOW })] }, latency_ms: 100 });
+  const runs = [];
+  startRun(world, runs, { reconcileCanonicalQueueLifecycle: async () => { world.lock = { token: "another-run", heartbeat_at: Date.now() }; return { ok: true }; } });
+  await clock.run(MINUTE);
+  assert.equal(runs[0].result.reason, "global_execution_lock_lost");
+  assert.equal(world.provider.length, 0);
+});
+
+test("one row that takes longer than the lock can be trusted never reaches the provider", async () => {
+  const world = makeWorld({ tables: { send_queue: [queueRow("r-1", { now: NOW }), queueRow("r-2", { now: NOW })] }, latency_ms: 0 });
+  const runs = [];
+  startRun(world, runs, { processSendQueueItem: async (row, d) => { await sleep(280_000); return world.processSendQueueItem(row, d); } });
+  await clock.run(6 * MINUTE);
+  assert.equal(world.provider.length, 0, "the last check before the provider call refused it");
+  assert.equal(runs[0].result.reason, "global_execution_lock_lost");
+});
+
+test("a lock renewal that fails counts as lost; a long healthy run keeps its lock well past 300 s", async () => {
+  const world = makeWorld({ tables: { send_queue: Array.from({ length: 10 }, (_, i) => queueRow(`r-${i}`, { now: NOW })) }, latency_ms: 0 });
+  const slow = async (row, d) => { await sleep(MINUTE); return world.processSendQueueItem(row, d); };
+  const runs = [];
+  startRun(world, runs, { processSendQueueItem: slow });
+  for (let i = 0; i < 9; i += 1) { await clock.run(MINUTE); startRun(world, runs, { processSendQueueItem: slow }); }
+  await clock.run(2 * MINUTE);
+  assert.equal(runs[0].result.sent_count, 10);
+  assert.ok(runs[0].ended - runs[0].started >= 10 * MINUTE);
+  assert.ok(runs.slice(1, 9).every((r) => r.result.reason === "global_execution_lock_held"));
+  assertEachRowSentOnce(world);
+
+  const broken = makeWorld({ tables: { send_queue: [queueRow("b-1", { now: new Date().toISOString() })] } });
+  let calls = 0;
+  const client = { from: broken.supabase.from, rpc: async (name, args) => (name === "queue_acquire_global_execution_lock" && (calls += 1) > 1 ? { data: null, error: { message: "timeout" } } : broken.supabase.rpc(name, args)) };
+  const failed = [];
+  startRun(broken, failed, { supabaseClient: client });
+  await clock.run(1000);
+  assert.equal(failed[0].result.reason, "global_execution_lock_lost");
+  assert.equal(broken.provider.length, 0);
+  assert.equal(broken.lock, null, "its own lock is still given back");
+});
+
+test("the lock is never stranded: an acquire whose answer was lost, a release that fails once, and a run that throws", async () => {
+  const lost_answer = makeWorld();
+  const client = { from: lost_answer.supabase.from, rpc: async (name, args) => { const r = await lost_answer.supabase.rpc(name, args); if (name === "queue_acquire_global_execution_lock") throw new Error("socket hang up"); return r; } };
+  const a = [];
+  startRun(lost_answer, a, { supabaseClient: client });
+  await clock.run(1000);
+  assert.equal(a[0].result.skipped, true);
+  assert.equal(lost_answer.lock, null);
+
+  const flaky = makeWorld();
+  let releases = 0;
+  const b = [];
+  startRun(flaky, b, { supabaseClient: { from: flaky.supabase.from, rpc: async (name, args) => (name === "queue_release_global_execution_lock" && (releases += 1) === 1 ? { data: null, error: { message: "timeout" } } : flaky.supabase.rpc(name, args)) } });
+  await clock.run(1000);
+  assert.equal(flaky.lock, null);
+
+  const throws = makeWorld();
+  const c = [];
+  startRun(throws, c, { loadRunnableSendQueueRows: async () => { throw new Error("load failed"); } });
+  await clock.run(1000);
+  assert.match(String(c[0].result.threw), /load failed/);
+  assert.equal(throws.lock, null);
+});
+
+// ── Unfinished cleanup never leaks into a send; order; heartbeats ──
+
+test("rows the resume drain could not write are not sent this tick, nor is anything else in their thread; other threads are", async () => {
+  const stale = Array.from({ length: 40 }, (_, i) => queueRow(`old-${i}`, { now: NOW, overdue_minutes: 700 }));
+  // due-1 shares old-1's phone number (same thread); due-5000 is another seller.
+  const world = makeWorld({ tables: { send_queue: [...stale, queueRow("due-1", { now: NOW }), queueRow("due-5000", { now: NOW })] }, latency_ms: 100 });
+  world.fail = (r) => (r.op === "update" && r.patch?.metadata?.resume_drain ? { message: "deadlock detected" } : null);
+  const runs = [];
+  startRun(world, runs);
+  await clock.run(MINUTE);
+  assert.deepEqual(world.provider.map((s) => s.id), ["due-5000"]);
+  assert.equal(runs[0].result.ok, true);
+  assert.equal(world.row("old-1").queue_status, "queued", "left in the queue for the next tick");
+});
+
+test("the drain cannot read the overdue rows: the run sends nothing (as before)", async () => {
+  const world = makeWorld({ tables: { send_queue: [queueRow("due-1", { now: NOW })] } });
+  const runs = [];
+  startRun(world, runs, { applyResumeDrain: async () => ({ ok: false, reason: "resume_drain_read_failed" }) });
+  await clock.run(1000);
+  assert.equal(runs[0].result.reason, "resume_drain_read_failed");
+  assert.equal(world.provider.length, 0);
+});
+
+test("rows the lifecycle cleanup had no time for are not sent this tick", async () => {
+  const world = makeWorld({ tables: { send_queue: [queueRow("due-1", { now: NOW }), queueRow("due-2", { now: NOW })] } });
+  startRun(world, [], { reconcileCanonicalQueueLifecycle: async () => ({ ok: true, deferred_row_ids: ["due-2"] }) });
+  await clock.run(1000);
+  assert.deepEqual(world.provider.map((s) => s.id), ["due-1"]);
+});
+
+test("seller replies go out first, then follow-ups by age as before", async () => {
+  const world = makeWorld({ tables: { send_queue: [
+    queueRow("f-1", { now: NOW, overdue_minutes: 60 }),
+    queueRow("f-2", { now: NOW, overdue_minutes: 30 }),
+    queueRow("a-3", { now: NOW, overdue_minutes: 1, type: "auto_reply" }),
+    queueRow("a-4", { now: NOW, overdue_minutes: 5, type: "auto_reply" }),
+  ] } });
+  startRun(world, []);
+  await clock.run(1000);
+  assert.deepEqual(world.provider.map((s) => s.id), ["a-4", "a-3", "f-1", "f-2"]);
+});
+
+test("a fresh seller reply behind more than 1,000 older due rows is still found and sent first", async () => {
+  const rows = Array.from({ length: 1050 }, (_, i) => queueRow(`f-${i}`, { now: NOW, overdue_minutes: 90 }));
+  rows.push(queueRow("a-9000", { now: NOW, overdue_minutes: 1, type: "auto_reply" }));
+  const world = makeWorld({ tables: { send_queue: rows } });
+  startRun(world, []);
+  await clock.run(5000);
+  assert.equal(world.provider[0]?.id, "a-9000");
+});
+
+test("progress: the current phase and durations are stored while the run works; the completion heartbeat only at the end", async () => {
+  const world = makeWorld({ tables: { send_queue: [queueRow("r-1", { now: NOW })] }, latency_ms: 100 });
+  const phases = [];
+  world.onRequest = () => { const phase = world.value("queue_runner_phase"); if (phase && phases.at(-1) !== phase) phases.push(phase); };
+  const runs = [];
+  startRun(world, runs, { processSendQueueItem: async (row, d) => { assert.equal(world.value("queue_processor_heartbeat_at"), null); return world.processSendQueueItem(row, d); } });
+  await clock.run(MINUTE);
+  assert.deepEqual(phases, ["gates", "lifecycle_reconcile", "lease_recovery", "resume_drain", "load_candidates", "send"]);
+  assert.ok(Date.parse(world.value("queue_runner_started_at")) - START < 1000);
+  assert.ok(world.value("queue_processor_heartbeat_at"));
+  const outcome = JSON.parse(world.value("queue_runner_last_outcome"));
+  assert.equal(outcome.outcome, "completed");
+  assert.ok(outcome.durations_ms.send > 0);
+});
