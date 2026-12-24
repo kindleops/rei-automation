@@ -242,13 +242,18 @@ function esCarved(view, m, kind, ctx) {
  *   somebody else's nuisance                 "el inquilino no deja de chingar", "cuando mi hermano deje de molestar"
  *   a refusal to sell                        "no", "no me interesa", "no está en venta", "not for sale"
  *
- * TWO LEVELS (review of 1d1da06b, 2026-12-24). These are also words people haggle, joke and make plans with ("get outta
+ * WHAT IS LEFT DECIDES (review of 1d1da06b, 2026-12-24). These are also words people haggle, joke and make plans with ("get outta
  * here! 50k?", "ya no insistan, acepto", "don't badger me, I'm thinking about it"), so the phrase alone proves nothing:
  *   confirmed   the WHOLE message is the refusal: with every hostile phrase taken out, only the closed list of words a
  *               refusal is said with is left (REFUSAL_COMPANY: courtesies, insults, "not for sale", "I told you", another
  *               request to stop). Only this level is an opt-out.
- *   uncertain   anything else is left (a price, a question, interest, a time, another channel, any unknown word). Never an
- *               opt-out: a possible one, which a person decides.
+ *   no reading  anything else is left (a price, a question, interest, a time, another channel, any unknown word): the
+ *               seller is talking to us and gets an answer, not a hold (owner rule 2026-12-24).
+ *   uncertain   anything else is left, but the phrase itself refuses OUR CONTACT and is a clause of its own: "don't
+ *               fucking text me again, 50k is an insult", "stay out of my inbox, I have a realtor" (CONTACT_REFUSAL). The
+ *               polite form of these is a stop whatever follows it, so the hostile one is not dropped: a possible
+ *               opt-out, which a person decides. "ya no insistan", "get outta here", "don't badger me" refuse the
+ *               pressure, not the contact, and are never this.
  * There is deliberately no list of friendly continuations: what is not known to be part of a refusal is not one.
  * A phrase that is not aimed at us at all (another subject or object: "I don't fucking text", "don't call the tenant",
  * "no quiero que me joda el banco"), or is narrowed by a carve of the polite form, is no reading.
@@ -329,11 +334,18 @@ export function isWholeRefusal(text, re) {
   return spans.length > 0 && !view.includes('?') && onlyRefusal(view, spans);
 }
 
+/** The phrase names writing to them, or their inbox / phone: a refusal of contact, not of the pressure or the price. */
+const CONTACT_REFUSAL = new RegExp(String.raw`\b(?:text|txt|contact|message|msg|call|hit)(?:t?ing)?\s+(?:(?:me|us)(?:\s+up)?|this\s+(?:number|phone))$|\bleave\s+(?:me|us)\b.*\balone$|\b(?:off|out\s+of|away\s+from)\s+(?:of\s+)?(?:my|our)\s+(?:phone|line|cell|inbox|texts|messages|dms)$|^(?!.*(?:molest|acos|fastidi)).*(?:\b(?:me|nos)\b.*\b(?:${S_GER})|\b(?:${S_GER})(?:me|nos))$`, 'u');
+/** ... and nothing narrows it: its clause ends there, or goes on about the outreach itself ("... again about that house"). */
+const CONTACT_REFUSAL_TAIL = /^(?:(?:again|ever|any\s*more|no\s+more|please|pls|mas|nunca|jamas|por\s+favor|porfa|(?:mas\s+)?(?:mensajes|mensajitos|textos))(?:\s+|$))*(?:$|(?:about|regarding)\s)/;
+const refusesContact = (view, h) => CONTACT_REFUSAL.test(h.said) && CONTACT_REFUSAL_TAIL.test(clauseAfter(view, h.start + h.said.length).rest.trim());
+
 function levelled(view, hits, language) {
   if (!hits.length) return null;
   // "quit messing with me??" is surprise; "can you quit texting me?" is a request
   const asked = hits.some((h) => /^[\s!.]*\?/.test(view.slice(h.end)) && !/\b(?:can|could|will|would)\s+(?:you|u)\b/.test(clauseBefore(view, h.start + 1)) && !/\b(?:can|could|will|would)\s+(?:you|u)\b/.test(view.slice(h.start, h.end)));
-  return { level: !asked && onlyRefusal(view, hits) ? 'confirmed' : 'uncertain', language, rule_id: hits[0].rule_id, span: hits[0].span };
+  const level = !asked && onlyRefusal(view, hits) ? 'confirmed' : hits.some((h) => refusesContact(view, h)) ? 'uncertain' : 'none';
+  return { level, language, rule_id: hits[0].rule_id, span: hits[0].span };
 }
 
 const ES_HOSTILE_RULES = [
@@ -416,7 +428,7 @@ function esHostileMatch(typed) {
         if (question || (/^vaya/.test(said) && /^al?\s/.test(r)) || !ES_LEAVE_TAIL.test(r) || !/^\s*(?:(?:ya|por\s+favor|porfa|mejor|pues|y|asi\s+que|cabron\w*|pendej\w*|pinches?)\s+)*$/.test(before)) continue;
       }
       const object = kind === 'request' ? ES_OBJECT.exec(view.slice(end))[0].length : 0;
-      hits.push({ rule_id: `hostile_refusal_es_${kind}`, span: said.trim(), start: m.index ?? 0, end: end + object });
+      hits.push({ rule_id: `hostile_refusal_es_${kind}`, span: said.trim(), said, start: m.index ?? 0, end: end + object });
     }
   }
   return levelled(view, hits, 'Spanish');
@@ -483,7 +495,9 @@ const EN_AIMED_AT_US = new RegExp(String.raw`^\s*(?:$|[.,;!\n])|^\s+(?:${EN_US}|
 /** The word "stop" of "stop calling" is about the calls, not a carrier STOP: "stop calling me, text me instead". */
 const EN_STOP_CALLS = new RegExp(String.raw`\b(?:stop|quit|cease)\s+(?:${EN_SWEAR}\s+)?(?:calling|phoning|ringing)\b`, 'g');
 const EN_BARE_TEXT = /(?:^|[.,;!?\n]\s*)(?:just\s+|please\s+)?text\s*[.!]*(?=$|[.,;!\n])/;
-const enHostileTextOk = (view) => { const rest = view.replace(EN_STOP_CALLS, ' no calls '); return enTextOk(rest) || (EN_BARE_TEXT.test(rest) && !CARRIER.test(rest)); };
+/** "stop calling me AND text me": a request to text ("and texting me", "or text me" go on with the refusal). */
+const EN_CALLS_AND_TEXT = new RegExp(String.raw`(${EN_STOP_CALLS.source}(?:\s+${EN_US})?)\s+and\s+(?=(?:just\s+|please\s+)?text\s+(?:me|us)\b)`, 'g');
+const enHostileTextOk = (view) => { const rest = view.replace(EN_CALLS_AND_TEXT, '$1, ').replace(EN_STOP_CALLS, ' no calls '); return enTextOk(rest) || (EN_BARE_TEXT.test(rest) && !CARRIER.test(rest)); };
 
 /** "(don't fucking call) or text me": the rest of the same refusal. */
 const EN_OBJECT = new RegExp(String.raw`^(?:\s+(?:or|nor|and)\s+(?:${EN_BOTHER}|${EN_BOTHER_GER})(?:\s+${EN_US})?(?![\p{L}\p{N}]))?`, 'u');
@@ -508,7 +522,7 @@ function enHostileMatch(view) {
         if (!EN_ABSOLUTE.test(rest) && EN_CARVE.test(r)) continue;
       }
       const object = kind === 'request' ? EN_OBJECT.exec(view.slice(end))[0].length : 0;
-      hits.push({ rule_id: `hostile_refusal_en_${kind}`, span: said.replace(/^[\s.,;!?]+/, '').trim(), start: idx, end: end + object });
+      hits.push({ rule_id: `hostile_refusal_en_${kind}`, span: said.replace(/^[\s.,;!?]+/, '').trim(), said, start: idx, end: end + object });
     }
   }
   return levelled(view, hits, 'English');
@@ -550,12 +564,19 @@ export function englishOptOut(text) {
 /**
  * A hostile refusal of further contact, for the classification-level reading (multilingual-contact-revocation.js), so the
  * inbound webhook that writes the stop list and every isStopRequest gate read one class.
- * `level` 'confirmed' is an opt-out; 'uncertain' is never one (a possible opt-out: a person decides).
+ * `level` 'confirmed' is an opt-out; 'uncertain' is never one (a possible opt-out: a person decides). A phrase said with
+ * anything else that does not itself refuse contact is null: no reading.
  * @returns {{ level: 'confirmed'|'uncertain', language: 'Spanish'|'English', rule_id: string, span: string } | null}
  */
 export function matchHostileRefusal(text) {
+  const found = hostileReadings(text);
+  return found.find((h) => h.level === 'confirmed') ?? found.find((h) => h.level === 'uncertain') ?? null;
+}
+
+/** Is a hostile phrase said to us at all, whatever else is said? No reading by itself: only next to an agent's report. */
+export const hasHostilePhrase = (text) => hostileReadings(text).length > 0;
+
+function hostileReadings(text) {
   const es_view = spanishView(text);
-  if (!es_view) return null;
-  const found = [esHostileMatch(es_view), enHostileMatch(enView(text))].filter(Boolean);
-  return found.find((h) => h.level === 'confirmed') ?? found[0] ?? null;
+  return es_view ? [esHostileMatch(es_view), enHostileMatch(enView(text))].filter(Boolean) : [];
 }

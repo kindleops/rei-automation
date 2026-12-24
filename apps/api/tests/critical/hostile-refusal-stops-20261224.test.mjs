@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 import { classify } from '@/lib/domain/classification/classify.js'
 import { isStopRequest } from '@/lib/domain/conversation-ai/stop-request.js'
 import { readStop } from '@/lib/domain/conversation-ai/stop-reading.js'
-import { matchHostileRefusal } from '@/lib/domain/conversation-ai/stop-request-class.js'
+import { hasHostilePhrase, matchHostileRefusal } from '@/lib/domain/conversation-ai/stop-request-class.js'
 
 const intentOf = async (text) => classify(text, null, { heuristicOnly: true })
 const SUPPRESSES = new Set(['opt_out'])
@@ -120,7 +120,8 @@ test('the carves of the polite forms hold for the hostile ones: time, topic, thi
 test('linear on a long hostile message', () => {
   const long = `${'no quiero que quit '.repeat(400)}deja de estar chingando`
   const at = Date.now()
-  assert.ok(matchHostileRefusal(long))
+  assert.ok(hasHostilePhrase(long))
+  matchHostileRefusal(long)
   assert.ok(Date.now() - at < 1000, `took ${Date.now() - at} ms`)
 })
 

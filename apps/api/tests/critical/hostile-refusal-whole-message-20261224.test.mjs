@@ -70,7 +70,7 @@ test('wordings an OLDER word list already calls an opt-out: this class never con
     "my tenant won't stop calling me", 'you can stop texting now, I agree to the price', 'no me chingues, dame mas', 'ya no me insista, sí la vendo', 'no me este jodiendo, 50 mil es nada', 'no me estés chingando, vale 200', 'no me esté mandando ofertas bajas',
     'deja de chingar y dame 200', 'deje de estar chingando y mandeme el contrato', 'deja de joder y dime cuanto', 'deja de joder con la oferta baja', 'deje de insistir en 100, quiero 150', 'dejen de insistir en bajar el precio', 'deje de estar mandando ofertas bajas',
     'deje de estar escribiendo y llameme', 'deja de estar mandando mensajes y ven a ver la casa', 'no quiero que me esten molestando los inquilinos, por eso vendo', 'no me friegue, tan bajo',
-    "don't spam me, one offer is enough", 'stay out of my inbox with the spam, text the offer here', 'Quit messing with me??', 'Quit bugging me lol', 'Get lost 👍', 'Ya no molesten, llámeme mañana', 'No molesten, mejor por whatsapp',
+    "don't spam me, one offer is enough", 'stay out of my inbox with the spam, text the offer here', 'Quit messing with me??', 'Quit bugging me lol', 'Get lost 👍', 'Ya no molesten, llámeme mañana', 'No molesten, mejor por whatsapp', 'no me fastidie, ya estoy juntando los papeles', 'no sigas molestando con 70, súbele a 95 y cerramos',
   ]) assert.equal(hostileOptOut(t), null, t)
 })
 
@@ -80,6 +80,59 @@ test('a phrase not aimed at us is no reading at all, not even a possible opt-out
     assert.equal(matchHostileRefusal(t), null, t)
     assert.equal(analyzeContactRevocation(t).possible_opt_out, null, t)
   }
+})
+
+// ── an interested seller gets an answer, not a hold ─────────────────────────
+// Owner rule 2026-12-24. be08d787 read the first list of each language as "uncertain" (a temporary hold on every send);
+// on the base they had no reading, and they have none again. The second list was written after the rule, unseen by it.
+const NO_READING = {
+  en: ["don't you ever contact me with less than 100k", 'get outta here! 50k?', "don't harass me, I said I'd call you Friday", "don't fucking call my mom, call me", "get the fuck out of here, are you serious? yes I'm interested", "don't badger me, I'm thinking about it", "don't bug me now I'm at work",
+    'no way, get outta here. How much?', "don't spam me, one offer is enough", 'get out of here, 50k? try 90k', "Get out of here! That's great news", 'quit fucking with me and make an offer', 'quit messing with us, give us a price', 'stay out of my inbox with the spam, text the offer here',
+    'Get the hell out of here, really? 150k cash? Lets do it', "don't annoy me with low offers", "don't hassle me on price", "don't hound me, I'll get back to you tomorrow", "don't pester me I need a few days to decide", "Get off my phone line I'm on the other line, will text you after"],
+  es: ['no quiero que me chinguen en el closing', 'no siga insistiendo en 80, minimo 100', 'no sigas insistiendo, 150 y ya', 'ya no insista, el viernes le firmo', 'ya no insistan, acepto', 'ya no insistas, esta bien te la vendo'],
+}
+const NO_READING_UNSEEN = {
+  en: ['Get the hell outta here lol, for real? When can you close', 'scram with the 60, bring me 95', "Don't pester me so much, the answer is yes", "Don't hound me about it, I already signed", 'shut up and get out of here!! cash?? ok im in', "don't bug me, my sister has the keys, she will show you the house",
+    "don't freaking contact me again unless it's 200k", 'Beat it, 40k. Come back with 75', "don't badger us, we both want to sell just need the paperwork", 'Kick rocks with that number, 120 and its yours'],
+  es: ['No anden molestando tanto, ya les dije que sí', 'ya no insista don, mañana le mando las fotos', 'lárguese con sus 50, tráigame 90', 'no insistas tanto, ya estoy juntando los papeles', 'ya no insistas mijo, cuánto me das', 'No sigan insistiendo, mi esposo ya aceptó', 'ya no molesten a mi mamá, háblenme a mí de la casa',
+    'no sigas chingando con 70, súbele a 95 y cerramos'],
+}
+for (const [name, table] of [['the 26 of be08d787', NO_READING], ['unseen variations', NO_READING_UNSEEN]]) for (const [language, texts] of Object.entries(table)) {
+  test(`an interested seller has no stop reading and no hold: ${name}, ${language}`, () => {
+    const wrong = []
+    for (const t of texts) {
+      const r = readStop({ text: t }); const a = analyzeContactRevocation(t)
+      if (r.confirmed || r.uncertain) wrong.push(`readStop ${r.sources}: ${t}`)
+      if (a.opt_out || a.possible_opt_out) wrong.push(`revocation: ${t}`)
+      if (matchHostileRefusal(t)) wrong.push(`class: ${t}`)
+      if (isStopRequest(t)) wrong.push(`isStopRequest: ${t}`)
+    }
+    assert.deepEqual(wrong, [])
+  })
+}
+
+test('a clear stop in the same message still wins over interest, whatever the hostile phrase around it', () => {
+  const missed = []
+  for (const [language, stops] of [['en', ['stop texting me', "don't text me again", 'remove me from your list', 'unsubscribe', 'leave me alone', 'STOP']], ['es', ['no me escriba más', 'ya no me manden mensajes', 'bórreme de su lista', 'déjeme en paz', 'no me contacte']]]) {
+    for (const t of [...NO_READING[language], ...NO_READING_UNSEEN[language]]) for (const s of stops) for (const x of [`${t}. ${s}`, `${s}. ${t}`]) {
+      const r = readStop({ text: x })
+      if (!r.confirmed && !r.uncertain) missed.push(x)
+    }
+  }
+  assert.deepEqual(missed, [])
+})
+
+test('a hostile phrase that refuses the CONTACT itself keeps its hold when more is said: the polite form is a stop too', () => {
+  for (const t of ["Don't fucking text me again, my husband just died", "Don't you ever text me again about that house, my lawyer has it", "Don't you fucking text me again, 50k is an insult", "Don't hit me up again, 50k is a joke", 'Stay out of my inbox, I have a realtor',
+    'Get the fuck off my phone, I have a realtor', 'Leave me the hell alone, 50k is a joke', 'no quiero que me anden escribiendo, mi esposo murió']) {
+    assert.equal(matchHostileRefusal(t)?.level, 'uncertain', t)
+    assert.equal(readStop({ text: t }).uncertain, true, t)
+  }
+})
+
+test('"stop calling me and text me" asks for a text; "and texting me", "or text me" go on with the refusal', () => {
+  for (const t of ['stop calling me and text me', 'stop calling me and just text me', 'stop calling and text me']) assert.equal(matchHostileRefusal(t), null, t)
+  for (const t of ['stop calling me and texting me', 'stop calling me or text me', "don't fucking call and text me", "don't fucking call or text me"]) assert.equal(isStopRequest(t), true, t)
 })
 
 test('"stop calling, text me" is a channel preference: no opt-out in the class or in the classifier', async () => {
@@ -105,14 +158,17 @@ const FOLLOW = {
   es: ['¿50 mil?', 'quiero 150 mil', '$90,000 en efectivo', '¿cuánto?', 'dígame su oferta', '¿quién es?', '¿es en serio?', 'sí me interesa', 'acepto', 'mándeme el contrato', 'lo voy a pensar', 'necesito unos días', 'llámeme el viernes', 'mañana a las 5', 'estoy en el trabajo',
     'mejor un correo', 'jaja', 'qué buena noticia', 'hágame una oferta', 'hable con mi esposa', 'sí', 'ok', 'claro', '👍', '😂', 'trato hecho', 'venga a ver la casa'],
 }
+/** These refuse the contact itself; said with more they are held, never listed (see the test above). */
+const REFUSES_CONTACT = new Set(["Don't hit me up", "Don't fucking text me", "Don't you ever text me", 'Stay out of my inbox', 'Get off my phone', 'Leave me the hell alone'])
 for (const language of ['en', 'es']) {
-  test(`grid ${language}: a hostile phrase joined to anything an ordinary seller writes is never an opt-out of this class`, () => {
+  test(`grid ${language}: a hostile phrase joined to anything an ordinary seller writes is never an opt-out of this class, and no reading unless the phrase refuses the contact`, () => {
     const wrong = []; let n = 0
     for (const p of PHRASES[language]) for (const f of [...FOLLOW[language], ...(language === 'es' ? FOLLOW.en.slice(0, 6) : FOLLOW.es.slice(0, 6))]) {
       for (const t of [`${p}, ${f}`, `${p}. ${f}`, `${p} ${f}`, `${p}! ${f}`, `${f}. ${p}`]) {
         n += 1
         if (/^ok\. /.test(t)) continue // "ok. quit bugging me" only opens the refusal
         if (hostileOptOut(t)) wrong.push(t)
+        if (!REFUSES_CONTACT.has(p) && matchHostileRefusal(t)) wrong.push(`held: ${t}`)
       }
     }
     assert.ok(n > 3000, String(n))
@@ -130,6 +186,8 @@ test('grid: the same phrases alone, or with only the words of a refusal, stay an
 // ── the agent's report ──────────────────────────────────────────────────────
 test('a dismissal reported by an agent is listed only when it is the whole message; with anything else it is held', () => {
   for (const t of ['Fuck off', 'fuck off!!', 'Fuck off asshole', 'Please go away', 'No. Fuck off', 'Fuck off 🖕', 'Vete a la verga', 'Vete a la verga pendejo', 'No vendo, váyase al carajo']) assert.equal(reported(t), 'suppress', t)
+  // no reading by itself, but next to an agent's report of a stop a person decides
+  for (const t of ['get outta here! 50k?', 'ya no insistan, acepto']) assert.equal(reported(t), 'hold', t)
   for (const t of ['lol fuck off, 50k?? its worth 200', 'fuck off with that lowball, 180k', 'vete a la verga con ese precio, dame 200']) assert.equal(reported(t), 'hold', t)
   const wrong = []
   for (const [p, language] of [['Fuck off', 'en'], ['Piss off', 'en'], ['Vete a la verga', 'es'], ['Váyase al carajo', 'es']]) for (const f of FOLLOW[language]) for (const t of [`${p}, ${f}`, `${p} ${f}`, `${f}. ${p}`]) if (!/^ok\. /.test(t) && reported(t) === 'suppress') wrong.push(t)

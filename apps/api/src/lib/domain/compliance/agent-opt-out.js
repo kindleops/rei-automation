@@ -35,7 +35,7 @@
 // gateway with a new worker is safe: it refuses those threads as before, and the worker settles whatever it hands over.
 // Roll back in the opposite order: gateways first, then the worker.
 
-import { englishOptOut, isWholeRefusal, spanishOptOut } from "../conversation-ai/stop-request-class.js";
+import { englishOptOut, hasHostilePhrase, isWholeRefusal, spanishOptOut } from "../conversation-ai/stop-request-class.js";
 import { isChannelPreferenceOnly } from "../classification/multilingual-contact-revocation.js";
 
 export const AGENT_OPT_OUT_SOURCE = "agntei_opt_out";
@@ -155,6 +155,8 @@ export function decideAgentOptOut({ claim, inbound = [], releasedAt = null, read
       return isWholeRefusal(about.message_body, DISMISSAL) ? done("suppress", "dismissal_reported_by_agent") : done("hold", "dismissal_with_more_said");
     }
     if (r.uncertain) return done("hold", "uncertain_stop", r.evidence);
+    // "get outta here! 50k?" is no reading by itself; an agent who read it as a stop is a second one, so a person decides
+    if (hasHostilePhrase(about.message_body)) return done("hold", "hostile_phrase_with_more_said");
     if (INSULT.test(body) || clean(about.detected_intent) === "hostile_or_troll") return done("hold", "insult_without_request");
     if (unusualStop(about.message_body)) return done("hold", "unusual_stop_wording");
   }
