@@ -208,6 +208,48 @@ test('planner pass: off reads nothing else; dry_run counts and never plans; live
   assert.equal((await runFirstTouchSilencePass({ supabase: broken, now: NOW, scheduleImpl, writeValues, lifecycleLiveImpl: async () => true })).code, 'FIRST_TOUCH_CONFIG_UNREADABLE')
 })
 
+test('planner time budget (incident 2026-12-23): it stops inside a page, saves the last thread it examined, and the next pass goes on from there until all are planned', async () => {
+  const all = Array.from({ length: 9 }, (_, i) => cand({ thread_key: `+1312555010${i}`, anchor_id: `a${i}` }))
+  const anchorRows = all.map((r) => ({ id: r.anchor_id, seller_first_name: 'Dana', agent_name: 'Helen', property_address: '12 Oak St', message_body: 'Hi Dana, this is Helen. Do you still own 12 Oak St?', metadata: {} }))
+  const control = { followup_first_touch_backfill_since: SINCE, [FIRST_TOUCH_MODE_KEY]: 'live' }
+  const db = chainSupabase({ system_control: control, sms_templates: S1F, campaign_autopilot_policy: [POLICY], send_queue: anchorRows }, { onRpc: (fn, args) => all.filter((r) => r.thread_key > (args.p_after_thread_key || '')) })
+  let clock = 0
+  const planned = []
+  const pass = () => runFirstTouchSilencePass({
+    supabase: db, now: NOW, nowMs: () => clock, time_budget_ms: 4000, lifecycleLiveImpl: async () => true,
+    scheduleImpl: async (thread_key) => { clock += 1000; planned.push(thread_key); return { ok: true, followup_created: true } },
+    writeValues: async (pairs) => { Object.assign(control, pairs) },
+  })
+  assert.equal((await pass()).code, 'FIRST_TOUCH_PAGE_PARTIAL')
+  assert.equal(control[FIRST_TOUCH_CURSOR_KEY].after, '+13125550103')
+  assert.equal(control[FIRST_TOUCH_REPORT_KEY], undefined)
+  assert.equal((await pass()).code, 'FIRST_TOUCH_PAGE_PARTIAL')
+  assert.equal((await pass()).code, 'FIRST_TOUCH_PASS_COMPLETE')
+  assert.deepEqual(planned, all.map((r) => r.thread_key), 'each thread once, none skipped')
+  assert.equal(control[FIRST_TOUCH_REPORT_KEY].examined, 9)
+})
+
+test('lifecycle switched off in the middle of a page (production 2026-12-24 01:36Z): nothing goes into send_queue directly, planning stops, the cursor stays', async () => {
+  const rows = [cand(), cand({ thread_key: '+13125550102', anchor_id: 'a2' })]
+  const anchorRows = rows.map((r) => ({ id: r.anchor_id, seller_first_name: 'Dana', agent_name: 'Helen', property_address: '12 Oak St', message_body: 'Hi Dana, this is Helen. Do you still own 12 Oak St?', metadata: {} }))
+  const db = chainSupabase({ system_control: { followup_first_touch_backfill_since: SINCE, [FIRST_TOUCH_MODE_KEY]: 'live', followup_execution_mode: 'off' }, sms_templates: S1F, campaign_autopilot_policy: [POLICY], send_queue: anchorRows }, { onRpc: () => rows })
+  const inserted = []
+  const client = { ...db, from: (table) => {
+    const c = db.from(table)
+    c.or = () => ({ ...c, then: (res, rej) => Promise.resolve({ data: [], error: null }).then(res, rej) }) // no opt-out history for these phones
+    for (const op of ['insert', 'upsert']) c[op] = (values) => { inserted.push({ table, values }); const done = { data: { id: 'new-row' }, error: null }; const q = { select: () => q, maybeSingle: async () => done, single: async () => done, then: (res, rej) => Promise.resolve(done).then(res, rej) }; return q }
+    return c
+  } }
+  const writes = []
+  // the page starts while the lifecycle is live; the scheduler's own read (the real one) says off
+  const r = await runFirstTouchSilencePass({ supabase: client, now: NOW, lifecycleLiveImpl: async () => true, writeValues: async (pairs) => { writes.push(pairs) } })
+  assert.equal(r.code, 'FIRST_TOUCH_LIFECYCLE_NOT_LIVE')
+  assert.equal(r.page.examined, 1)
+  assert.equal(r.page.planned, 0)
+  assert.deepEqual(inserted, [])
+  assert.deepEqual(writes, [])
+})
+
 test('kill switch: with followup_first_touch_mode off a first-touch intent is never materialized (no attempt spent) and its row is cancelled at dispatch; other kinds are untouched', async () => {
   const transitions = []
   const enqueued = []

@@ -27,6 +27,10 @@ export const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms);
 
 export function makeWorld({ tables = {}, latency_ms = 0 } = {}) {
   const store = new Map(Object.entries({ send_queue: [], system_control: [], campaigns: [], ...tables }));
+  // Sending is switched on. The lifecycle cleanup reads this from the table: without it the cleanup sees a
+  // paused queue and stamps every row instead of moving overdue rows from scheduled to queued.
+  const control = store.get("system_control");
+  if (!control.some((r) => r.key === "queue_processor_mode")) control.push({ key: "queue_processor_mode", value: "live" });
   const rowsOf = (table) => { if (!store.has(table)) store.set(table, []); return store.get(table); };
   const world = {
     latency_ms,

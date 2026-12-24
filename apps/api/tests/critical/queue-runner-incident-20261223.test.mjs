@@ -81,16 +81,17 @@ const plannerPage = (world) => async ({ time_budget_ms } = {}) => {
   return { code: "FIRST_TOUCH_PAGE_DONE", mode: "live", page: { examined } };
 };
 const firstSendMs = (world) => (world.provider.length ? world.provider[0].at - START : Infinity);
+const report = (t, world, runs) => t.diagnostic(`first text after ${firstSendMs(world) / 1000} s; ${world.provider.length} sent; ${world.requests.length} requests; ${runs.filter((r) => r.ended).length} of ${runs.length} runs finished; ${runs.filter((r) => r.result?.reason === "global_execution_lock_held").length} refused by the lock`);
 const assertEachRowSentOnce = (world) => {
   const ids = world.provider.map((send) => send.id);
   assert.equal(new Set(ids).size, ids.length, "no row reached the provider twice");
 };
 
-// ── Reproduction. On the base commit all three fail (the first text goes out after 5 min 52 s, never, never) ──
+// ── Reproduction. On the base commit all three fail (the first text goes out after 5 min 53 s, never, never) ──
 
-test("reproduction: 1,100 overdue rows, 100 ms per database call, a run every minute: texts go out within the first minute", async () => {
+test("reproduction: 1,100 overdue rows, 100 ms per database call, a run every minute: texts go out within the first minute", async (t) => {
   const world = makeWorld({ tables: { send_queue: incidentQueue() }, latency_ms: 100 });
-  await cron(world, 6, { firstTouchPlanner: true, runFirstTouchSilencePass: plannerPage(world) });
+  report(t, world, await cron(world, 6, { firstTouchPlanner: true, runFirstTouchSilencePass: plannerPage(world) }));
   assert.ok(firstSendMs(world) < MINUTE, `first text after ${firstSendMs(world)} ms`);
   assert.equal(world.provider.filter((send) => send.id.startsWith("due-")).length, 20, "every text that was due went out");
   assertEachRowSentOnce(world);
@@ -99,16 +100,17 @@ test("reproduction: 1,100 overdue rows, 100 ms per database call, a run every mi
   }
 });
 
-test("reproduction: 3 s per call (production cleaned 16 to 27 rows a minute): texts still go out", async () => {
+test("reproduction: 3 s per call (production cleaned 16 to 27 rows a minute): texts still go out", async (t) => {
   const world = makeWorld({ tables: { send_queue: incidentQueue() }, latency_ms: 3000 });
-  await cron(world, 12, { firstTouchPlanner: true, runFirstTouchSilencePass: plannerPage(world) });
+  report(t, world, await cron(world, 12, { firstTouchPlanner: true, runFirstTouchSilencePass: plannerPage(world) }));
   assert.ok(firstSendMs(world) < 5 * MINUTE, `first text after ${firstSendMs(world)} ms`);
   assertEachRowSentOnce(world);
 });
 
-test("reproduction: the row cleanup alone (planner off), 3 s per call, for 12 minutes: texts still go out", async () => {
+test("reproduction: the row cleanup alone (planner off), 3 s per call, for 12 minutes: texts still go out", async (t) => {
   const world = makeWorld({ tables: { send_queue: incidentQueue() }, latency_ms: 3000 });
-  await cron(world, 12);
+  report(t, world, await cron(world, 12));
+  assert.ok(world.requests.some((r) => r.op === "update" && r.patch?.queue_status === "queued"), "the cleanup moved overdue rows from scheduled to queued, as in production");
   assert.ok(firstSendMs(world) < 5 * MINUTE, `first text after ${firstSendMs(world)} ms`);
 });
 
@@ -271,7 +273,7 @@ test("a lock renewal that fails counts as lost; a long healthy run keeps its loc
   const client = { from: broken.supabase.from, rpc: async (name, args) => (name === "queue_acquire_global_execution_lock" && (calls += 1) > 1 ? { data: null, error: { message: "timeout" } } : broken.supabase.rpc(name, args)) };
   const failed = [];
   startRun(broken, failed, { supabaseClient: client });
-  await clock.run(1000);
+  await clock.run(MINUTE);
   assert.equal(failed[0].result.reason, "global_execution_lock_lost");
   assert.equal(broken.provider.length, 0);
   assert.equal(broken.lock, null, "its own lock is still given back");
