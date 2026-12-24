@@ -240,7 +240,7 @@ const PROPOSES_RE = new RegExp([
   "\\b(?:would|could|will|can|d')\\s*you\\s+(?:\\p{L}+\\s+)?(?:take|accept|consider|do|sell|let|go)\\b",
   "(?<![\\p{L}])(?:doy|damos|dar(?:le|te|ía|iamos|íamos|ia)?|llego|llegamos|llegar|subo|subimos|subir|aceptar[ií]a|tomar[ií]a|m[aá]ximo|tope|qu[eé]\\s+tal|qu[eé]\\s+le\\s+parecen?)(?![\\p{L}])",
 ].join('|'), 'iu')
-const NUMBER_ONLY_RE = /^\W*(?:(?:say|maybe|ok(?:ay)?|so|then|like|about)\W+)*[$~]?[0-9][0-9,]*\W*(?:cash|total|even|flat|today|now)?\W*$/i
+const NUMBER_ONLY_RE = /^\W*(?:(?:say|maybe|ok(?:ay)?|so|then|like|about|no|nah|nope|yes|yeah|i(?:'d|\s+would|'m|\s+was)?|think(?:ing)?|closer|to)\W+)*[$~]?[0-9][0-9,]*\W*(?:cash|total|even|flat|today|now|final|firm|minimum|min)?\W*$/i
 const WE_SAY_RE = /\b(?:i|we|me|us|our|my|let's)\b|(?<![\p{L}])(?:nos|nosotros|nuestr[oa]|mi|le|les)(?![\p{L}])/iu
 const FOR_IT_RE = /^\s*(?:for\s+(?:it|the\s+(?:house|home|property|place)|your)|on\s+it|(?:all\s+)?cash|por\s+(?:la|su|ella|ello)|en\s+efectivo)(?![\p{L}])/iu
 // the figure is what is agreed on: "300 works", "OK, 300 it is", "would 90 work?"
@@ -484,7 +484,7 @@ const AGREES_RE = new RegExp([
   "^\\W*(?:(?:ok|okay|yes|yeah|yep|sure|great|perfect|alright|cool|awesome|s[ií]|claro)\\W+)*(?:works\\b(?!\\s+out)|(?:i|we)\\s+can(?=\\W*$)|(?:podemos|puedo|se\\s+puede)(?=\\W*(?:$|hacerlo)))",
   "\\b(?:i|we)(?:'ll|'d|\\s+will|\\s+can|\\s+could)\\s+(?:\\p{L}+\\s+)?(?:get\\s+(?:(?:you\\s+)?there|to\\s+(?:that|it|your))|pay\\s+(?:you\\s+)?that|make\\s+(?:that|it|this)\\s+(?:happen|work))\\b",
   "(?<![\\p{L}])(?:podemos|puedo)\\s+(?:llegar\\s+a|pagar(?:le)?|dar(?:le)?)\\s+(?:eso|esa\\s+cantidad)(?![\\p{L}])",
-  "\\b(?:that|it|this|price|number|amount|which)(?:'s|\\s+is)?\\s+(?:works(?!\\s+out)|(?:totally\\s+|perfectly\\s+)?(?:doable|acceptable))\\b", '\\b(?:works|sounds\\s+(?:good|great|fair)|fine|good|great|perfect|okay|ok)\\s+(?:for|to|with|by)\\s+(?:me|us)\\b',
+  "\\b(?:that|it|this|price|number|amount|which)(?:'s|\\s+is)?\\s+(?:works(?!\\s+(?:out|with\\s+(?!me|us|our)))|(?:totally\\s+|perfectly\\s+)?(?:doable|acceptable))\\b", '\\b(?:works|sounds\\s+(?:good|great|fair)|fine|good|great|perfect|okay|ok)\\s+(?:for|to|with|by)\\s+(?:me|us)\\b',
   "\\b(?:i|we)(?:'ll|'d|\\s+can|\\s+could|\\s+will|\\s+would)?\\s+(?:totally\\s+|definitely\\s+|probably\\s+)?(?:do|make|work\\s+with|swing|handle|manage)\\s+(?:that|it|this)\\b(?!\\s+(?:for\\s+you\\s+)?(?:too|easy|quick|simple|clear|sure|tomorrow|today|tonight|later|by\\s+(?:text|email|phone)))", "\\b(?:good|happy|ok|okay|fine)\\s+with\\s+(?:that|it)\\b",
   "^\\W*(?:that(?:'s|\\s+is)\\s+|it'?s\\s+)?(?:a\\s+)?(?:very\\s+|really\\s+)?(?:fair|good|great|reasonable|perfect)\\s+(?:price|number)\\W*$",
   "\\b(?:i|we)(?:'ll|\\s+can|\\s+will|\\s+could)?\\s+(?:get|give)\\s+you\\s+that(?:\\s+(?:price|number|much))?\\W*$",
@@ -523,7 +523,7 @@ const DEFERS_RE = /\b(?:let\s+me|check|look(?:ing)?\s+(?:at|over|into)|run\s+(?:
 const ONLY_SOUNDS_GOOD_RE = /^\W*(?:(?:ok|okay|yes|yeah|great)\W+)*(?:sounds\s+(?:good|great|fair|reasonable|right)|suena\s+(?:bien|genial|justo)|perfect[oa]?)\W*(?:thanks|thank\s+you|gracias)?\W*$/i
 const WHEN_RE = /\b(?:mon|tues|wednes|thurs|fri|satur|sun)day\b|\b(?:tomorrow|today|tonight|time|morning|afternoon|evening|weekend|week|call|email|text)\b|(?<![\p{L}])(?:ma[nñ]ana|hoy|hora|lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|semana|correo)(?![\p{L}])/iu
 const DAY_RE = /\b(?:mon|tues|wednes|thurs|fri|satur|sun)day\b|\b(?:tomorrow|today|tonight|morning|afternoon|evening|weekend)\b|(?<![\p{L}])(?:ma[nñ]ana|hoy|lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo)(?![\p{L}])/iu
-const SELLER_PRICE_RE = /\b(?:want|need|ask\w*|take|least|price|offer|sell|for|minimum|firm|at|pay|do|give|offer|good|fine|ok|okay|possible|doable|get|come|go|up)\b|(?<![\p{L}])(?:quiero|queremos|pido|pedimos|precio|por|m[ií]nimo|menos|dan?|dar|pagar|ofrecer|dar[ií]an?|pagan?|pagar[ií]an?|posible|llegar?|subir|est[aá]\s+bien)(?![\p{L}])|\$|\b(?:it'?s|its|and)\s+(?:all\s+)?(?:yours|sold|a\s+deal)\b/iu
+const SELLER_PRICE_RE = /\b(?:want|need|ask\w*|take|least|price|offer|sell|for|minimum|firm|at|pay|do|give|offer|good|fine|ok|okay|possible|doable|get|come|go|up)\b|(?<![\p{L}])(?:quiero|queremos|pido|pedimos|precio|por|m[ií]nimo|menos|dan?|dar|pagar|ofrecer|dar[ií]an?|pagan?|pagar[ií]an?|posible|llegar?|subir|est[aá]\s+bien)(?![\p{L}])|\$|\b(?:it'?s|its|and)\s+(?:all\s+)?(?:yours|sold|a\s+deal)\b|\b(?:(?:what|how)\s+about|make\s+it|call\s+it|let'?s\s+say|closer\s+to|more\s+like|works?|cash|deal|counter\w*|split|meet)\b|(?<![\p{L}])(?:qu[eé]\s+tal|que\s+sean?|d[eé]jelo\s+en|m[aá]s\s+bien)(?![\p{L}])/iu
 const NOT_THE_PRICE_RE = /\b(?:rent\w*|a\s+month|monthly|per\s+month|mortgage|tax(?:es)?|hoa|insurance|owe[ds]?|owing|payoff|payment|renta|al\s+mes|impuestos|hipoteca|deb(?:o|emos)|deuda)\b/i
 /** The price(s) a seller's message states: number[] ("I want 300" → [300000]). */
 export function sellerPrices(body) {
@@ -531,6 +531,16 @@ export function sellerPrices(body) {
   return sentencesOf(t).flatMap((s) => (NOT_THE_PRICE_RE.test(s) && !/\b(?:want|asking|quiero)\b/i.test(s)) || !(SELLER_PRICE_RE.test(s) || NUMBER_ONLY_RE.test(s)) ? []
     : statedFigures(s, { priceTalk: () => true }).filter((f) => f.amount >= 10000).map((f) => f.amount))
 }
+// "tomorrow at 10", or "10 works" after we asked for a time: an hour, not 10,000
+const HOUR_RE = /(?<![$\d.,:])\b(?:1[0-2]|[1-9])\b(?![\d.,:]*\d|\s*(?:k|mil|thousand|grand)\b)/giu
+const ASKS_WHEN_RE = /\b(?:when|what\s+(?:time|day)|(?:good|best|better)\s+time|call|talk|chat|meet|free|available|come\s+by|stop\s+by)\b|(?<![\p{L}])(?:cu[aá]ndo|qu[eé]\s+(?:hora|d[ií]a)|llam\p{L}*|hablar|disponible)(?![\p{L}])/iu
+const CALLS_AT_RE = /\b(?:call|text|talk|meet|come|stop|see)\b[^.?!]{0,25}\bat\s+[0-9]{1,2}\b(?!\s*[k0-9])/iu
+const hoursHidden = (messages) => (messages || []).map((m, i, all) => {
+  if (m?.direction !== 'inbound') return m
+  const asked = all.slice(0, i).reverse().find((x) => x?.direction === 'outbound')
+  const body = norm(m.body)
+  return DAY_RE.test(body) || CALLS_AT_RE.test(body) || sentencesOf(norm(asked?.body)).some((x) => isQuestion(x) && ASKS_WHEN_RE.test(x)) ? { ...m, body: body.replace(HOUR_RE, `${HOLE}o'clock `) } : m
+})
 /**
  * The text agrees to the seller's price: by name ("we accept your price", "we'll beat any offer"), or by answering the price
  * just put on the table ("deal", "that works for us").
@@ -538,7 +548,7 @@ export function sellerPrices(body) {
  */
 export function acceptsSellerPrice(text, { messages = [], priceMessageIds = [] } = {}) {
   const t = norm(text)
-  const thread = messages || []
+  const thread = hoursHidden(messages)
   const priced = (m) => m?.direction === 'inbound' && (priceMessageIds.includes(m.id) || sellerPrices(m.body).length > 0)
   const lastOut = thread.map((m) => m.direction).lastIndexOf('outbound')
   const burst = thread.slice(thread[thread.length - 1]?.direction === 'inbound' ? lastOut + 1 : 0)
@@ -558,7 +568,7 @@ export function acceptsSellerPrice(text, { messages = [], priceMessageIds = [] }
   // messages is what a plain "that works" / "perfect" answers: the price, the seller's question or their news about the house.
   const said = burst.map((m) => norm(m.body))
   const pressed = said.some((x) => PRESSES_RE.test(x) && !NOT_ASKING_US_RE.test(x))
-  const asksSomethingElse = !justPriced && !pressed && said.some((x) => ASKS_FOR_RE.test(x))
+  const asksSomethingElse = !justPriced && !pressed && said.some((x) => ASKS_FOR_RE.test(x) || DAY_RE.test(x))
   // "300k. You can see it Tuesday" / "Yes that works, see you Tuesday": the yes answers the visit
   const aboutVisit = said.some((x) => DAY_RE.test(x))
   const answersVisit = (c) => WHEN_RE.test(c) || (aboutVisit && DAY_RE.test(t))
@@ -577,7 +587,7 @@ export function acceptsSellerPrice(text, { messages = [], priceMessageIds = [] }
 /** The one price a promised contract would carry when the text names none: the seller's latest ('to_paper'), or null. The gateway and the validator both read it here. */
 export function contractPrice(text, { messages = [], priceMessageIds = [] } = {}) {
   if (acceptsSellerPrice(text, { messages, priceMessageIds }) !== 'to_paper') return null
-  const theirs = [...(messages || [])].reverse().filter((m) => m?.direction === 'inbound').map((m) => sellerPrices(m.body)).find((p) => p.length) || []
+  const theirs = hoursHidden(messages).reverse().filter((m) => m?.direction === 'inbound').map((m) => sellerPrices(m.body)).find((p) => p.length) || []
   return new Set(theirs).size === 1 ? theirs[0] : null
 }
 
