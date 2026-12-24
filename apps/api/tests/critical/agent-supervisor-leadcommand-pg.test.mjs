@@ -187,3 +187,84 @@ test('PG supervisor: rollback removes everything (never the stop it set), and th
     await db.drop()
   }
 })
+
+// ── owner_verified (PROPOSED_20261224040000): the feed names the owner's own manual sends ──────────────────────────
+const OWNER = 'PROPOSED_20261224040000_agntei_supervisor_owner_verified'
+const LIVE_FEED = path.join(REPO_DIR, 'scripts/db/fixtures/agntei_supervisor_recent_outbound_live_20261224.sql')
+const FEED_COLUMNS = ['id', 'source', 'thread_key', 'origin', 'use_case', 'is_manual', 'status', 'created_at', 'sent_at', 'body_hash', 'contact_closed_at', 'contact_closed_reason', 'thread_locked_at', 'provider_error_code']
+const ORG = '00000000-0000-4000-8000-00000000a001'
+const FEED_DEF = "select pg_get_functiondef('public.agntei_supervisor_recent_outbound(timestamptz, integer)'::regprocedure) d"
+
+async function ownerFeedDb() {
+  const db = await supervisorDb()
+  await db.pool.query('drop function public.agntei_supervisor_recent_outbound(timestamptz, integer)')
+  await db.pool.query(sqlOf(LIVE_FEED))
+  await db.pool.query('revoke all on function public.agntei_supervisor_recent_outbound(timestamptz, integer) from public, anon, authenticated, service_role; grant execute on function public.agntei_supervisor_recent_outbound(timestamptz, integer) to lc_agntei_supervisor')
+  await db.pool.query('create schema if not exists agent; create table if not exists agent.operator_membership (org_id uuid not null, user_id uuid not null, role text not null)')
+  return db
+}
+const readFeed = (db) => asRole(db, 'lc_agntei_supervisor', (c) => c.query('select * from public.agntei_supervisor_recent_outbound(since_at => $1, max_rows => $2)', [new Date(Date.now() - 3600_000).toISOString(), 100]))
+
+test('PG supervisor: owner_verified is true only for an Inbox send the server recorded as the current owner\'s', { skip }, async () => {
+  const db = await ownerFeedDb()
+  try {
+    const owner = crypto.randomUUID(), member = crypto.randomUUID(), otherOrgOwner = crypto.randomUUID()
+    await db.pool.query('insert into agent.operator_membership (org_id, user_id, role) values ($1,$2,$3),($1,$4,$5),($6,$7,$3)', [ORG, owner, 'owner', member, 'operator', crypto.randomUUID(), otherOrgOwner])
+    await db.pool.query(sqlOf(M(`${OWNER}.sql`)))
+    const meta = (id, over = {}) => ({ manual_send_burst_guard: { owner_send: true }, manual_send_operator: { id, source: 'server_operator_principal' }, ...over })
+    const cases = {
+      owner: ['inbox:send_now:a', meta(owner), true],
+      operator: ['inbox:send_now:b', meta(member), false],
+      other_org_owner: ['inbox:send_now:c', meta(otherOrgOwner), false],
+      unknown_user: ['inbox:send_now:d', meta(crypto.randomUUID()), false],
+      not_recorded_as_owner_send: ['inbox:send_now:e', meta(owner, { manual_send_burst_guard: { owner_send: false } }), false],
+      actor_only_stamped: ['inbox:send_now:f', meta(owner, { manual_send_operator: { id: owner, source: 'route_stamped_actor' } }), false],
+      automatic_row: ['campaign:touch:g', meta(owner), false],
+      no_metadata: ['inbox:send_now:h', {}, false],
+      malformed_metadata: ['inbox:send_now:i', { manual_send_burst_guard: 'true', manual_send_operator: owner }, false],
+    }
+    const ids = {}
+    let n = 0
+    for (const [name, [key, metadata]] of Object.entries(cases)) {
+      const r = await db.pool.query(
+        "insert into public.send_queue (queue_key, message_body, to_phone_number, from_phone_number, queue_status, metadata) values ($1,$2,$3,'+13125550100','sent',$4) returning id::text id",
+        [key, `owner feed ${name}`, `+1312555${String(1000 + n++)}`, metadata])
+      ids[r.rows[0].id] = name
+    }
+    const out = await readFeed(db)
+    assert.deepEqual(out.fields.map((f) => f.name), [...FEED_COLUMNS, 'owner_verified'])
+    const got = Object.fromEntries(out.rows.filter((r) => ids[r.id]).map((r) => [ids[r.id], r.owner_verified]))
+    assert.deepEqual(got, Object.fromEntries(Object.entries(cases).map(([k, v]) => [k, v[2]])))
+
+    // ownership is read now, not remembered: a removed owner stops counting
+    await db.pool.query('delete from agent.operator_membership where user_id = $1', [owner])
+    assert.ok((await readFeed(db)).rows.every((r) => r.owner_verified === false))
+    // same grants as before
+    for (const role of ['anon', 'authenticated', 'service_role']) {
+      await assert.rejects(asRole(db, role, (c) => c.query('select * from public.agntei_supervisor_recent_outbound(now(), 1)')), /permission denied/, role)
+    }
+  } finally { await db.drop() }
+})
+
+test('PG supervisor: owner_verified applies twice safely, rolls back to the exact live function, and refuses an unknown version', { skip }, async () => {
+  const db = await ownerFeedDb()
+  try {
+    const def = async () => (await db.pool.query(FEED_DEF)).rows[0].d
+    const before = await def()
+    await db.pool.query(sqlOf(M(`${OWNER}.sql`)))
+    const after = await def()
+    assert.match(after, /owner_verified boolean/)
+    await db.pool.query(sqlOf(M(`${OWNER}.sql`)))
+    assert.equal(await def(), after, 'a second apply changes nothing')
+    await db.pool.query(sqlOf(M(`${OWNER}_rollback.sql`)))
+    assert.equal(await def(), before)
+    assert.deepEqual((await readFeed(db)).fields.map((f) => f.name), FEED_COLUMNS)
+
+    // a function this change was not written for is left exactly as it is
+    await db.pool.query(before.replace("lower(COALESCE(q.type, 'outbound')) NOT IN ('inbound')", 'true').replace('k.locked_at AS thread_locked_at, r.provider_error_code', 'k.locked_at AS thread_locked_at,  r.provider_error_code'))
+    const changed = await def()
+    assert.notEqual(changed, before)
+    await assert.rejects(db.pool.query(sqlOf(M(`${OWNER}.sql`))), /not the version this change was written for/)
+    assert.equal(await def(), changed)
+  } finally { await db.drop() }
+})
