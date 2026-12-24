@@ -23,7 +23,7 @@ import { TextGridError } from "@/lib/providers/textgrid.js";
 import { runQueueAction } from "@/lib/cockpit/cockpit-service.js";
 import { finalizeSendQueueFailure, writeOutboundFailureMessageEvent } from "@/lib/supabase/sms-engine.js";
 import { isAmbiguousSendRow } from "@/lib/domain/messaging/ambiguous-send-evidence.js";
-import { evaluateExpiredProcessingLease } from "@/lib/domain/queue/processing-lease-recovery.js";
+import { evaluateExpiredProcessingLease, recoverExpiredProcessingLeases } from "@/lib/domain/queue/processing-lease-recovery.js";
 import { SEND_OUTCOME_STATES, classifyManualSendRow, lookupManualSendOutcome } from "@/lib/domain/inbox/send-now-outcome.js";
 
 const THREAD = "+15005550006";
@@ -673,7 +673,37 @@ test("every refusal before the carrier closes the row, so lease recovery cannot 
   assert.equal(expired({ id: "x", queue_status: "processing", metadata: {} }).action, "redispatch", "what a row left processing would become");
 });
 
-test("a refusal because an earlier attempt may have reached the carrier is not confirmed, never closed as not sent", async () => {
+const NOT_CONFIRMED = "TextGrid did not confirm this text. It may have reached the seller. Check before sending again.";
+
+/** Terminal, still "not confirmed" with no Retry, and the real lease recovery cannot queue it, however stale its read. */
+async function assertUnconfirmedAndClosed(h, row, label) {
+  assert.equal(row.queue_status, "failed", label);
+  assert.equal(row.is_locked, false, label);
+  assert.equal(row.lock_token, null, label);
+  assert.equal(row.next_retry_at ?? null, null, label);
+  assert.equal(row.metadata.dispatch_refused, undefined, label);
+  assert.equal(isAmbiguousSendRow(row), true, label);
+  assert.equal(isContentFilterFailureRow(row), false, label);
+  assert.equal(classifyManualSendRow(row), SEND_OUTCOME_STATES.IN_FLIGHT, label);
+  h.supabase.tables.seller_communication_attempts = h.deps.store._state.attempts;
+  for (const read of [{ ...row }, { ...row, queue_status: "processing" }]) {
+    const recovery = await recoverExpiredProcessingLeases(h.supabase, [read]);
+    assert.equal(recovery.evidence_readable, true, label);
+    assert.deepEqual(recovery.redispatched, [], label);
+    assert.equal(row.queue_status, "failed", label);
+  }
+}
+
+function assertNotConfirmedAnswer(answer, label) {
+  assert.equal(answer.ok, false, label);
+  assert.equal(answer.outcome_pending, true, label);
+  assert.equal(answer.reason, "send_outcome_unknown", label);
+  assert.equal(answer.detail_reason, NOT_CONFIRMED, label);
+  assert.equal(answer.delivery_status_display, "pending", label);
+  assert.equal(answer.operator_override_allowed, false, label);
+}
+
+test("a refusal because an earlier attempt may have reached the carrier is not confirmed, and lease recovery cannot send it", async () => {
   const refuse = (reason) => ({ allocateAttempt: async () => ({ ok: false, reason }) });
   const comm = (over) => ({ getOrCreateLogicalCommunication: async () => ({ ok: true, communication: { id: "lc-1", state: "created", delivery_possibility: "definitely_not_sent", retry_authority: "retry_allowed", ...over } }) });
   for (const [name, over] of Object.entries({
@@ -686,27 +716,49 @@ test("a refusal because an earlier attempt may have reached the carrier is not c
   })) {
     const h = seam(SENT, { extra: { store: { ...createMemoryS11Store(), ...over } } });
     const first = await h.send();
-    assert.equal(first.outcome_pending, true, name);
-    assert.equal(first.reason, "send_outcome_unknown", name);
+    assertNotConfirmedAnswer(first, name);
     assert.equal(first.provider_attempted, false, name);
-    assert.equal(h.row().queue_status, "processing", name);
-    assert.ok(h.row().lock_token, name);
-    assert.equal(h.row().metadata.dispatch_refused, undefined, name);
-    assert.equal((await h.send()).outcome_pending, true, `${name}: replay`);
+    await assertUnconfirmedAndClosed(h, h.row(), name);
+    assertNotConfirmedAnswer(await h.send(), `${name}: replay`);
     assert.equal(h.provider_calls.length, 0, name);
   }
 });
 
-test("a refused row another worker has taken since is left alone", async () => {
-  let h;
-  h = seam(SENT, { extra: { store: { ...createMemoryS11Store(), allocateAttempt: async () => { h.row().lock_token = "another-worker"; return { ok: false, reason: "attempt_allocation_store_error" }; } } } });
-  await h.send();
-  assert.equal(h.row().queue_status, "processing");
-  assert.equal(h.row().lock_token, "another-worker");
+test("B3: two taps under one request key, the first timed out: the second row can never text the seller", async () => {
+  const actions = new Map();
+  const resolveOperatorAction = async ({ operator_action_id, request_idempotency_key: key }) => {
+    if (operator_action_id) return { ok: true, operator_action_id };
+    if (key && !actions.has(key)) actions.set(key, `action-${actions.size + 1}`);
+    return { ok: true, operator_action_id: actions.get(key) };
+  };
+  const h = seam(TIMEOUT, { extra: { resolveOperatorAction } });
+  assertNotConfirmedAnswer(await h.send({ client_send_id: "tap-1", request_idempotency_key: "K" }), "first");
+  const second = await h.send({ client_send_id: "tap-2", request_idempotency_key: "K" });
+  assertNotConfirmedAnswer(second, "second");
+  assert.equal(second.provider_attempted, false);
+  assert.equal(h.supabase.tables.send_queue.length, 2);
+  assert.equal(h.deps.store._state.attempts.length, 1);
+  assert.notEqual(h.deps.store._state.attempts[0].queue_row_id, h.row().id, "the ledger holds nothing for the second row");
+  await assertUnconfirmedAndClosed(h, h.row(), "second row");
+  assert.equal(h.provider_calls.length, 1);
 });
 
-test("B1: the queue page's Retry refuses a row whose outcome is unknown", async () => {
-  const h = seam(TIMEOUT);
+for (const reason of ["attempt_allocation_store_error", "attempt_already_in_flight"]) {
+  test(`a refused row another worker has taken since is left alone (${reason})`, async () => {
+    let h;
+    h = seam(SENT, { extra: { store: { ...createMemoryS11Store(), allocateAttempt: async () => { h.row().lock_token = "another-worker"; return { ok: false, reason }; } } } });
+    await h.send();
+    assert.equal(h.row().queue_status, "processing");
+    assert.equal(h.row().lock_token, "another-worker");
+    assert.equal(h.row().metadata.failure_class, undefined);
+  });
+}
+
+for (const [name, provider, options] of [
+  ["a timeout", TIMEOUT, {}],
+  ["an earlier attempt in flight", SENT, { extra: { store: { ...createMemoryS11Store(), allocateAttempt: async () => ({ ok: false, reason: "attempt_already_in_flight" }) } } }],
+]) test(`B1: the queue page's Retry refuses a row whose outcome is unknown (${name})`, async () => {
+  const h = seam(provider, options);
   await h.send();
   const supabase = makeFakeSupabase({ send_queue: [h.row()] });
   const result = await runQueueAction({ action: "retry", payload: { queue_item_id: h.row().id, dry_run: false }, supabase, getFlags: async () => ({ outbound_sms_enabled: true, queue_runner_enabled: true }), getValue: async () => "live", dispatchGate: async () => ({ blocked: false }) });

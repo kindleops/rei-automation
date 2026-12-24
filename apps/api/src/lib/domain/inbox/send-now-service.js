@@ -1205,20 +1205,29 @@ function earlierCallMayHaveStarted({ stage, reason, state, delivery_possibility 
  * Close a row our own dispatch check refused. Left `processing`, lease recovery
  * would queue it again and send later what the sender was told was stopped, and
  * a replay of the tap would read as still sending. Best effort.
+ *
+ * `outcome_unknown`: an earlier attempt may have texted the seller. The row then
+ * ends like a carrier timeout: failed, never re-queued, read as not confirmed.
  */
-async function closeRefusedRow(row, { supabase, lock_token, stage, reason, now }) {
+async function closeRefusedRow(row, { supabase, lock_token, stage, reason, now, outcome_unknown = false }) {
+  const refusal = { stage, reason, at: now };
   try {
     const { error } = await supabase
       .from("send_queue")
       .update({
-        queue_status: "cancelled",
+        queue_status: outcome_unknown ? "failed" : "cancelled",
         // Not the gate's own code: some name the content filter, and this row was never filtered.
-        failed_reason: "stopped_before_provider",
+        failed_reason: outcome_unknown ? OUTCOME_UNKNOWN_ANSWER.reason : "stopped_before_provider",
         is_locked: false,
         locked_at: null,
         lock_token: null,
         updated_at: now,
-        metadata: { ...objectMetadata(row.metadata), dispatch_refused: { stage, reason, at: now } },
+        metadata: {
+          ...objectMetadata(row.metadata),
+          ...(outcome_unknown
+            ? { failure_class: "provider_ambiguous_accept", no_sid_ambiguous_send: true, earlier_attempt_unconfirmed: refusal }
+            : { dispatch_refused: refusal }),
+        },
       })
       .eq("id", row.id)
       .eq("lock_token", lock_token);
@@ -2999,8 +3008,13 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
       logger.warn("inbox_send_now.canonical_dispatch_refused", {
         queue_row_id, stage: dispatch.stage, reason: dispatch.reason,
       });
-      // Not ours to close: that attempt may have texted the seller. The action's ledger refuses another.
-      if (earlierCallMayHaveStarted(dispatch)) {
+      outcome_unknown = earlierCallMayHaveStarted(dispatch);
+      // Every refusal closes the row. The earlier attempt is recorded under its own queue row and
+      // action, so nothing on this row would stop lease recovery from sending it.
+      await closeRefusedRow(normalized_row, {
+        supabase, lock_token: manual_lock_token, stage: dispatch.stage, reason: dispatch.reason, now, outcome_unknown,
+      });
+      if (outcome_unknown) {
         return {
           ...OUTCOME_UNKNOWN_ANSWER,
           sent: false,
@@ -3013,9 +3027,6 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
           send_authority: send_authority.authority || "canonical_runtime",
         };
       }
-      await closeRefusedRow(normalized_row, {
-        supabase, lock_token: manual_lock_token, stage: dispatch.stage, reason: dispatch.reason, now,
-      });
       return {
         ok: false,
         sent: false,
