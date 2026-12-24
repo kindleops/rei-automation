@@ -45,6 +45,22 @@ export const RESUME_DEFAULTS = Object.freeze({
 const clean = (v) => String(v ?? "").trim();
 const lower = (v) => clean(v).toLowerCase();
 
+/** nextWindowOpening scans forward in steps of this many minutes (so an opening can land up to one step late). */
+export const WINDOW_SCAN_STEP_MIN = 15;
+/** One daylight-saving transition night is an hour longer than the clock says. */
+const DST_SHIFT_MIN = 60;
+/**
+ * The LONGEST span a replan for the recipient window (reason outside_local_window) can park a row, derived from the
+ * window constants: the closed part of the local day (24 h − (WINDOW_END_H − WINDOW_START_H)) + one scan step + the
+ * full jitter + a DST night + the minute rounding. The agent-text row gate credits a park only up to this
+ * (ops report REPLY-ROUTING-1223 L1, review 5cb8bffe): a drain record claiming more is not a real quiet-hours park.
+ */
+export function maxWindowParkMinutes(config = RESUME_DEFAULTS) {
+  const c = { ...RESUME_DEFAULTS, ...config };
+  return (24 - (c.WINDOW_END_H - c.WINDOW_START_H)) * 60 + WINDOW_SCAN_STEP_MIN + c.JITTER_MIN + DST_SHIFT_MIN + 1;
+}
+export const MAX_WINDOW_PARK_MS = maxWindowParkMinutes() * 60000;
+
 export function rowKind(row = {}) {
   const meta = row.metadata && typeof row.metadata === "object" ? row.metadata : {};
   const kinds = [row.type, row.message_type, meta.type, meta.source, row.use_case_template].map(lower).join(" ");
@@ -73,7 +89,7 @@ export function nextWindowOpening(ms, timeZone = "America/Chicago", { start = RE
   for (let i = 0; i < 48 * 4; i += 1) {
     const { hour } = localParts(t, timeZone);
     if (hour >= start && hour < end) return t;
-    t += 15 * 60000;
+    t += WINDOW_SCAN_STEP_MIN * 60000;
   }
   return t;
 }

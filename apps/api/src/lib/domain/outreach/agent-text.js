@@ -13,7 +13,9 @@
 //                   outbound; a follow-up / nurture needs the thread quiet since OUR last text for the policy's
 //                   follow-up quiet hours, a re-engagement for its re-engage quiet hours.
 //   AI send scope   ai_conversation_send_policy.scope, WHEN SET (any thread_keys / market_ids / campaign_ids listed): the
-//                   lead must be inside it. An absent / empty scope does not restrict agent texts (the reply engine's
+//                   lead must be inside it, or held NOW by the requesting agent (its live lead_assignments hold: the
+//                   scope's thread_keys are a 1-minute cron copy of those holds, so the live hold removes the copy's lag;
+//                   ops report REPLY-ROUTING-1223 L2). An absent / empty scope does not restrict agent texts (the reply engine's
 //                   switch and categories certify LeadCommand's writer, which writes nothing here).
 //   send-time guard queue/send-time-contact-guard.js on the row this text would be (suppression / DNC, automation
 //                   suppressions, a stop-like latest inbound in any language, thread suppressed / opted out, wrong number,
@@ -91,16 +93,46 @@ export function agentTextPurposeVerdict({ purpose, inReplyTo = null, messages = 
 }
 
 const arr = (v) => (Array.isArray(v) ? v.map((x) => clean(x)).filter(Boolean) : [])
+
+/** The cron that keeps ai_conversation_send_policy.scope = the leads Agntei agents hold (founder directive 2026-11-14). */
+export const AGENT_TEXT_SCOPE_SYNC_JOB = 'agntei_agent_text_scope_sync'
+/** How recent its stamp must be: the cron runs every minute; past this the stored scope is no longer the cron's. */
+export const AGENT_TEXT_SCOPE_SYNC_FRESH_MS = 5 * 60_000
+/**
+ * Is the STORED send policy the cron-managed one (thread_keys = a copy of the live agent holds)? Only then may a live
+ * hold of the requesting agent stand in for the copy (agentTextScopeVerdict heldByRequester). The marker is written by
+ * the cron itself (PROPOSED_20261223200000_agent_text_scope_sync_marker.sql): managed_by = the job name AND synced_at
+ * within AGENT_TEXT_SCOPE_SYNC_FRESH_MS of now. A scope anyone narrows by hand (a canary market, a thread list) is
+ * written without the marker, or the cron is stopped and its stamp ages out: either way the strict check applies.
+ * `raw` is the stored value (text or object) BEFORE normalizeSendPolicy, which drops unknown keys.
+ */
+export function cronManagedAgentTextScope(raw, nowMs = Date.now()) {
+  let row = raw
+  if (typeof raw === 'string') { try { row = JSON.parse(raw) } catch { return false } }
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return false
+  if (clean(row.managed_by) !== AGENT_TEXT_SCOPE_SYNC_JOB) return false
+  const synced = Date.parse(clean(row.synced_at))
+  return Number.isFinite(synced) && Number.isFinite(nowMs) && synced <= nowMs + 60_000 && nowMs - synced <= AGENT_TEXT_SCOPE_SYNC_FRESH_MS
+}
+/** The one rule every caller applies: a VERIFIED live hold of the requester counts only inside the cron-managed scope. */
+export const scopeHeldByRequester = (raw, verifiedHold, nowMs = Date.now()) => verifiedHold === true && cronManagedAgentTextScope(raw, nowMs)
 /**
  * The scope an agent text must fall inside: ai_conversation_send_policy.scope (thread keys, markets, campaigns). It is
  * REQUIRED: with no scope configured nothing is in scope (AGENT_TEXT_SCOPE_NOT_SET; independent review 2026-10-30 — an
  * unset scope used to mean "every lead the grant allows"). A canary lists its contacts or market here explicitly.
+ * `heldByRequester` (literal true only; callers compute it with scopeHeldByRequester) = the lead is held NOW by the agent
+ * asking to send (a live, unreleased, unexpired action_gateway.lead_assignments row read by the caller:
+ * action_gateway.lead_owner) AND the stored scope is the cron-managed one (cronManagedAgentTextScope), whose thread_keys
+ * are agntei_agent_text_scope_sync's minute-by-minute copy of exactly those holds: a first answer right after the hold
+ * was refused for the copy's lag (ops report REPLY-ROUTING-1223 L2). A hand-narrowed scope keeps the strict check. It
+ * never makes an unset scope set, and every later gate (holds, opt-out / suppression, archive, content, caps) still runs.
  */
-export function agentTextScopeVerdict(aiPolicy, { thread_key = null, market = null, campaign_id = null } = {}) {
+export function agentTextScopeVerdict(aiPolicy, { thread_key = null, market = null, campaign_id = null, heldByRequester = false } = {}) {
   const s = aiPolicy?.scope || {}
   const set = arr(s.thread_keys).length + arr(s.market_ids).length + arr(s.campaign_ids).length > 0
   if (!set) return deny('AGENT_TEXT_SCOPE_NOT_SET', { scope: 'ai_conversation_send_policy.scope' })
   const inside = (thread_key && arr(s.thread_keys).includes(clean(thread_key))) || (market && arr(s.market_ids).includes(clean(market))) || (campaign_id && arr(s.campaign_ids).includes(clean(campaign_id)))
+    || heldByRequester === true
   return inside ? null : deny('LEAD_NOT_IN_AI_SEND_SCOPE', { scope: 'ai_conversation_send_policy.scope' })
 }
 

@@ -38,7 +38,9 @@ const valid = (grants) => grants.map(([capability, tier, o]) => [capability, tie
 const NIGHT = (() => { let t = Date.parse(CLOCK); const h = (ms) => Number(new Intl.DateTimeFormat('en-US', { timeZone: 'America/Chicago', hour: 'numeric', hourCycle: 'h23' }).format(new Date(ms))); while (h(t) !== 2) t += 3_600_000; return t })()
 const LEAD_A = '+13125550171' // first-touch lead (no conversation)
 const ATTR = { employee: 'nova', model: 'claude-sonnet-x', provider: 'anthropic', route: 'agntei.acquisitions.representative', session_id: null, turn_id: 'turn-001' }
-const FIRST_TOUCH = 'Hi, this is Nova, an AI assistant with Reivesti Home Buyers. Do you still own the house on Elm St?'
+// founder 2026-12-17 (establishedSellerAlias): a text may sign only the persona the seller was already SHOWN on the
+// thread. A first touch has shown none, so it names no one; an internal agent name (Nova) is never seller-facing.
+const FIRST_TOUCH = 'Hi, this is an AI assistant with Reivesti Home Buyers. Do you still own the house on Elm St?'
 const COMPANY = JSON.stringify({ name: 'Reivesti Home Buyers', human_review: false, persona_descriptor: null })
 
 /** A model provider that must never be called: nothing on the agent-text path composes. */
@@ -112,7 +114,7 @@ test('PG agent text: the EXACT first touch on a standing grant — no approval, 
     assert.deepEqual([auth.standing, auth.approval_id, auth.evidence.authority, auth.evidence.composer], [true, null, 'standing_seller_facing', 'agent'])
     // the intent carries hashes, never the words
     const [intent] = await sel(env.owner, 'select params from action_gateway.action_intents where intent_id = $1', [first.intent_id])
-    assert.ok(!JSON.stringify(intent.params).includes('Kapiolani') && !JSON.stringify(intent.params).includes('this is Nova') && /^[0-9a-f]{64}$/.test(intent.params.text_hash), JSON.stringify(intent.params))
+    assert.ok(!JSON.stringify(intent.params).includes('Elm St') && !JSON.stringify(intent.params).includes('an AI assistant with') && /^[0-9a-f]{64}$/.test(intent.params.text_hash), JSON.stringify(intent.params))
     await w.tick()
     const r = await receipt(env, first.intent_id)
     assert.deepEqual([r.state, r.code], ['enqueued', 'AGENT_TEXT_ENQUEUED'], JSON.stringify(r))
@@ -143,7 +145,7 @@ test('PG agent text: the EXACT first touch on a standing grant — no approval, 
     // replay: the same intent, nothing new; another body under the same id is a conflict
     const again = await text(gateway, cred, args)
     assert.equal(again.status, 'replayed')
-    const conflict = await text(gateway, cred, { ...args, body: 'Hi, this is Nova. Are you still the owner of the house on Elm St?' })
+    const conflict = await text(gateway, cred, { ...args, body: 'Hi, this is an AI assistant with Reivesti Home Buyers. Are you still the owner of the house on Elm St?' })
     assert.equal(conflict.error?.code, 'IDEMPOTENCY_CONFLICT', JSON.stringify(conflict))
     await w.tick()
     assert.equal((await agentRows(env)).length, 1)
@@ -152,7 +154,7 @@ test('PG agent text: the EXACT first touch on a standing grant — no approval, 
     const ev = await call(gateway, cred, 'events_since', { cursor: 0 })
     const kinds = ev.result.events.filter((e) => e.intent_id === first.intent_id).map((e) => e.payload.receipt_state)
     assert.deepEqual(kinds, ['enqueued', 'sent', 'delivered'], JSON.stringify(ev.result.events))
-    assert.ok(!JSON.stringify(ev.result).includes('3125550171') && !JSON.stringify(ev.result).includes('this is Nova'))
+    assert.ok(!JSON.stringify(ev.result).includes('3125550171') && !JSON.stringify(ev.result).includes('Elm St') && !JSON.stringify(ev.result).includes('an AI assistant with'))
   } finally { net.restore(); await env.db.drop() }
 })
 
@@ -189,12 +191,12 @@ test('PG agent text: an ANSWER names the latest unanswered inbound (IN_REPLY_TO_
   try {
     const t = await seedQuietThread(env)
     assert.equal((await assign(gateway, cred, { thread_id: t.thread_id })).code, 'LEAD_ASSIGNED')
-    const fu = await text(gateway, cred, { client_request_id: 'at-fu-00001', thread_id: t.thread_id, purpose: 'followup', body: 'Hi Dana, Nova here. Would you consider selling the house on Oak St?' })
+    const fu = await text(gateway, cred, { client_request_id: 'at-fu-00001', thread_id: t.thread_id, purpose: 'followup', body: 'Hi Dana, Helen here. Would you consider selling the house on Oak St?' })
     assert.equal(fu.code, 'HANDOFF_QUEUED', JSON.stringify(fu))
     await w.tick()
     assert.equal((await receipt(env, fu.intent_id)).code, 'AGENT_TEXT_ENQUEUED', JSON.stringify(await receipt(env, fu.intent_id)))
     await env.owner.query(`update public.send_queue set queue_status = 'sent', sent_at = now() - interval '1 hour' where queue_key = $1`, [`agent_text:${fu.intent_id}`])
-    await env.owner.query(`insert into public.message_events (id, provider_message_sid, direction, thread_key, from_phone_number, to_phone_number, message_body, created_at, property_id) values ($1, 'SMfu1', 'outbound', $2::text, $3::text, $2::text, 'Hi Dana, Nova here. Would you consider selling the house on Oak St?', now() - interval '1 hour', 'p300')`, [crypto.randomUUID(), LEAD_T, OURS])
+    await env.owner.query(`insert into public.message_events (id, provider_message_sid, direction, thread_key, from_phone_number, to_phone_number, message_body, created_at, property_id) values ($1, 'SMfu1', 'outbound', $2::text, $3::text, $2::text, 'Hi Dana, Helen here. Would you consider selling the house on Oak St?', now() - interval '1 hour', 'p300')`, [crypto.randomUUID(), LEAD_T, OURS])
     const inb = await inboundNow(env, LEAD_T, 'Maybe. The roof needs work though, is that a problem?')
     const base = { thread_id: t.thread_id, purpose: 'reply', body: 'Thanks for letting me know about the roof, that is not a problem for us. When would you ideally want to sell?' }
     assert.equal((await text(gateway, cred, { ...base, client_request_id: 'at-ans-0001' })).code, 'IN_REPLY_TO_REQUIRED')
@@ -212,7 +214,8 @@ test('PG agent text: an ANSWER names the latest unanswered inbound (IN_REPLY_TO_
     const second = await text(gateway, cred, { ...base, client_request_id: 'at-ans-0006', in_reply_to_message_id: String(inb), body: 'Got it, the roof is fine with us. What timeline works for you?' })
     assert.equal(second.code, 'INBOUND_ALREADY_ANSWERED', JSON.stringify(second))
     const [row] = await sel(env.owner, 'select * from public.send_queue where queue_key = $1', [`agent_text:${ok.intent_id}`])
-    assert.deepEqual([row.from_phone_number, row.agent_name, row.metadata.agent_text.in_reply_to_message_id], [OURS, 'Nova', String(inb)])
+    // the established sender is the persona this seller was shown (Helen), never the authoring agent's internal name
+    assert.deepEqual([row.from_phone_number, row.agent_name, row.metadata.agent_text.in_reply_to_message_id], [OURS, 'Helen', String(inb)])
     const [rec] = await sel(env.owner, 'select inbound_message_id, authorization_scope from public.ai_generated_messages where queue_key = $1', [`agent_text:${ok.intent_id}`])
     assert.deepEqual([rec.inbound_message_id, rec.authorization_scope.category], [String(inb), 'reply'])
     // the inbound's ONE reply reservation is this answer's (the reply engines' shared scope)
@@ -266,7 +269,7 @@ test('PG agent text: every compliance gate refuses before anything is queued —
     const expect = { sup: /CONTACT_SUPPRESSED|CONTACT_NOT_ELIGIBLE|STOP_REQUESTED|CONTACT_NOT_PERMITTED/, stop: /STOP_REQUESTED|CONTACT_NOT_ELIGIBLE|CONTACT_NOT_PERMITTED|UNANSWERED_SELLER_MESSAGE/, wrong: /CONTACT_NOT_ELIGIBLE/, renter: /PRESEND_INELIGIBLE/, held: /AUTOMATION_HOLD/, contacted: /ALREADY_CONTACTED/ }
     for (const [k, rx] of Object.entries(expect)) {
       assert.equal((await assign(gateway, cred, { campaign_target_id: L[k].campaign_target_id })).code, 'LEAD_ASSIGNED', k)
-      const r = await text(gateway, cred, { client_request_id: `at-gate-${k}`, campaign_target_id: L[k].campaign_target_id, body: 'Hi Sam, this is Nova, an AI assistant with Reivesti Home Buyers. Do you still own the house?' })
+      const r = await text(gateway, cred, { client_request_id: `at-gate-${k}`, campaign_target_id: L[k].campaign_target_id, body: 'Hi Sam, this is an AI assistant with Reivesti Home Buyers. Do you still own the house?' })
       assert.equal(r.state, 'refused', `${k}: ${JSON.stringify(r)}`)
       assert.match(r.code, rx, `${k}: ${r.code} ${JSON.stringify(r.result)}`)
     }
@@ -345,7 +348,7 @@ test('PG agent text: two concurrent texts to ONE seller ⇒ exactly one handed o
   } finally { await env.db.drop() }
 })
 
-test('PG agent text: both emergency stops refuse at request time (EMERGENCY_STOP_ACTIVE) and, with the switch, cancel at dispatch; a revoked grant stops it at LeadCommand\'s worker; the database confines the standing flag', { skip }, async () => {
+test('PG agent text: both emergency stops refuse at request time (EMERGENCY_STOP_ACTIVE) and stop a queued text at dispatch (the runtime stop and the switch cancel it, the queue stop is refused before any provider call); a revoked grant stops it at LeadCommand\'s worker; the database confines the standing flag', { skip }, async () => {
   const { env, cred, lead, gateway, w } = await world()
   try {
     assert.equal((await assign(gateway, cred, { campaign_target_id: lead.campaign_target_id })).code, 'LEAD_ASSIGNED')
@@ -366,11 +369,44 @@ test('PG agent text: both emergency stops refuse at request time (EMERGENCY_STOP
     assert.equal(sim.sent.length, 0)
     assert.equal(d.out?.reason, 'agent_text_unavailable_at_send:agent_text_kill_switch_off')
     assert.equal((await sel(env.owner, 'select queue_status from public.send_queue where id = $1', [row.id]))[0].queue_status, 'cancelled')
-    // a grant revoked after the authorization
     await setControls(env.owner, switches())
+    // each emergency stop, set AFTER the text was queued (the worker's tick re-arms the runtime): nothing is sent
+    const queuedText = async (k, phone, pid, prospect) => {
+      const l = await seedLead(env, { phone, pid, prospect, first: 'Sam' })
+      assert.equal((await assign(gateway, cred, { campaign_target_id: l.campaign_target_id })).code, 'LEAD_ASSIGNED')
+      const t = await text(gateway, cred, { client_request_id: k, campaign_target_id: l.campaign_target_id })
+      assert.equal(t.code, 'HANDOFF_QUEUED', JSON.stringify(t))
+      await w.tick()
+      const [q] = await sel(env.owner, 'select id, queue_status from public.send_queue where queue_key = $1', [`agent_text:${t.intent_id}`])
+      assert.ok(q, JSON.stringify(await receipt(env, t.intent_id)))
+      return q.id
+    }
+    const activation = async () => (await sel(env.owner, 'select public.lc_agent_text_activation() a'))[0].a
+    const rowStatus = async (id) => (await sel(env.owner, 'select queue_status from public.send_queue where id = $1', [id]))[0].queue_status
+    // the runtime stop: the agent-text gate cancels the row
+    const underRuntimeStop = await queuedText('at-stop-0004', '+13125550174', 'p204', 'pr6')
+    assert.equal((await activation()).available, true, 'open until the stop is set')
+    await env.owner.query('update agent.runtime_limits set emergency_stop = true, emergency_stop_at = now() where id = 1')
+    const simR = simProvider()
+    const dR = await dispatchQueued(env, w, underRuntimeStop, simR)
+    assert.equal(simR.sent.length, 0)
+    assert.equal(dR.out?.reason, 'agent_text_unavailable_at_send:emergency_stop_active', JSON.stringify(dR))
+    assert.equal(await rowStatus(underRuntimeStop), 'cancelled')
+    await env.owner.query('update agent.runtime_limits set emergency_stop = false, emergency_stop_at = null where id = 1')
+    // the queue stop: the runner's own brake refuses before the gate (the row is not sent); the gate's activation agrees
+    const underQueueStop = await queuedText('at-stop-0005', '+13125550175', 'p205', 'pr7')
+    await setControls(env.owner, { queue_emergency_stop_at: new Date().toISOString() })
+    assert.deepEqual([(await activation()).available, (await activation()).code], [false, 'EMERGENCY_STOP_ACTIVE'])
+    const simQ = simProvider()
+    const dQ = await dispatchQueued(env, w, underQueueStop, simQ)
+    assert.equal(simQ.sent.length, 0)
+    assert.deepEqual([dQ.claimed, dQ.out?.sent, dQ.out?.reason], [true, false, 'queue_emergency_stop_active'], JSON.stringify(dQ))
+    assert.notEqual(await rowStatus(underQueueStop), 'sent')
+    await setControls(env.owner, { queue_emergency_stop_at: null })
+    // a grant revoked after the authorization
     const L3 = await seedLead(env, { phone: '+13125550173', pid: 'p203', prospect: 'pr5', first: 'Lee' })
     assert.equal((await assign(gateway, cred, { campaign_target_id: L3.campaign_target_id })).code, 'LEAD_ASSIGNED')
-    const r = await text(gateway, cred, { client_request_id: 'at-rev-0001', campaign_target_id: L3.campaign_target_id, body: 'Hi Lee, this is Nova, an AI assistant with Reivesti Home Buyers. Do you still own the house on Elm St?' })
+    const r = await text(gateway, cred, { client_request_id: 'at-rev-0001', campaign_target_id: L3.campaign_target_id, body: 'Hi Lee, this is an AI assistant with Reivesti Home Buyers. Do you still own the house on Elm St?' })
     assert.equal(r.code, 'HANDOFF_QUEUED')
     await env.owner.query(`update action_gateway.capability_grants set revoked_at = now(), revoked_by = granted_by where standing_seller_facing`)
     await w.tick()

@@ -61,6 +61,7 @@ import { evaluateAgentMessageRowGate, agentMessageRowCancelPayload, readAgentMes
 import { createFollowUpLifecycleDeps, evaluateFollowUpIntentRowGate, isLifecycleRow } from "@/lib/domain/followups/followup-lifecycle.js";
 import { isVerifiedAiGeneratedRow, lookupAiGeneratedMessageByQueueKey, recordAiRowProviderOutcome } from "@/lib/domain/messages/ai-generated-message.js";
 import { evaluateAgentTextRowGate, readAgentTextActivation, readLeadHolder, loadInboundsSince, loadOutboundsSince, agentTextRowCancelPayload } from "@/lib/domain/queue/agent-text-row-gate.js";
+import { releaseCancelledAgentTextRow } from "@/lib/domain/outreach/agent-text-delivery.js";
 import { evaluateAgentHeldTemplateRowGate } from "@/lib/domain/queue/agent-held-template-row-gate.js";
 import { appliesBlankGreetingRule } from "@/lib/domain/messaging/transport-content-rules.js";
 import { verifyDispatchAuthorization } from "@/lib/domain/queue/queue-atomic-claim.js";
@@ -1762,6 +1763,11 @@ async function processSupabaseQueueItem(resolved_queue_row, deps = {}) {
     if (agent_text_gate.applies && agent_text_gate.action !== "proceed") {
       if (agent_text_gate.action === "cancel") {
         await updateQueueRow(queue_row_id, agentTextRowCancelPayload(queue_row, { now, reason: agent_text_gate.reason, next_permitted_at: agent_text_gate.next_permitted_at || null }), deps);
+        // nothing reached a provider: the answer's reservation (inbound_reply + day slots) is released so the agent may
+        // answer again (ops report REPLY-ROUTING-1223 L3), unless its inbound was answered by another row since
+        // (INBOUND_ANSWERED_ELSEWHERE: left). The writer re-reads the row FRESH under a lock and refuses on any provider
+        // evidence, a live claim or a row that is not terminal (e.g. the cancel above was not written). Never throws.
+        await Promise.resolve().then(() => (deps.releaseCancelledAgentTextRow || releaseCancelledAgentTextRow)(getSupabase(deps), { row: queue_row, reason: `row_gate_${agent_text_gate.reason}` })).catch(() => null);
       } else {
         await releaseSkippedQueueRow(queue_row, lock_token, agent_text_gate.reason, { ...deps, now });
       }

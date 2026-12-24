@@ -28,7 +28,7 @@
 import { runtimeGate } from '@/lib/agent/runtime/runtime-service.js'
 import { getSystemValueFresh } from '@/lib/system-control.js'
 import { isStopRequest } from '@/lib/domain/conversation-ai/stop-request.js'
-import { reconcileUncertainAgentText, sweepUncertainAgentTextRows, healStaleInboundAllowance, releaseUnsentAgentText, publishAgentTextDelivery, supersededDraftHashes, recoveryTextVerdict } from '@/lib/domain/outreach/agent-text-delivery.js'
+import { reconcileUncertainAgentText, sweepUncertainAgentTextRows, healStaleInboundAllowance, releaseUnsentAgentText, releaseStrandedAgentTextAllowances, publishAgentTextDelivery, supersededDraftHashes, recoveryTextVerdict } from '@/lib/domain/outreach/agent-text-delivery.js'
 
 export const ACTION_EXECUTION_VERSION = 'lc.action-gateway-execution.v1'
 export const ACTION_GATEWAY_EXECUTE_KIND = 'action_gateway.execute'
@@ -280,7 +280,7 @@ export function createGatewayExecution({ supabase, env = process.env, textgridLo
     // 1. the activation (both emergency stops, ai_agent_text_enabled + its policy), re-read NOW
     const act = await rpc(supabase, 'lc_agent_text_activation', {}).catch(() => null)
     if (!act?.available) return refuse('refused', code(act?.code || 'AGENT_TEXT_STATE_UNREADABLE', 60))
-    const { DEFAULT_AGENT_TEXT_POLICY, AGENT_TEXT_HOLD_CAPABILITIES, AGENT_TEXT_VERSION, agentTextPurposeVerdict, agentTextScopeVerdict, evaluateAgentTextContactGuards, noOutboundSince } = await import('@/lib/domain/outreach/agent-text.js')
+    const { DEFAULT_AGENT_TEXT_POLICY, AGENT_TEXT_HOLD_CAPABILITIES, AGENT_TEXT_VERSION, agentTextPurposeVerdict, agentTextScopeVerdict, evaluateAgentTextContactGuards, noOutboundSince, scopeHeldByRequester } = await import('@/lib/domain/outreach/agent-text.js')
     const policy = { ...DEFAULT_AGENT_TEXT_POLICY, ...(act.policy || {}) }
     // 2. the lead, its ONE holder (the sending agent), the agent's exact text + attribution
     const lead = await rpc(supabase, 'lc_agent_text_load', { p_intent_id: id }).catch(() => null)
@@ -290,11 +290,16 @@ export function createGatewayExecution({ supabase, env = process.env, textgridLo
     const sub = lead.submission
     if (!sub?.body || !clean(sub?.attribution?.employee)) return refuse('refused', 'TEXT_NOT_SUBMITTED')
     const { normalizeSendPolicy, AI_SEND_POLICY_KEY, AI_SEND_POLICY_VERSION } = await import('@/lib/domain/conversation-ai/send-policy.js')
-    const aiPolicy = normalizeSendPolicy(await read(AI_SEND_POLICY_KEY).catch(() => null))
+    const rawAiPolicy = await read(AI_SEND_POLICY_KEY).catch(() => null)
+    const aiPolicy = normalizeSendPolicy(rawAiPolicy)
     // 3. the lead's facts (fresh) and every gate, in the gateway's order
     const one = async (q) => (await rows(q))[0] || null
     const target = clean(intent.params?.campaign_target_id) ? await one(supabase.from('campaign_targets').select('*').eq('id', clean(intent.params.campaign_target_id)).limit(1)) : null
-    const sc = agentTextScopeVerdict(aiPolicy, { thread_key: lead.phone, market: target?.market || null, campaign_id: lead.campaign_id || null })
+    // the sending agent holds the lead NOW (lc_agent_text_load's owner = the intent's agent, checked above): that live hold
+    // is inside the scope when the scope is the cron's copy of those holds (ops report REPLY-ROUTING-1223 L2); a
+    // hand-narrowed scope stays strict
+    const heldByRequester = scopeHeldByRequester(rawAiPolicy, Boolean(clean(lead.agent_id)) && clean(lead.owner_agent_id) === clean(lead.agent_id), now())
+    const sc = agentTextScopeVerdict(aiPolicy, { thread_key: lead.phone, market: target?.market || null, campaign_id: lead.campaign_id || null, heldByRequester })
     if (sc) return refuse('refused', sc.code)
     const { checkAutomationHold } = await import('@/lib/domain/holds/automation-hold.js')
     const holdChecker = (a) => checkAutomationHold(a, { supabase })
@@ -463,7 +468,10 @@ export function createGatewayExecution({ supabase, env = process.env, textgridLo
     }
     // uncertain agent texts (attempt evidence, no definitive outcome): SID rows by status lookup, no-SID rows by the TextGrid message list; only a proven no-send releases
     const uncertain = await sweepUncertainAgentTextRows(supabase, { lookup: textgridLookup, list: textgridList }).catch(() => ({ skipped: 'sweep_threw' }))
-    return { scanned: open.length, recorded: out, uncertain }
+    // an answer's reservation left `completed` by a row cancelled after its receipt stopped being followed (no provider
+    // attempt): released through the writer so the agent may answer again (ops report REPLY-ROUTING-1223 L3)
+    const stranded = await releaseStrandedAgentTextAllowances(supabase, { now: now() }).catch(() => ({ skipped: 'stranded_threw' }))
+    return { scanned: open.length, recorded: out, uncertain, stranded }
   }
 
   /** THE handler body of action_gateway.execute: dispatch by the handed-off intent's action. */

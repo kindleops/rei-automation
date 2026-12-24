@@ -41,6 +41,15 @@ export function isResumeDrainRow(row = {}, now) {
   return OVERDUE_STATUSES.includes(clean(row.queue_status).toLowerCase()) && Date.parse(row.scheduled_for_utc || "") < Date.parse(now);
 }
 
+/** The recipient-window parks of an existing resume_drain record (its own prior_parks + itself), the last 5. */
+export function carriedWindowParks(rd) {
+  if (!rd || typeof rd !== "object" || Array.isArray(rd)) return [];
+  const isPark = (x) => x && typeof x === "object" && clean(x.action) === "replan" && clean(x.reason) === "outside_local_window" && clean(x.at) && clean(x.scheduled_for_utc);
+  const prior = Array.isArray(rd.prior_parks) ? rd.prior_parks.filter(isPark) : [];
+  const own = isPark(rd) ? [{ action: "replan", reason: "outside_local_window", at: clean(rd.at), scheduled_for_utc: clean(rd.scheduled_for_utc) }] : [];
+  return [...prior.map((x) => ({ action: "replan", reason: "outside_local_window", at: clean(x.at), scheduled_for_utc: clean(x.scheduled_for_utc) })), ...own].slice(-5);
+}
+
 function buildDrainPatch(row, decision, now) {
   const meta = row.metadata && typeof row.metadata === "object" ? row.metadata : {};
   const drain_meta = {
@@ -59,11 +68,14 @@ function buildDrainPatch(row, decision, now) {
       metadata: { ...meta, dispatch_hold: "resume_drain_stale_manual_send", resume_drain: drain_meta },
     };
   }
+  // A row parked for the recipient window and parked AGAIN keeps the earlier park on record (prior_parks), so the
+  // agent-text row gate still credits that quiet-hours time (ops report REPLY-ROUTING-1223 L1, review 5cb8bffe).
+  const prior_parks = carriedWindowParks(meta.resume_drain);
   return {
     scheduled_for_utc: decision.scheduled_for_utc,
     scheduled_for: decision.scheduled_for_utc,
     updated_at: now,
-    metadata: { ...meta, resume_drain: { ...drain_meta, scheduled_for_utc: decision.scheduled_for_utc, reevaluate: decision.action === "reevaluate" } },
+    metadata: { ...meta, resume_drain: { ...drain_meta, scheduled_for_utc: decision.scheduled_for_utc, reevaluate: decision.action === "reevaluate", ...(prior_parks.length ? { prior_parks } : {}) } },
   };
 }
 
