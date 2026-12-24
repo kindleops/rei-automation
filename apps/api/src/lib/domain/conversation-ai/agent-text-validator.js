@@ -29,12 +29,13 @@
 //   asset words     the words must fit the property's canonical asset group (the transport's final asset guard)
 import { validateOutbound, askedInOpenBurst, AUTOMATION_DISCLOSURE_RE, validateWriterSafety } from './outbound-validator.js'
 import { buildCanonicalLedger } from './fact-ledger.js'
-import { moneyMentions } from './validator.js'
 import { claimedNames } from './playbook/v3/style-validator.js'
 import { isStopRequest } from './stop-request.js'
 import { conditionGroundingReasons, conditionEvidenceOf, conditionFamiliesIn } from './condition-grounding.js'
 import { replyLanguageOf } from './send-policy.js'
 import { NO_COMPANY_IDENTITY } from './company-identity.js'
+import { statedFigures, acceptsSellerPrice, sellerPrices, unauthorizedTerms, affirmsBinding, namesOtherAddress, durationsInDigits } from './agent-text-commitments.js'
+import { hasPlaceholder, claimsOtherCompany, deniesCompany, claimsCredential, claimsToBeHuman, claimedSpanishNames, claimsFunds, claimsInspection, namesForeignSite, saysWrongNumberInSpanish } from './agent-text-identity.js'
 import { transportContentReasons } from '@/lib/domain/messaging/transport-content-rules.js'
 import { isTemplateCompatibleWithProperty, canonicalPropertyGroupOf } from '@/lib/domain/templates/template-asset-compatibility.js'
 
@@ -128,10 +129,14 @@ export function offerTermsSentences(t) {
 // text requires a permit, exactly as before this branch — a restated figure is indistinguishable from a proposal ("We
 // can make that work. So $1,500 a month?"). Agents confirm rent WITHOUT restating the figure ("Is that for both units
 // combined?"). Only figure-free qualification wording is narrowed (OFFER_TERMS_RE above).
-const toAmount = (r) => { const k = /k$/i.test(r.trim()); const n = Number(r.replace(/[$,k\s]/gi, '')); return Math.round(k ? n * 1000 : n) }
-function sentenceAmounts(sentence) {
-  return [...new Set(moneyMentions(sentence).map((m) => Math.round(Number(m.amount) || 0)).filter((n) => n > 0)
-    .concat((sentence.match(/\$\s?[0-9][0-9,]*(?:\.[0-9]+)?|\b[0-9]{1,3}(?:,[0-9]{3})+\b|\b[0-9]{2,3}\s?k\b|\b[0-9]{4,7}\b/gi) || []).map(toAmount)).filter((n) => n > 0))]
+// …and so does a figure without a $ beside our offer / price / purchase words ("our offer is 90", "we can do 110").
+const isPriceTalk = (sentence) => OFFER_TERMS_RE.test(sentence) || OFFER_TERMS_ES_RE.test(sentence) || PAY_PROMISE_RE.test(sentence) || COMMIT_ANYWHERE_RE.test(sentence)
+const figuresOf = (text, property = null) => statedFigures(text, { property, priceTalk: isPriceTalk })
+/** THE price a text states (the largest explicit figure, else the largest bare one), or null: what a send permit is consumed for. */
+export function statedPrice(text) {
+  const figures = figuresOf(text).filter((f) => f.amount > 0)
+  const pick = figures.some((f) => f.explicit) ? figures.filter((f) => f.explicit) : figures
+  return pick.length ? Math.max(...pick.map((f) => f.amount)) : null
 }
 
 // MINTED TERMS (founder 2026-12-20 standing offer authority): a permit minted under the owner's standing negotiation
@@ -182,7 +187,9 @@ export function mintedTermsReasons(t, terms, amounts) {
   if (BUYER_COSTS_RE.test(t) && terms.closing_costs_paid_by !== 'buyer') r.push('terms:closing_costs_not_authorized')
   if (ASSIGN_RE.test(t) && terms.assignable !== true) r.push('terms:assignability_not_authorized')
   const allows = STRUCTURE_ALLOWS[String(terms.structure || 'cash')] || []
-  for (const [k, re] of STRUCTURE_WORDS) if (re.test(t) && !allows.includes(k)) { r.push('terms:structure_not_authorized'); break }
+  // asking what the seller is open to, with no figure beside it, offers no structure
+  const offered = amounts.length ? t : t.split(/(?<=[.?!])\s+/).filter((x) => !/\?\s*$/.test(x) || FIRST_PERSON_RE.test(x) || FIRST_PERSON_ES_RE.test(x)).join(' ')
+  for (const [k, re] of STRUCTURE_WORDS) if (re.test(offered) && !allows.includes(k)) { r.push('terms:structure_not_authorized'); break }
   return r
 }
 // where the seller's number or details came from ("your number is linked to … in public property records", "we found
@@ -220,43 +227,11 @@ const REFUSES = new Set([
   'commitment:binding_outside_standing_policy', 'commitment:price_without_authority',
   'persona:denies_automation', 'identity:automation_question_unanswered', 'persona:name_not_established', 'identity:company_name_mismatch',
   'property:names_another_address', 'claim:inspected_property', 'claim:funds_without_evidence',
+  'content:placeholder_or_masked_name', 'persona:claims_credential', 'identity:denies_company',
 ])
+// the playbook's readings that agent-text-identity.js decides
+const REREAD = new Set(['identity:unverified_website', 'identity:denies_company', 'claim:funds_without_evidence', 'claim:inspected_property'])
 export const refusesText = (reason) => REFUSES.has(reason) || /^(?:transport|money|terms):/.test(String(reason))
-
-// A PRICE COMMITMENT without authority. Talking about an offer, a price or the numbers is ordinary conversation; what needs the
-// authorized decision is (1) a figure of ours, in digits or words, (2) a promise to pay the seller's price, whatever it is, or
-// (3) agreeing to the price the seller just stated.
-const NUMBER_WORD = '(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|half\\s+a|a|un|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|quince|veinte|treinta|cuarenta|cincuenta|sesenta|setenta|ochenta|noventa|cien|ciento|doscientos|trescientos|cuatrocientos|quinientos)'
-const WORDED_FIGURE_RE = new RegExp(`\\b(?:${NUMBER_WORD}|[0-9]+)[\\s-]+(?:hundred|thousand|grand|mil|million|millon(?:es)?|mill[oó]n(?:es)?)(?![\\p{L}])`, 'iu')
-const PAY_THEIR_PRICE_RE = /\b(?:pay|buy|take|do|match|meet|give\s+you)\b[^.?!]{0,30}?\b(?:what(?:ever)?\s+(?:you(?:'re|\s+are)?|the\s+price)\s*(?:ask\w*|want\w*|need\w*|say\w*|is)?|(?:your|the\s+full|full|the\s+asking|your\s+asking)\s+(?:asking\s+)?price)\b|(?:pag(?:ar|o|amos|ar[eé]|aremos)|compr(?:ar|o|amos|ar[eé]|aremos))[^.?!]{0,30}?(?:lo\s+que\s+(?:pid\p{L}*|quier\p{L}*)|su\s+precio)/iu
-const AGREES_TO_PRICE_RE = /\b(?:that|it|this|price|number)(?:'s|\s+is)?\s+works\b|\bworks\s+for\s+(?:me|us)\b|\bwe\s+can\s+(?:do|work\s+with|make)\s+(?:that|it|this)\b|\b(?:it'?s\s+a\s+|you(?:'ve|\s+have)\s+(?:got\s+)?a\s+)deal\b|^\s*(?:deal|agreed)\b|\btrato\s+hecho\b|\bde\s+acuerdo\b|\bpodemos\s+hacer\s+eso\b/iu
-const STREET_RE = /\b([0-9]{1,6})(?:\s+(?:[NSEW]\.?|North|South|East|West))?(?:\s+(?:\p{Lu}[\p{L}'.-]*|[0-9]+(?:st|nd|rd|th)|MLK)){1,4}?\s+(?:St|Street|Ave|Avenue|Rd|Road|Dr|Drive|Ln|Lane|Blvd|Boulevard|Ct|Court|Pl|Place|Ter|Terrace|Way|Cir|Circle|Pkwy|Parkway|Hwy|Highway|Trl|Trail)\b\.?/gu
-const HOUSE_RE = /(?<!\b(?:at|for|is|offer|pay|do|of|to)\s)(?<![$\d.,])\b[0-9]{2,6}\s+(?:[NSEW]\.?\s+)?(?=\p{Lu}\p{Ll})/gu
-const COUNT_RE = /\b[0-9]{1,5}(?:[.,][0-9]+)?[\s-]*(?:%|percent|beds?|bedrooms?|br|baths?|bathrooms?|ba|units?|doors?|plex|acres?|sq\.?\s*(?:ft|feet)|square\s+feet|stor(?:y|ies)|cars?|months?|years?|yrs?|kids?|people|times?|recámaras?|cuartos?|baños?|unidades|meses|años?)(?![\p{L}])|\b(?:19|20)[0-9]{2}\b|\b[0-9]{1,3}(?:st|nd|rd|th)\b/giu
-// A text naming a street address that is neither this property nor anywhere in the conversation is about somebody else's house.
-export function namesOtherAddress(text, { property = null, knownNumbers = [] } = {}) {
-  if (!clean(property?.property_address)) return false
-  return [...String(text ?? '').matchAll(STREET_RE)].some((m) => !knownNumbers.includes(m[1]) && !clean(property.property_address).split(/\s+/).includes(m[1]))
-}
-export function priceCommitmentWithoutAuthority(text, { property = null } = {}) {
-  let t = String(text ?? '').replace(/[’]/g, "'")
-  const line = clean(property?.property_address).split(',')[0]
-  const house = /^\s*([0-9]{1,6})\b/.exec(line)?.[1]
-  t = t.replace(STREET_RE, ' ')
-  // this property's own address, however it is written ("3852 e lake")
-  const street = /^\s*[0-9]{1,6}\s+(\S+)/.exec(line)?.[1]
-  if (house && street) t = t.replace(new RegExp(`\\b${house}\\s+${street.replace(/[^\p{L}\p{N}]/gu, '.')}`, 'giu'), ' ')
-  // a house number with a street named without its suffix ("839 W Olive would sell"): never directly after a price preposition
-  t = t.replace(HOUSE_RE, ' ')
-  if (WORDED_FIGURE_RE.test(t)) return true
-  for (const sentence of t.split(/(?<=[.?!])\s+/)) {
-    if (PAY_THEIR_PRICE_RE.test(sentence) && !/\?\s*$/.test(sentence)) return true
-    // a bare number (no $) beside our offer / price / purchase words is a figure ("our offer is 90", "we could buy it at 250")
-    if ((OFFER_TERMS_RE.test(sentence) || OFFER_TERMS_ES_RE.test(sentence) || PAY_PROMISE_RE.test(sentence) || COMMIT_ANYWHERE_RE.test(sentence))
-      && figureAfterPreposition(sentence.replace(COUNT_RE, ' '))) return true
-  }
-  return false
-}
 
 /**
  * @param {string} body the agent's exact text
@@ -423,7 +398,6 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
   if (HANDOFF_RE.test(t)) add('commitment:implied_handoff_to_person')
   if (FORTHCOMING_RE.test(t)) add('commitment:implied_forthcoming_offer_or_date')
   if (!moneyAuthority && offerTermsSentences(t).length) add('commitment:offer_price_or_terms_without_authority')
-  if (!moneyAuthority && priceCommitmentWithoutAuthority(t, { property })) add('commitment:price_without_authority')
   if (DATA_SOURCE_RE.test(t)) add('claim:data_source_not_backed')
   // the company's buying practices: stated only when the owner configured them as true
   // …or when the minted decision itself authorizes exactly that term (its own check below is exact)
@@ -435,7 +409,8 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
     ...(Number(minted.closing_days) > 0 ? ['fast_close'] : []),
   ] : []
   for (const [key, re] of PRACTICE_CLAIMS) if (re.test(t) && !(companyIdentity?.practices || []).includes(key) && !mintedPractices.includes(key)) add(`identity:company_practice_not_configured:${key}`)
-  if (BINDING_RE.test(t)) add('commitment:binding_outside_standing_policy')
+  const practices = [...(companyIdentity?.practices || []), ...mintedPractices]
+  if (affirmsBinding(t, BINDING_RE)) add('commitment:binding_outside_standing_policy')
 
   // the thread: its canonical fact ledger (deterministic; no model) and its latest seller message
   const thread = (messages || []).filter((m) => m && m.id)
@@ -447,7 +422,7 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
   // the inbound: a STOP (any language) in the seller's latest message is an opt-out; wrong number / not the owner
   if ((latest?.direction === 'inbound' && isStopRequest(latest.body)) || ledger.facts?.opt_out) { add('inbound:opt_out'); code = 'STOP_REQUESTED' }
   const own = ledger.facts?.ownership?.value
-  if (!code && (NOT_OWNER_VALUES.has(own) || inbound.some((m) => ['wrong_number', 'ownership_denied'].includes(clean(m.intent))))) { add('inbound:wrong_number_or_not_owner'); code = 'CONTACT_NOT_PERMITTED' }
+  if (!code && (NOT_OWNER_VALUES.has(own) || inbound.some((m) => ['wrong_number', 'ownership_denied'].includes(clean(m.intent)) || saysWrongNumberInSpanish(m.body)))) { add('inbound:wrong_number_or_not_owner'); code = 'CONTACT_NOT_PERMITTED' }
 
   // the seller's language (their own words) and the text's
   const languages = Array.isArray(policy?.languages) && policy.languages.length ? policy.languages.map((l) => clean(l).toLowerCase()) : ['en']
@@ -460,11 +435,11 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
   // the shared outbound validator over the ledger (its writer-playbook style preferences are filtered out)
   const previousOutbound = [...thread].reverse().find((m) => m.direction === 'outbound')?.body || null
   const knownNumbers = [...new Set([...thread.map((m) => m.body), clean(property?.property_address), clean(property?.property_address_full), clean(property?.property_address_zip)].flatMap((b) => String(b || '').match(/[0-9]{3,}/g) || []))]
-  if (namesOtherAddress(t, { property, knownNumbers })) add('property:names_another_address')
+  if (namesOtherAddress(t, { property, messages: thread })) add('property:names_another_address')
   const author = cap(authorEmployee)
   const v = validateOutbound(t, { ledger, category: purpose, establishedPersona: author || establishedPersona || null, companyIdentity, previousOutbound, knownNumbers, firstName, replyLanguage })
   const allowedNames = new Set([author, cap(establishedPersona)].filter(Boolean).map((n) => n.toLowerCase()))
-  const namesOk = claimedNames(t).every((n) => allowedNames.has(n.toLowerCase()))
+  const namesOk = [...claimedNames(t), ...claimedSpanishNames(t)].every((n) => allowedNames.has(n.toLowerCase()))
   const companyNamed = companyIdentity?.configured && companyIdentity.name && t.toLowerCase().includes(companyIdentity.name.toLowerCase())
   for (const r of v.reasons) {
     if (STYLE_ONLY.has(r)) continue
@@ -478,7 +453,9 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
     if (r === 'ledger:already_answered:condition' && asksAboutUnreportedCondition(t, thread)) continue
     if (/^ledger:already_asked:/.test(r) && unansweredFollowUpRepeat(r.slice('ledger:already_asked:'.length), { purpose, ledger, thread })) continue
     if (/^ledger:already_asked:/.test(r) && sellerRaisedTopicAgain(r.slice('ledger:already_asked:'.length), { ledger, thread, text: t })) continue
-    if ((r === 'content:contains_link' || r === 'identity:unverified_website') && policy?.allow_links === true) continue
+    if (r === 'content:contains_link' && policy?.allow_links === true) continue
+    // read again below: what the playbook takes for a claim or a link, and the forms it misses
+    if (REREAD.has(r)) continue
     if (r === 'persona:name_not_established' && namesOk) continue
     // an honest disclosure ("an AI assistant with …") is never refused; a denial is (persona:denies_automation stays)
     if (r === 'identity:automation_statement_not_asked' && AUTOMATION_DISCLOSURE_RE.test(t) && !v.reasons.includes('persona:denies_automation')) continue
@@ -491,6 +468,16 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
     if (r === 'content:legal_claim_or_commitment' && minted && !MINTED_STILL_COMMITMENT_RE.test(t)) continue
     add(r)
   }
+  // who is writing and what they claim (agent-text-identity.js)
+  if (hasPlaceholder(text)) add('content:placeholder_or_masked_name')
+  if (!namesOk) add('persona:name_not_established')
+  if (claimsToBeHuman(t)) add('persona:denies_automation')
+  if (claimsCredential(t)) add('persona:claims_credential')
+  if (deniesCompany(t)) add('identity:denies_company')
+  if (claimsOtherCompany(t, { companyIdentity, names: [...allowedNames] })) add('identity:company_name_mismatch')
+  if (claimsFunds(t, { cash: practices.includes('cash') })) add('claim:funds_without_evidence')
+  if (claimsInspection(t)) add('claim:inspected_property')
+  if (policy?.allow_links !== true && namesForeignSite(t, { host: companyIdentity?.website_host, thread })) add('identity:unverified_website')
   // the seller asked whether this is a bot / a real person (since our last text): the answer MUST disclose it
   if (askedInOpenBurst(ledger, ['automation_question']) && !AUTOMATION_DISCLOSURE_RE.test(t)) add('identity:automation_question_unanswered')
 
@@ -503,29 +490,39 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
   // fact). Questions, conditionals and statements about houses in general are untouched.
   for (const r of conditionGroundingReasons(t, { thread, evidence: conditionEvidence, moneyAuthority })) add(r)
 
-  // money: one amount, permitted by a live negotiation send authorization of this lead (≤ its ceiling); any figure counts
-  const priceText = t
-  const amounts = [...new Set(moneyMentions(priceText).map((m) => Math.round(Number(m.amount) || 0)).filter((n) => n > 0))]
-  const priced = amounts.length > 0 || /\$\s?[0-9]|\b[0-9]{2,3}\s?k\b|\b[0-9]{1,3}(?:,[0-9]{3})+\b/i.test(priceText)
+  // money: every figure of ours, in digits or words, needs a live negotiation send authorization of this lead and must be
+  // exactly its amount (a minted decision) or one amount within its ceiling (a legacy permit)
+  const figures = figuresOf(t, property)
+  const emd = minted?.earnest_money != null ? Math.round(Number(minted.earnest_money)) : null
+  const amounts = [...new Set(figures.map((f) => (!f.explicit && emd != null && f.raw === emd ? emd : f.amount)))]
   let moneyRefused = false
   let pricedAmount = amounts.length === 1 ? amounts[0] : null
-  if (priced) {
-    if (!moneyAuthority) { add('money:no_negotiation_authority_for_this_lead'); moneyRefused = true }
-    else if (minted) {
-      // a minted decision: the EXACT amount (and only the authorized earnest money beside it), ≤ the ceiling
-      const allAmounts = [...new Set([...amounts, ...sentenceAmounts(priceText)])]
-      const mr = mintedTermsReasons(t, minted, allAmounts)
-      for (const x of mr) add(x)
-      if (mr.some((x) => x.startsWith('money:'))) moneyRefused = true
-      pricedAmount = allAmounts.includes(Math.round(Number(minted.offer_amount))) ? Math.round(Number(minted.offer_amount)) : null
-      if (pricedAmount != null && Number(moneyAuthority.ceiling) > 0 && pricedAmount > Number(moneyAuthority.ceiling)) { add('money:amount_above_authorized_ceiling'); moneyRefused = true }
-    }
-    else if (amounts.length !== 1) { add('money:exactly_one_amount_required'); moneyRefused = true }
-    else if (Number(moneyAuthority.ceiling) > 0 && amounts[0] > Number(moneyAuthority.ceiling)) { add('money:amount_above_authorized_ceiling'); moneyRefused = true }
-  } else if (minted) {
-    // terms without a figure are still the minted terms
-    for (const x of mintedTermsReasons(t, minted, [])) add(x)
+  const refuseMoney = (r) => { add(r); moneyRefused = true }
+  if (figures.length && !moneyAuthority) {
+    if (figures.some((f) => f.explicit)) refuseMoney('money:no_negotiation_authority_for_this_lead')
+    if (figures.some((f) => !f.explicit)) refuseMoney('commitment:price_without_authority')
+  } else if (figures.length && !minted) {
+    if (amounts.length !== 1 || amounts[0] == null) refuseMoney('money:exactly_one_amount_required')
+    else if (Number(moneyAuthority.ceiling) > 0 && amounts[0] > Number(moneyAuthority.ceiling)) refuseMoney('money:amount_above_authorized_ceiling')
   }
+  if (minted) {
+    // the EXACT amount (and only the authorized earnest money beside it), ≤ the ceiling; terms without a figure are still the minted terms
+    const offer = Math.round(Number(minted.offer_amount))
+    for (const r of mintedTermsReasons(durationsInDigits(t), minted, amounts)) { if (r.startsWith('money:')) refuseMoney(r); else add(r) }
+    pricedAmount = amounts.includes(offer) ? offer : null
+    if (pricedAmount != null && Number(moneyAuthority.ceiling) > 0 && pricedAmount > Number(moneyAuthority.ceiling)) refuseMoney('money:amount_above_authorized_ceiling')
+  }
+  // agreeing to the seller's price commits us to that price: it needs a permit for it, and the text states the figure (the
+  // permit is consumed for a stated amount). Beside our own authorized figure, "deal" answers ours.
+  const accepts = acceptsSellerPrice(t, { messages: thread, priceMessageIds: ledger.facts?.asking_price?.source_message_ids || [] })
+  if (accepts && !moneyAuthority) refuseMoney('commitment:price_without_authority')
+  else if (accepts && !(accepts === 'on_the_table' && pricedAmount != null)) {
+    const theirs = [...inbound].reverse().map((m) => sellerPrices(m.body)).find((p) => p.length) || []
+    const within = (n) => (minted ? n === Math.round(Number(minted.offer_amount)) : n <= Number(moneyAuthority.ceiling))
+    if (!theirs.length || !theirs.every(within)) refuseMoney('commitment:price_without_authority')
+    else if (pricedAmount == null) refuseMoney('money:authorized_amount_not_stated')
+  }
+  for (const r of unauthorizedTerms(t, { minted: Boolean(minted), practices })) add(r)
 
   // asset words: the transport's final asset guard (the words must fit the property's canonical group)
   if (property && t) {
@@ -534,9 +531,6 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
       if (a && a.compatible === false) add(`asset:${clean(a.reason) || 'words_do_not_fit_property'}`)
     } catch { /* the asset reading is best effort here; the transport guard is authoritative */ }
   }
-
-  // agreeing to the price the seller just stated is our price commitment too
-  if (!moneyAuthority && reasons.includes('content:implies_acceptance_of_stated_price') && AGREES_TO_PRICE_RE.test(t)) add('commitment:price_without_authority')
 
   const notes = reasons.filter((r) => !refusesText(r))
   reasons.splice(0, reasons.length, ...reasons.filter(refusesText))
