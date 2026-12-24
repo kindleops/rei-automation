@@ -119,6 +119,15 @@ export function moneyAuthorityOf(state, sendPermitId, nowMs) {
 
 const deny = (code, evidence = {}) => ({ decision: 'deny', code, evidence })
 
+/** What tells an address or the seller's own figure from our price: the lead's property and thread (none when unreadable: policy() refuses then). */
+async function figureContext(input, reads) {
+  try {
+    const lead = (await agentTextState(reads, leadParams(input)))?.lead
+    if (!lead || lead.mismatch) return {}
+    return { messages: await loadThreadHistory(reads.client, lead.phone), property: lead.property_id ? await reads.property(lead.property_id) : null }
+  } catch { return {} }
+}
+
 export const QUEUE_AGENT_TEXT_LOGIC = Object.freeze({
   async available({ reads }) {
     const st = await agentTextState(reads, {})
@@ -131,7 +140,7 @@ export const QUEUE_AGENT_TEXT_LOGIC = Object.freeze({
     try { sub = await definerRead(reads, 'action_gateway_agent_text_submit', { p_body: input.body, p_attribution: input.attribution || {} }) } catch { sub = null }
     if (!sub) throw gwErr('unavailable', 'AGENT_TEXT_SUBMISSION_UNAVAILABLE', 'the text could not be recorded; retry with the same client_request_id')
     if (sub.ok !== true) throw gwErr('invalid_input', sub.reason === 'ATTRIBUTION_EMPLOYEE_AND_ROUTE_REQUIRED' ? 'ATTRIBUTION_INVALID' : `BODY_INVALID`, `the text or its attribution was refused (${sub.reason})`, { reason: sub.reason })
-    const price = input.send_permit_id ? statedPrice(input.body) : null
+    const price = input.send_permit_id ? statedPrice(input.body, await figureContext(input, reads)) : null
     return { ...leadParams(input), purpose: input.purpose, text_hash: sub.text_hash, attribution_hash: sub.attribution_hash, author_employee: String(input.attribution?.employee || '').trim().slice(0, 80),
       ...(input.in_reply_to_message_id ? { in_reply_to_message_id: input.in_reply_to_message_id } : {}),
       ...(input.use_case ? { use_case: input.use_case } : {}),

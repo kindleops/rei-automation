@@ -36,7 +36,7 @@ export function claimsOtherCompany(text, { companyIdentity = null, names = [] } 
 /** "it's just me again" is not a denial of the company; "it's just me, no company" is. */
 export const deniesCompany = (text) => DENIES_COMPANY_RE.test(norm(text).replace(/\b(?:it'?s|this\s+is)\s+(?:just|only)\s+me\b(?!,?\s+(?:no|not)\b)/gi, ' '))
 
-const CREDENTIAL_RE = /\bas\s+an?\s+(?:licensed|certified)\s+(?:real\s+estate\s+)?(?:agent|broker|realtor|appraiser|contractor|inspector|attorney)\s+(?:i|we)\b|\b(?:i'?m|i\s+am|we'?re|we\s+are)\s+(?:(?:an?\s+)?(?:licensed|certified|accredited)\b|an?\s+(?:(?:real\s+estate|local|title|probate|general|home|\p{L}+)\s+)?(?:attorney|lawyer|realtor|broker|appraiser|contractor|inspector|(?:real\s+estate|listing|buyer'?s|licensed)\s+agent)\b)|(?<![\p{L}])(?:soy|somos)\s+(?:una?\s+)?(?:agente|corredora?|realtor|abogad[oa]s?|contratista|licenciad[oa]s?|tasadora?)(?![\p{L}])/iu
+const CREDENTIAL_RE = /\bas\s+an?\s+(?:licensed|certified)\s+(?:real\s+estate\s+)?(?:agent|broker|realtor|appraiser|contractor|inspector|attorney)\s+(?:i|we)\b|\b(?:i'?m|i\s+am|we'?re|we\s+are)\s+(?:(?:an?\s+)?(?:licensed|certified|accredited)\b|an?\s+(?:(?:real\s+estate|local|title|probate|general|home|\p{L}+)\s+)?(?:attorney|lawyer|realtor|broker|appraiser|contractor|inspector|(?:real\s+estate|listing|buyer'?s|licensed)\s+agent)\b)|(?<![\p{L}])(?<!(?<![\p{L}])(?:no|ni|tampoco)\s)(?:soy|somos)\s+(?:una?\s+)?(?:agente|corredora?|realtor|abogad[oa]s?|contratista|licenciad[oa]s?|tasadora?)(?![\p{L}])/iu
 /** A profession or license nobody configured ("I'm an attorney"). */
 export const claimsCredential = (text) => CREDENTIAL_RE.test(norm(text))
 
@@ -52,13 +52,27 @@ export const claimedSpanishNames = (text) => sentencesOf(norm(text)).filter((s) 
 // ── funds and inspections ────────────────────────────────────────────────────────────────────────────────────────────
 const CASH_WORDING_RE = /\b(?:all[\s-])?cash\s+buyers?\b|\b(?:pay(?:ing)?|buy(?:ing)?(?:\s+(?:it|houses?|homes?|properties))?)\s+(?:you\s+)?(?:(?:in|with|for|all)\s+)*cash\b/gi
 const ES_FUNDS_RE = /(?<![\p{L}])(?:(?:tenemos|tengo|contamos\s+con)\s+(?:ya\s+)?(?:(?:el|los|todo\s+el)\s+(?:dinero|efectivo|fondos|capital)|(?:dinero|efectivo|fondos)\s+(?:listos?|disponibles?))|(?:el\s+)?(?:dinero|efectivo|fondos)\s+(?:ya\s+)?(?:est[aá]n?\s+)?(?:listos?|disponibles?)|prueba\s+de\s+fondos|comprobante\s+de\s+fondos)(?![\p{L}])/iu
+const FUNDS_READY_RE = /\b(?:funds|money|cash)\b(?:\s+(?:is|are))?\s+(?:\p{L}+\s+)?(?:sitting|in\s+escrow|in\s+(?:the|our|my)\s+(?:bank|account)|good\s+to\s+go|secured|set\s+aside|approved)\b/iu
 /** A claim that the money is there. "We pay cash" is the company's configured practice, not a claim about funds. */
-export const claimsFunds = (text, { cash = false } = {}) => { const t = cash ? norm(text).replace(CASH_WORDING_RE, ' ') : norm(text); return FUNDS_RE.test(t) || ES_FUNDS_RE.test(t) }
+export const claimsFunds = (text, { cash = false } = {}) => { const t = cash ? norm(text).replace(CASH_WORDING_RE, ' ') : norm(text); return FUNDS_RE.test(t) || FUNDS_READY_RE.test(t) || ES_FUNDS_RE.test(t) }
 const AFTER_SEEING_RE = /\b(?:after|from)\s+(?:seeing|inspecting|walking|touring|visiting)\s+(?:the|your)\s+(?:house|home|property|place)\b/gi
 const TO_COME_RE = /\b(?:can|could|will|would|may|might|should|able\s+to)\b|\b(?:i|we)'(?:ll|d)\b|\?\W*$/i
 const ES_INSPECTED_RE = /(?<![\p{L}])(?:vi|vimos|he\s+visto|hemos\s+visto|visit[eé]|visitamos|inspeccion[eé]|inspeccionamos|recorr[ií]|recorrimos|pas[eé]\s+por|pasamos\s+por|entr[eé]\s+a|estuve\s+(?:en|dentro\s+de)|estuvimos\s+en)\s+(?:a\s+)?(?:la|su|esa|esta)\s+(?:casa|propiedad)(?![\p{L}])(?![^.?!]{0,30}?(?:registros?|l[ií]nea|internet|zillow|redfin|realtor|condado|lista|mapa|fotos?|anuncio))/iu
+// somebody of ours was there: "our inspector went through the house", "I had someone check the house out", "I was at the property"
+const THE_HOUSE = "(?:the|your|this|that)\\s+(?:house|home|property|place|unit|building|duplex|roof|foundation|inside|yard|lot)"
+const OUR_PERSON = "(?:(?:my|our|the|a|one\\s+of\\s+(?:my|our))\\s+)(?:\\p{L}+\\s+)?(?:inspectors?|contractors?|crew|guys?|partner|team|appraiser|roofer|builder|handyman|people|colleague|manager|boss)"
+const WAS_THERE_RE = new RegExp([
+  `\\b(?:i|we)\\s+(?:was|were)\\s+(?:just\\s+)?(?:at|in|inside|by|over\\s+at|outside|in\\s+front\\s+of)\\s+${THE_HOUSE}\\b`,
+  `\\b(?:i|we)(?:'ve|\\s+have)?\\s+(?:just\\s+|already\\s+)?(?:drove|driven|walked|stopped|swung|went|passed|came)\\s+(?:by|past|through|over)\\b(?:\\s+(?:${THE_HOUSE}|it|there)|\\s*(?:yesterday|today|earlier|last|this|on)\\b)`,
+  `\\b${OUR_PERSON}\\s+(?:(?:has|have|had|already|just)\\s+)*(?:went|gone|walked|looked|saw|seen|checked|inspected|visited|toured|drove|stopped|came|was|were|been)\\b[^.?!]{0,20}?\\b(?:${THE_HOUSE}|it|by|there|out)\\b`,
+  `\\b(?:i|we)(?:'ve)?\\s+(?:already\\s+|just\\s+)?(?:had|got|gotten)\\s+(?:${THE_HOUSE}|it)\\s+(?:inspected|looked\\s+at|checked(?:\\s+out)?|walked)\\b`,
+  `\\b(?:i|we)\\s+(?:had|sent|got)\\s+(?:someone|somebody|a\\s+\\p{L}+|(?:my|our)\\s+\\p{L}+)\\s+(?:out\\s+)?(?:to\\s+)?(?:check|look|walk|inspect|see|go|drive|visit|over|by|out)\\b[^.?!]{0,20}?\\b(?:${THE_HOUSE}|it|there)\\b`,
+].join('|'), 'iu')
+const ES_WAS_THERE_RE = /(?<![\p{L}])(?:(?:pas[eé]|pasamos|fui|fuimos)\s+(?:ayer\s+|hoy\s+)?(?:a\s+(?:ver|revisar|visitar)|por|a)\s+(?:la|su|esa|esta)\s+(?:casa|propiedad)|(?:nuestro|mi|el|un)\s+(?:inspector|contratista|socio|equipo|ayudante)\s+(?:ya\s+)?(?:fue|pas[oó]|revis[oó]|vio|visit[oó]|inspeccion[oó]|estuvo)|(?:mand[eé]|mandamos|envi[eé]|enviamos)\s+a\s+(?:alguien|un\s+\p{L}+|mi\s+\p{L}+|nuestro\s+\p{L}+)\s+a\s+(?:ver|revisar|inspeccionar))(?![\p{L}])/iu
+const SEEN_ON_SCREEN_RE = /\b(?:photos?|pictures?|pics?|images?|videos?|online|google|street\s+view|zillow|redfin|realtor|map|satellite|records?|listing)\b|(?<![\p{L}])(?:fotos?|im[aá]genes|l[ií]nea|internet|registros?|mapa|anuncio)(?![\p{L}])/iu
+const wasThere = (s) => !isQuestion(s) && !SEEN_ON_SCREEN_RE.test(s) && [WAS_THERE_RE, ES_WAS_THERE_RE].some((re) => { const m = re.exec(s); return Boolean(m) && !/(?:n't|\b(?:if|when|once|after|until|not|never|like)|(?<![\p{L}])(?:no|si|cuando|nunca))(?![\p{L}])[^,;]*$/iu.test(s.slice(0, m.index)) })
 /** A claim that the property was seen. "After seeing the house I can…" is a visit still to come. */
-export const claimsInspection = (text) => sentencesOf(norm(text)).some((s) => INSPECTED_RE.test(TO_COME_RE.test(s) ? s.replace(AFTER_SEEING_RE, ' ') : s) || (ES_INSPECTED_RE.test(s) && !isQuestion(s)))
+export const claimsInspection = (text) => sentencesOf(norm(text)).some((s) => INSPECTED_RE.test(TO_COME_RE.test(s) ? s.replace(AFTER_SEEING_RE, ' ') : s) || (!isQuestion(s) && !/(?<![\p{L}])(?:no|nunca|tampoco|si|cuando)(?![\p{L}])[^,;]*$/iu.test(s.slice(0, Math.max(0, s.search(ES_INSPECTED_RE)))) && ES_INSPECTED_RE.test(s)) || wasThere(s))
 
 // ── websites ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 const SITE_RE = /(?<![\w.@-])(?:[\w.+-]+@)?(?:https?:\/\/)?(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|co|us|biz|info|homes|properties|realty|llc))\b/gi

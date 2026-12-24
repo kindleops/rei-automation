@@ -77,7 +77,7 @@ const NON_OWNER_PATTERNS = [
   ['neighbour', /(?<![\p{L}])soy\s+(?:el\s+|la\s+|un[ao]?\s+)?vecin[oa](?![\p{L}])/iu],
 ]
 // a first-person ownership claim in the SAME message ("my wife and I own it", "I own it, my tenant lives there")
-const OWNER_CLAIM_RE = /\b(?:i|we)\s+(?:still\s+|do\s+|both\s+|also\s+|jointly\s+|co-?)?own\s+(?:it|this|that|the|half|both)\b|\band\s+i\s+(?:both\s+)?own\b|\bco-?owners?\b|\bowns?\s+it\s+with\s+me\b|\b(?:i'?m|i\s+am|we'?re|we\s+are)\s+(?:the|an?|one\s+of\s+the)\s+(?:co-?)?owners?\b(?!')|\bthe\s+owner\s+is\s+me\b|\b(?:it'?s|its|it\s+is)\s+(?:still\s+)?(?:mine|ours)\b|(?<![\p{L}])(?:soy\s+(?:el|la)\s+(?:due[nñ][oa]|propietari[oa])|es\s+m[ií]a)(?![\p{L}])/iu
+const OWNER_CLAIM_RE = /\b(?:me|i|myself)\s+and\s+my\s+(?:\p{L}+\s+){1,3}?(?:both\s+|still\s+|all\s+|jointly\s+)?own\b|\band\s+(?:me|myself)\s+(?:both\s+|still\s+|all\s+|jointly\s+)?own\b|\bowns?\s+(?:the\s+other\s+|only\s+|just\s+|about\s+)?(?:half|part|a\s+(?:part|share|third|portion)|50|one[-\s]third)\b|(?<![\p{L}])(?:mi\s+\p{L}+\s+y\s+yo|yo\s+y\s+mi\s+\p{L}+)(?![\p{L}])|\b(?:i|we)\s+(?:still\s+|do\s+|both\s+|also\s+|jointly\s+|co-?)?own\s+(?:it|this|that|the|half|both)\b|\band\s+i\s+(?:both\s+)?own\b|\bco-?owners?\b|\bowns?\s+it\s+with\s+me\b|\b(?:i'?m|i\s+am|we'?re|we\s+are)\s+(?:the|an?|one\s+of\s+the)\s+(?:co-?)?owners?\b(?!')|\bthe\s+owner\s+is\s+me\b|\b(?:it'?s|its|it\s+is)\s+(?:still\s+)?(?:mine|ours)\b|(?<![\p{L}])(?:soy\s+(?:el|la)\s+(?:due[nñ][oa]|propietari[oa])|es\s+m[ií]a)(?![\p{L}])/iu
 const EXPLICIT_DENIAL = new Set(['not_owner'])
 
 /**

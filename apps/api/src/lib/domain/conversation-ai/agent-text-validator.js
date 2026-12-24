@@ -28,7 +28,7 @@
 //   language        the seller's language (from their own words) and the text's must be enabled languages
 //   asset words     the words must fit the property's canonical asset group (the transport's final asset guard)
 import { validateOutbound, askedInOpenBurst, AUTOMATION_DISCLOSURE_RE, validateWriterSafety } from './outbound-validator.js'
-import { buildCanonicalLedger } from './fact-ledger.js'
+import { buildCanonicalLedger, AUTOMATION_QUESTION_RE } from './fact-ledger.js'
 import { claimedNames } from './playbook/v3/style-validator.js'
 import { isStopRequest } from './stop-request.js'
 import { conditionGroundingReasons, conditionEvidenceOf, conditionFamiliesIn } from './condition-grounding.js'
@@ -121,20 +121,29 @@ const isOfferTermsSentence = (sentence) => {
   // a QUESTION about the seller's own price / other offers stays allowed; ours (first person) never
   return !/\?\s*$/.test(scoped) || FIRST_PERSON_RE.test(scoped) || FIRST_PERSON_ES_RE.test(scoped)
 }
+// "Are you a realtor?" is a question about a license, not about a bot
+function asksIfAutomated(ledger, thread) {
+  if (!askedInOpenBurst(ledger, ['automation_question'])) return false
+  const asked = new Set((ledger?.requests || []).filter((q) => q.kind === 'automation_question').map((q) => String(q.source_message_id)))
+  const bodies = thread.filter((m) => asked.has(String(m.id))).map((m) => String(m.body || ''))
+  return !bodies.length || bodies.some((b) => AUTOMATION_QUESTION_RE.test(b.replace(/\b(?:a\s+)?(?:realtors?|real\s+estate(?:\s+agents?)?)\b/gi, ' ')))
+}
 export function offerTermsSentences(t) {
   return t.split(/(?<=[.?!])\s+/).filter(isOfferTermsSentence)
 }
 
-// NO SELLER-FIGURE ECHO EXEMPTION (operator decision on the second re-review, 2026-12-20): any dollar figure in an agent
-// text requires a permit, exactly as before this branch — a restated figure is indistinguishable from a proposal ("We
-// can make that work. So $1,500 a month?"). Agents confirm rent WITHOUT restating the figure ("Is that for both units
-// combined?"). Only figure-free qualification wording is narrowed (OFFER_TERMS_RE above).
-// …and so does a figure without a $ beside our offer / price / purchase words ("our offer is 90", "we can do 110").
+// WHOSE FIGURE (founder 2026-12-24, replaces the 2026-12-20 rule that any figure needs a permit): a figure WE give needs the
+// permit, with or without a $ ("our offer is 90", "would 200 work for you?"). The seller's own figure asked about, repeated or
+// declined ("Is 300,000 firm?", "300k is too high for us") and a rent, tax, debt, repair or market figure are not a price of ours.
 const isPriceTalk = (sentence) => OFFER_TERMS_RE.test(sentence) || OFFER_TERMS_ES_RE.test(sentence) || PAY_PROMISE_RE.test(sentence) || COMMIT_ANYWHERE_RE.test(sentence)
-const figuresOf = (text, property = null) => statedFigures(text, { property, priceTalk: isPriceTalk })
-/** THE price a text states (the largest explicit figure, else the largest bare one), or null: what a send permit is consumed for. */
-export function statedPrice(text) {
-  const figures = figuresOf(text).filter((f) => f.amount > 0)
+const figuresOf = (text, { property = null, messages = null } = {}) => statedFigures(text, { property, messages, priceTalk: isPriceTalk })
+/**
+ * THE price a text states (the largest explicit figure of ours, else the largest bare one), or null: what a send permit is
+ * consumed for. The property and the thread tell an address and the seller's own figure from ours, as the validator reads them.
+ */
+export function statedPrice(text, { property = null, messages = null } = {}) {
+  const all = figuresOf(text, { property, messages }).filter((f) => f.amount > 0)
+  const figures = all.some((f) => !f.deposit) ? all.filter((f) => !f.deposit) : all
   const pick = figures.some((f) => f.explicit) ? figures.filter((f) => f.explicit) : figures
   return pick.length ? Math.max(...pick.map((f) => f.amount)) : null
 }
@@ -149,7 +158,7 @@ const EMD_CUE_RE = /\b(?:earnest|deposit|emd|dep[oó]sito|arras)\b/iu
 const AS_IS_RE = /\bas[-\s]is\b|\btal\s+(?:como|cual)\s+est[aá]\b/iu
 const BUYER_COSTS_RE = /\b(?:we|I)\s+(?:will\s+|would\s+|can\s+|'ll\s+)?(?:cover|pay|take\s+care\s+of)\s+(?:all\s+)?(?:the\s+|your\s+)?(?:normal\s+|standard\s+)?closing\s+costs\b|\bno\s+closing\s+costs\b|\b(?:cubrimos|pagamos)\s+(?:todos\s+)?(?:los\s+)?(?:gastos|costos)\s+de\s+cierre\b/iu
 const ASSIGN_RE = /\bassign(?:able|ment|ing)?\b|\bcesi[oó]n\b|\bceder\b/iu
-const BINDING_RE = /(?<!\bnon[-\s]?)(?<!\bno\s)\bbinding\b|\bguarantee[ds]?\b|\bgarantiza\p{L}*|(?<!\bno\s)\bvinculante\b/iu
+const BINDING_RE = /(?<!\bnon[-\s]?)(?<!\bno\s)\bbinding\b|\bguarantee[ds]?\b|(?<![\p{L}])garanti[zc]\p{L}*|(?<![\p{L}])(?:promise\s+(?:you\s+)?(?:that\s+)?(?:we|i|to)(?:'ll|\s+will|\s+close|\s+pay|\s+buy)|prometo\s+que|prometemos)(?![\p{L}])|(?<!\bno\s)\bvinculante\b/iu
 const MINTED_STILL_COMMITMENT_RE = /(?<!\bnon[-\s]?)\b(?:guarantee[ds]?|promise[ds]?|pre-?approved|proof\s+of\s+funds|binding|sign(?:ed|ing)?\s+(?:the|a|an)\s+(?:contract|agreement)|legally|attorney|lawyer|escrow)\b/i
 const STRUCTURE_WORDS = [
   ['seller_finance', /\b(?:seller|owner)[-\s](?:financ\w*|carry|carried)\b|\bfinanciamiento\s+del\s+(?:vendedor|due[ñn]o)\b/iu],
@@ -479,7 +488,7 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
   if (claimsInspection(t)) add('claim:inspected_property')
   if (policy?.allow_links !== true && namesForeignSite(t, { host: companyIdentity?.website_host, thread })) add('identity:unverified_website')
   // the seller asked whether this is a bot / a real person (since our last text): the answer MUST disclose it
-  if (askedInOpenBurst(ledger, ['automation_question']) && !AUTOMATION_DISCLOSURE_RE.test(t)) add('identity:automation_question_unanswered')
+  if (asksIfAutomated(ledger, thread) && !AUTOMATION_DISCLOSURE_RE.test(t)) add('identity:automation_question_unanswered')
 
   // writer safety (non-owner contact, invented acknowledgement, stale seller time, unsupported identity claims)
   const ws = validateWriterSafety(t, { thread: thread.map((m) => ({ direction: m.direction, body: m.body, at: m.at, ...(m.non_answer === true ? { non_answer: true } : {}) })), companyIdentity, now, ownershipConfirmedByPerson })
@@ -492,7 +501,7 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
 
   // money: every figure of ours, in digits or words, needs a live negotiation send authorization of this lead and must be
   // exactly its amount (a minted decision) or one amount within its ceiling (a legacy permit)
-  const figures = figuresOf(t, property)
+  const figures = figuresOf(t, { property, messages: thread })
   const emd = minted?.earnest_money != null ? Math.round(Number(minted.earnest_money)) : null
   const amounts = [...new Set(figures.map((f) => (!f.explicit && emd != null && f.raw === emd ? emd : f.amount)))]
   let moneyRefused = false
@@ -514,12 +523,15 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
   }
   // agreeing to the seller's price commits us to that price: it needs a permit for it, and the text states the figure (the
   // permit is consumed for a stated amount). Beside our own authorized figure, "deal" answers ours.
-  const accepts = acceptsSellerPrice(t, { messages: thread, priceMessageIds: ledger.facts?.asking_price?.source_message_ids || [] })
-  if (accepts && !moneyAuthority) refuseMoney('commitment:price_without_authority')
-  else if (accepts && !(accepts === 'on_the_table' && pricedAmount != null)) {
+  const acceptedPriceWithin = () => {
     const theirs = [...inbound].reverse().map((m) => sellerPrices(m.body)).find((p) => p.length) || []
-    const within = (n) => (minted ? n === Math.round(Number(minted.offer_amount)) : n <= Number(moneyAuthority.ceiling))
-    if (!theirs.length || !theirs.every(within)) refuseMoney('commitment:price_without_authority')
+    return theirs.length > 0 && theirs.every((n) => (minted ? n === Math.round(Number(minted.offer_amount)) : n <= Number(moneyAuthority.ceiling)))
+  }
+  const accepts = acceptsSellerPrice(t, { messages: thread, priceMessageIds: ledger.facts?.asking_price?.source_message_ids || [] })
+  if (accepts === 'to_paper' && moneyAuthority && acceptedPriceWithin()) { /* the contract for a price the permit covers */ }
+  else if (accepts && !moneyAuthority) refuseMoney('commitment:price_without_authority')
+  else if (accepts && !(accepts !== 'their_price' && pricedAmount != null)) {
+    if (!acceptedPriceWithin()) refuseMoney('commitment:price_without_authority')
     else if (pricedAmount == null) refuseMoney('money:authorized_amount_not_stated')
   }
   for (const r of unauthorizedTerms(t, { minted: Boolean(minted), practices })) add(r)
