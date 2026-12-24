@@ -146,20 +146,22 @@ test('sender_continuity_release_mode: off unless the value is exactly live (trim
   for (const raw of ['live', ' LIVE ', 'Live']) assert.equal(resolveSenderContinuityReleaseMode(raw), 'live')
 })
 
-test('language policy: born English-only; Spanish only through an explicit policy row; never another language', () => {
-  assert.deepEqual([...DEFAULT_AI_SEND_POLICY.languages], ['en'])
+test('language policy: English and Spanish by default (founder 2026-12-24); a row that lists languages is used as written; never another language', () => {
+  assert.deepEqual([...DEFAULT_AI_SEND_POLICY.languages], ['en', 'es'])
   assert.deepEqual([...ALLOWED_POLICY_LANGUAGES], ['en', 'es'])
-  for (const raw of [...ABSENT, 'garbage', '{}', '{"enabled":"true"}', '{"enabled":true}', '{"languages":"es"}', '{"languages":[]}', '{"languages":["ht","pt","fr"]}']) {
-    assert.deepEqual([...normalizeSendPolicy(raw).languages], ['en'], `languages for ${JSON.stringify(raw)}`)
-  }
-  // Spanish is reachable ONLY when a row lists it explicitly (and the policy is still separately born disabled)
-  const es = normalizeSendPolicy({ languages: ['es'] })
-  assert.deepEqual([...es.languages], ['en', 'es'])
-  assert.equal(es.enabled, false)
-  // a Spanish seller is never enabled by default, and never answered in English
+  const cases = [
+    ...[...ABSENT, 'garbage', '{}', '{"enabled":"true"}', '{"enabled":true}', '{"languages":"es"}', '{"languages":null}'].map((raw) => [raw, ['en', 'es']]), // names no languages
+    ['{"languages":[]}', ['en']], ['{"languages":["en"]}', ['en']], ['{"languages":["es"]}', ['en', 'es']], ['{"languages":["ES"," en "]}', ['en', 'es']],
+    ['{"languages":["ht","pt","fr"]}', ['en']], ['{"languages":["es","ht"]}', ['en', 'es']],
+  ]
+  for (const [raw, want] of cases) assert.deepEqual([...normalizeSendPolicy(raw).languages], want, `languages for ${JSON.stringify(raw)}`)
+  // enabling a language never enables sending: the policy is still separately born disabled
+  assert.equal(normalizeSendPolicy(null).enabled, false)
+  assert.equal(normalizeSendPolicy({ languages: ['es'] }).enabled, false)
+  // a Spanish seller is judged by the policy's list, and never answered in English when it is off
   assert.equal(languageEnabledFor({ inboundText: 'Hola, sí es mía' }).enabled, false)
-  assert.equal(languageEnabledFor({ inboundText: 'Hola, sí es mía', languages: DEFAULT_AI_SEND_POLICY.languages }).language, 'es')
-  assert.equal(languageEnabledFor({ inboundText: 'Hola, sí es mía', languages: es.languages }).enabled, true)
+  assert.equal(languageEnabledFor({ inboundText: 'Hola, sí es mía', languages: ['en'] }).language, 'es')
+  assert.equal(languageEnabledFor({ inboundText: 'Hola, sí es mía', languages: DEFAULT_AI_SEND_POLICY.languages }).enabled, true)
   // unknown language: never enabled, whatever the policy lists
   assert.equal(languageEnabledFor({ inboundText: 'Wi, se pou mwen', languages: ['en', 'es'] }).enabled, false)
 })

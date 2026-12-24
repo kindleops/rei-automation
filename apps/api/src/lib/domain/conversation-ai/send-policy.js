@@ -66,7 +66,8 @@ export const DEFAULT_AI_SEND_POLICY = Object.freeze({
   enabled: false,
   // empty scope = NOTHING in scope (there is no "everyone" default)
   scope: Object.freeze({ thread_keys: Object.freeze([]), market_ids: Object.freeze([]), campaign_ids: Object.freeze([]) }),
-  languages: Object.freeze(['en']),
+  // English and Spanish are both approved (owner decision 2026-10-18; founder 2026-12-24)
+  languages: Object.freeze(['en', 'es']),
   categories: ROUTINE_CATEGORIES,
   limits: AI_SEND_HARD_LIMITS,
   hours: Object.freeze({ start_local_hour: 8, end_local_hour: 21 }),
@@ -101,10 +102,11 @@ export function normalizeSendPolicy(raw = null) {
     policy_version: AI_SEND_POLICY_VERSION,
     enabled: row.enabled === true,
     scope: Object.freeze({ thread_keys: arr(scope.thread_keys), market_ids: arr(scope.market_ids), campaign_ids: arr(scope.campaign_ids) }),
-    // OWNER DECISION 2026-10-18: native Spanish is approved through THIS setting (born ['en']:
-    // production sending stays English-only until the row lists 'es'). Any other language is never
+    // English and Spanish are both approved (owner decision 2026-10-18; founder 2026-12-24): a row that names no languages
+    // allows both (the scope-sync cron rewrites this row every minute without the key, which used to turn Spanish off).
+    // A row that LISTS languages is used as written (English always, Spanish when listed). Any other language is never
     // enabled here, and there is no automatic English fallback.
-    languages: Object.freeze([...new Set(['en', ...arr(row.languages).map((l) => String(l).trim().toLowerCase()).filter((l) => ALLOWED_POLICY_LANGUAGES.includes(l))])]),
+    languages: Object.freeze(Array.isArray(row.languages) ? [...new Set(['en', ...arr(row.languages).map((l) => l.toLowerCase()).filter((l) => ALLOWED_POLICY_LANGUAGES.includes(l))])] : [...ALLOWED_POLICY_LANGUAGES]),
     categories: Object.freeze(arr(row.categories).filter((c) => ALLOWED_POLICY_CATEGORIES.includes(c)).length ? arr(row.categories).filter((c) => ALLOWED_POLICY_CATEGORIES.includes(c)) : ROUTINE_CATEGORIES),
     limits: Object.freeze({
       max_per_day_global: clampInt(limits.max_per_day_global ?? AI_SEND_HARD_LIMITS.max_per_day_global, AI_SEND_HARD_LIMITS.max_per_day_global),

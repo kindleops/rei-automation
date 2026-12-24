@@ -280,7 +280,7 @@ export function createGatewayExecution({ supabase, env = process.env, textgridLo
     // 1. the activation (both emergency stops, ai_agent_text_enabled + its policy), re-read NOW
     const act = await rpc(supabase, 'lc_agent_text_activation', {}).catch(() => null)
     if (!act?.available) return refuse('refused', code(act?.code || 'AGENT_TEXT_STATE_UNREADABLE', 60))
-    const { DEFAULT_AGENT_TEXT_POLICY, AGENT_TEXT_HOLD_CAPABILITIES, AGENT_TEXT_VERSION, agentTextPurposeVerdict, agentTextScopeVerdict, evaluateAgentTextContactGuards, noOutboundSince, scopeHeldByRequester } = await import('@/lib/domain/outreach/agent-text.js')
+    const { DEFAULT_AGENT_TEXT_POLICY, AGENT_TEXT_HOLD_CAPABILITIES, AGENT_TEXT_VERSION, agentTextPurposeVerdict, agentTextScopeVerdict, evaluateAgentTextContactGuards, noOutboundSince, scopeHeldByRequester, answerMayWaiveScope, answerWaivesScope } = await import('@/lib/domain/outreach/agent-text.js')
     const policy = { ...DEFAULT_AGENT_TEXT_POLICY, ...(act.policy || {}) }
     // 2. the lead, its ONE holder (the sending agent), the agent's exact text + attribution
     const lead = await rpc(supabase, 'lc_agent_text_load', { p_intent_id: id }).catch(() => null)
@@ -298,9 +298,12 @@ export function createGatewayExecution({ supabase, env = process.env, textgridLo
     // the sending agent holds the lead NOW (lc_agent_text_load's owner = the intent's agent, checked above): that live hold
     // is inside the scope when the scope is the cron's copy of those holds (ops report REPLY-ROUTING-1223 L2); a
     // hand-narrowed scope stays strict
-    const heldByRequester = scopeHeldByRequester(rawAiPolicy, Boolean(clean(lead.agent_id)) && clean(lead.owner_agent_id) === clean(lead.agent_id), now())
+    const holdsLead = Boolean(clean(lead.agent_id)) && clean(lead.owner_agent_id) === clean(lead.agent_id)
+    const heldByRequester = scopeHeldByRequester(rawAiPolicy, holdsLead, now())
     const sc = agentTextScopeVerdict(aiPolicy, { thread_key: lead.phone, market: target?.market || null, campaign_id: lead.campaign_id || null, heldByRequester })
-    if (sc) return refuse('refused', sc.code)
+    // the gateway's rule again: the scope never holds back an answer to the latest unanswered seller message
+    const answer = { purpose, inReplyTo, holdsLead }
+    if (sc && !answerMayWaiveScope(sc, answer)) return refuse('refused', sc.code)
     const { checkAutomationHold } = await import('@/lib/domain/holds/automation-hold.js')
     const holdChecker = (a) => checkAutomationHold(a, { supabase })
     for (const capability of AGENT_TEXT_HOLD_CAPABILITIES) {
@@ -316,6 +319,7 @@ export function createGatewayExecution({ supabase, env = process.env, textgridLo
     const messages = await loadThreadHistory(supabase, lead.phone)
     const pv = agentTextPurposeVerdict({ purpose, inReplyTo, messages, target, policy, now: at })
     if (!pv.ok) return refuse('refused', pv.code, { rule: code(pv.evidence?.rule, 60) })
+    if (sc && !answerWaivesScope(sc, { ...answer, purposeVerdict: pv })) return refuse('refused', sc.code)
     const g = await evaluateAgentTextContactGuards({ supabase, lead, target, purpose, prospect, property, now: at, holdChecker, answers: pv.answers, messages })
     // outside the window: refused with the next permitted time (nothing is scheduled; the agent asks again then)
     if (!g.ok) return refuse('refused', g.code, { reason: code(g.evidence?.reason, 60), next_permitted_at: g.evidence?.next_permitted_at || null })

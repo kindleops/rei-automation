@@ -32,7 +32,7 @@ import { resolveThreadContinuity } from '../../../conversation-ai/persona-contin
 import { moneyMentions } from '../../../conversation-ai/validator.js'
 import { loadThreadHistory } from '../../../outreach/agent-message.js'
 import {
-  AGENT_TEXT_PURPOSES, AGENT_TEXT_HOLD_CAPABILITIES, agentTextPurposeVerdict, agentTextScopeVerdict, evaluateAgentTextContactGuards, agentTextCapVerdict, DEFAULT_AGENT_TEXT_POLICY, scopeHeldByRequester,
+  AGENT_TEXT_PURPOSES, AGENT_TEXT_HOLD_CAPABILITIES, agentTextPurposeVerdict, agentTextScopeVerdict, evaluateAgentTextContactGuards, agentTextCapVerdict, DEFAULT_AGENT_TEXT_POLICY, scopeHeldByRequester, answerMayWaiveScope, answerWaivesScope,
 } from '../../../outreach/agent-text.js'
 import { gwErr } from '../../errors.js'
 import { TIERS, DOMAIN_WRITES } from '../../constants.js'
@@ -156,9 +156,12 @@ export const QUEUE_AGENT_TEXT_LOGIC = Object.freeze({
     try { rawAiPolicy = (await reads.switches([AI_SEND_POLICY_KEY]))[AI_SEND_POLICY_KEY]; aiPolicy = normalizeSendPolicy(rawAiPolicy) } catch { return deny('AI_SEND_POLICY_UNREADABLE') }
     // the requesting agent's LIVE hold (st.owner_agent_id = action_gateway.lead_owner, read now) is inside the scope when
     // the scope is the cron's copy of those holds (ops report REPLY-ROUTING-1223 L2); a hand-narrowed scope stays strict
-    const heldByRequester = scopeHeldByRequester(rawAiPolicy, Boolean(String(principal?.agent_id ?? '').trim()) && st.owner_agent_id === principal.agent_id, now())
+    const holdsLead = Boolean(String(principal?.agent_id ?? '').trim()) && st.owner_agent_id === principal.agent_id
+    const heldByRequester = scopeHeldByRequester(rawAiPolicy, holdsLead, now())
     const sc = agentTextScopeVerdict(aiPolicy, { thread_key: lead.phone, market: st.target?.market || null, campaign_id: lead.campaign_id || null, heldByRequester })
-    if (sc) return deny(sc.code, sc.evidence)
+    // an answer to a seller who wrote to us is never held back by the scope (answerWaivesScope: proven below on the thread)
+    const answer = { purpose: input.purpose, inReplyTo: input.in_reply_to_message_id || null, holdsLead }
+    if (sc && !answerMayWaiveScope(sc, answer)) return deny(sc.code, sc.evidence)
     // exactly ONE holder per lead
     if (st.owner_agent_id !== principal.agent_id) return deny('NOT_LEAD_OWNER', { owner: st.owner_agent_id ? 'another_agent' : 'unassigned', hint: 'assign_lead first' })
     // eligibility in the pool read's order: holds, the thread's permission, the purpose rules, the send-time guards
@@ -179,6 +182,7 @@ export const QUEUE_AGENT_TEXT_LOGIC = Object.freeze({
     const at = iso(now())
     const pv = agentTextPurposeVerdict({ purpose: input.purpose, inReplyTo: input.in_reply_to_message_id || null, messages, target: st.target || null, policy, now: at })
     if (!pv.ok) return deny(pv.code, pv.evidence)
+    if (sc && !answerWaivesScope(sc, { ...answer, purposeVerdict: pv })) return deny(sc.code, sc.evidence)
     const g = await evaluateAgentTextContactGuards({ supabase: reads.client, lead, target: st.target || null, purpose: input.purpose, prospect, property, now: at, holdChecker: (a) => services.holdCheck(a), answers: pv.answers, messages })
     if (!g.ok) return deny(g.code, g.evidence)
     // the day caps (the worker's reservation is the binding check)

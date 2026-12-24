@@ -171,10 +171,11 @@ test('policy: limits clamp to the owner limits; malformed policy is the safe def
   assert.equal(p.limits.max_per_seller_per_day, 1)
   assert.deepEqual(p.hours, { start_local_hour: 8, end_local_hour: 21 })
   // OWNER DECISION 2026-10-18: Spanish is enabled through THIS setting (English always stays); any
-  // other language is never enabled, and the default (no row / no languages) is English only
+  // other language is never enabled, and a row that names no languages allows both (founder 2026-12-24)
   assert.deepEqual(p.languages, ['en', 'es'])
   assert.deepEqual(normalizeSendPolicy(JSON.stringify({ enabled: true, languages: ['ht', 'fr', 'pt'] })).languages, ['en'])
-  assert.deepEqual(normalizeSendPolicy(JSON.stringify({ enabled: true })).languages, ['en'])
+  assert.deepEqual(normalizeSendPolicy(JSON.stringify({ enabled: true, languages: ['en'] })).languages, ['en'])
+  assert.deepEqual(normalizeSendPolicy(JSON.stringify({ enabled: true })).languages, ['en', 'es'])
   assert.equal(p.min_confidence, 0.85)
   assert.equal(normalizeSendPolicy('{not json').enabled, false)
   assert.equal(normalizeSendPolicy({ enabled: 'true' }).enabled, false, 'a truthy string never enables')
@@ -449,7 +450,12 @@ test('held: out of scope, money, offers, Spanish, unknown language, multi-proper
   assert.ok(offer.reasons.includes('excluded_offer_on_thread') || offer.reasons.some((x) => /already_asked:asking_price|never_reask/.test(x)), JSON.stringify(offer.reasons))
   // Spanish
   const esThread = [msg('o1', 'outbound', '¿Todavía es el dueño de la casa?', 30, { use_case: 'ownership_check' }), msg('i1', 'inbound', 'Sí, soy el dueño', 5)]
-  const es = await run(world({ thread: esThread, language: 'es' }), candidate(interestDecision({ proposed_message: 'Gracias. ¿Consideraría vender?' })))
+  // founder 2026-12-24: Spanish is approved; only a row that LISTS languages without it holds a Spanish thread
+  const esCand = () => candidate(interestDecision({ proposed_message: 'Gracias. ¿Consideraría vender?' }))
+  const esDefault = await run(world({ thread: esThread, language: 'es' }), esCand())
+  assert.ok(!(esDefault.reasons || []).some((x) => x.startsWith('excluded_language') || x === 'style:non_english_characters'), JSON.stringify(esDefault.reasons))
+  resetMemoryIdempotencyLedger()
+  const es = await run(world({ thread: esThread, language: 'es' }), esCand(), switches({ [AI_SEND_POLICY_KEY]: JSON.stringify({ enabled: true, scope: { thread_keys: [TK] }, languages: ['en'] }) }))
   assert.equal(es.status, 'held')
   assert.ok(es.reasons.some((x) => x.startsWith('excluded_language') || x === 'style:non_english_characters'), JSON.stringify(es.reasons))
   // 8.5.16 eval: a missing language with ENGLISH text is English; non-English text with no language stays unknown

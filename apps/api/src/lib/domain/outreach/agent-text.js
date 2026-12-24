@@ -46,8 +46,12 @@ const clean = (v) => String(v ?? '').trim()
 const lower = (v) => clean(v).toLowerCase()
 const deny = (code, evidence = {}) => ({ ok: false, code, evidence })
 
-/** The normalized agent-text policy as the database computes it (action_gateway.agent_text_policy), for pure callers. */
-export const DEFAULT_AGENT_TEXT_POLICY = Object.freeze({ max_per_day_global: 200, max_per_lead_per_day: 6, max_initiated_per_lead_per_day: 1, followup_min_quiet_hours: 24, reengage_min_quiet_hours: 72, allow_links: false, languages: ['en'], policy_version: 'v1' })
+/**
+ * The normalized agent-text policy as the database computes it (action_gateway.agent_text_policy), for pure callers.
+ * languages: English AND Spanish are both approved (owner decision 2026-10-18; founder 2026-12-24), so a policy that names
+ * no languages refuses neither. A policy that lists languages is used as written.
+ */
+export const DEFAULT_AGENT_TEXT_POLICY = Object.freeze({ max_per_day_global: 200, max_per_lead_per_day: 6, max_initiated_per_lead_per_day: 1, followup_min_quiet_hours: 24, reengage_min_quiet_hours: 72, allow_links: false, languages: ['en', 'es'], policy_version: 'v1' })
 
 /**
  * The purpose rules on the thread's history (chronological, canonical shape {id, direction, body, at}).
@@ -134,6 +138,23 @@ export function agentTextScopeVerdict(aiPolicy, { thread_key = null, market = nu
   const inside = (thread_key && arr(s.thread_keys).includes(clean(thread_key))) || (market && arr(s.market_ids).includes(clean(market))) || (campaign_id && arr(s.campaign_ids).includes(clean(campaign_id)))
     || heldByRequester === true
   return inside ? null : deny('LEAD_NOT_IN_AI_SEND_SCOPE', { scope: 'ai_conversation_send_policy.scope' })
+}
+
+/**
+ * Founder 2026-12-24: a seller who wrote to us is answerable at once. The scope above limits whom we START writing to and
+ * is a copy made once a minute from leads and markets; it must never hold back an ANSWER. So LEAD_NOT_IN_AI_SEND_SCOPE is
+ * waived for an answer when both facts are proven by the caller: the requesting agent holds the lead NOW, and the text
+ * answers the thread's latest unanswered seller message (agentTextPurposeVerdict ok with `answers`). Until the second is
+ * read the refusal is only pending: answerMayWaiveScope says whether to go on and read it, answerWaivesScope decides.
+ * Nothing else changes: AGENT_TEXT_SCOPE_NOT_SET always refuses, an initiated text (first_touch, followup, reengage,
+ * nurture) keeps the scope as written, and the holds, STOP / suppression, wrong number, archive, content, money and cap
+ * gates all still run.
+ */
+export function answerMayWaiveScope(scopeDeny, { purpose, inReplyTo = null, holdsLead = false } = {}) {
+  return scopeDeny?.code === 'LEAD_NOT_IN_AI_SEND_SCOPE' && AGENT_TEXT_ANSWER_PURPOSES.includes(purpose) && Boolean(clean(inReplyTo)) && holdsLead === true
+}
+export function answerWaivesScope(scopeDeny, { purpose, inReplyTo = null, holdsLead = false, purposeVerdict = null } = {}) {
+  return answerMayWaiveScope(scopeDeny, { purpose, inReplyTo, holdsLead }) && purposeVerdict?.ok === true && Boolean(clean(purposeVerdict.answers?.id)) && clean(purposeVerdict.answers.id) === clean(inReplyTo)
 }
 
 /** The send_queue-shaped row the send-time guard judges (the text as it would be queued). */

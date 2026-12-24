@@ -13,7 +13,7 @@
 import { obj, int, str } from '../../../../agent/capabilities/defs/_schema.js'
 import { normalizeSendPolicy, AI_SEND_POLICY_KEY } from '../../../conversation-ai/send-policy.js'
 import { loadThreadHistory, nextPurposeOf } from '../../../outreach/agent-message.js'
-import { AGENT_TEXT_HOLD_CAPABILITIES, agentTextPurposeVerdict, agentTextScopeVerdict, evaluateAgentTextContactGuards, agentTextWindow, DEFAULT_AGENT_TEXT_POLICY, scopeHeldByRequester } from '../../../outreach/agent-text.js'
+import { AGENT_TEXT_HOLD_CAPABILITIES, agentTextPurposeVerdict, agentTextScopeVerdict, evaluateAgentTextContactGuards, agentTextWindow, DEFAULT_AGENT_TEXT_POLICY, scopeHeldByRequester, answerMayWaiveScope, answerWaivesScope } from '../../../outreach/agent-text.js'
 import { agentTextState } from '../agent-text/index.js'
 import { TIERS } from '../../constants.js'
 import { client, TEXT } from '../t2/_schema.js'
@@ -105,7 +105,7 @@ export function holdGatedVerdict(v) {
 }
 
 /** One pool row's verdict: what queue_agent_text would decide for the purpose an agent's next text would take (window aside). */
-async function poolVerdict(row, { reads, services, policy, aiPolicy, nowIso, heldByRequester = false }) {
+async function poolVerdict(row, { reads, services, policy, aiPolicy, nowIso, heldByRequester = false, holdsLead = false }) {
   const lead = { phone: row.phone, thread_id: row.thread_id, property_id: row.property_id, prospect_id: row.prospect_id, master_owner_id: row.master_owner_id }
   let messages = []
   let prospect = null
@@ -126,7 +126,8 @@ async function poolVerdict(row, { reads, services, policy, aiPolicy, nowIso, hel
   if (purpose === 'first_touch' && !row.campaign_target_id) return out('FIRST_TOUCH_REQUIRES_CAMPAIGN_TARGET')
   // the same scope rule queue_agent_text applies: the requester's verified live hold counts in the cron-managed scope
   const sc = agentTextScopeVerdict(aiPolicy, { thread_key: row.phone, market: row.market || null, heldByRequester })
-  if (sc) return out(sc.code)
+  const answer = { purpose, inReplyTo, holdsLead }
+  if (sc && !answerMayWaiveScope(sc, answer)) return out(sc.code)
   // the send policy's order: holds, then the thread's permission (STOP in any language, suppression / opt-out marks), then
   // the purpose rules and the shared guards — so the code is the one queue_agent_text would return
   const scan = await holdScan(services, { threadKey: row.phone, threadId: row.thread_id || null, propertyId: row.property_id || null, masterOwnerId: row.master_owner_id || null }, AGENT_TEXT_HOLD_CAPABILITIES)
@@ -138,6 +139,7 @@ async function poolVerdict(row, { reads, services, policy, aiPolicy, nowIso, hel
   const target = row.campaign_target_id ? { id: row.campaign_target_id, property_id: row.property_id, ...(row.target || {}) } : null
   const pv = agentTextPurposeVerdict({ purpose, inReplyTo, messages, target, policy, now: nowIso })
   if (!pv.ok) return out(pv.code, null, hs)
+  if (sc && !answerWaivesScope(sc, { ...answer, purposeVerdict: pv })) return out(sc.code, null, hs)
   const g = await evaluateAgentTextContactGuards({ supabase: reads.client, lead, target, purpose, prospect, property, now: nowIso, holdChecker: (a) => services.holdCheck(a), answers: pv.answers, window: false })
   const detail = g.ok ? null : String(g.evidence?.reason || g.evidence?.block_reason || '').toLowerCase().replace(/[^a-z0-9_:]/g, '_').slice(0, 60) || null
   // the send-time guard re-reads the hold registry: a hold it sees is an active hold here too
@@ -208,7 +210,7 @@ export const AGENT_MESSAGE_FAMILY_LOGIC = Object.freeze({
           owner = a?.owner_agent_id ? (a.owner_agent_id === principal.agent_id ? 'self' : 'another_agent') : null
         } catch { owner = null }
         const heldByRequester = scopeHeldByRequester(rawAiPolicy, owner === 'self', now())
-        const v = holdGatedVerdict(aiPolicy ? await poolVerdict(row, { reads, services, policy: { ...DEFAULT_AGENT_TEXT_POLICY, ...(st?.policy || {}) }, aiPolicy, nowIso, heldByRequester }) : { ...POOL_ROW_UNREADABLE, ineligible_reason: 'AI_SEND_POLICY_UNREADABLE' })
+        const v = holdGatedVerdict(aiPolicy ? await poolVerdict(row, { reads, services, policy: { ...DEFAULT_AGENT_TEXT_POLICY, ...(st?.policy || {}) }, aiPolicy, nowIso, heldByRequester, holdsLead: owner === 'self' }) : { ...POOL_ROW_UNREADABLE, ineligible_reason: 'AI_SEND_POLICY_UNREADABLE' })
         rows.push({ property_id: row.property_id ?? null, campaign_target_id: row.campaign_target_id ?? null, thread_id: row.thread_id ?? null, market: row.market ?? null,
           property_ref: propertyRefOf(row.property_id), has_conversation: v.has_conversation ?? Boolean(row.thread_id), next_purpose: v.next_purpose, eligible: v.eligible, ineligible_reason: v.ineligible_reason, ineligible_detail: v.ineligible_detail,
           holds: v.holds ? { active: v.holds.active, blocks_ai_action: v.holds.blocks_ai_action, rows: (v.holds.rows || []).map((x) => ({ hold_type: x.hold_type ?? null, blocked_capabilities: [...(x.blocked_capabilities || [])] })) } : null,

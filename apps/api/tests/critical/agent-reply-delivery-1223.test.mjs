@@ -20,7 +20,7 @@ import { evaluateAgentTextRowGate, agentTextDueAgeMs, AGENT_TEXT_MAX_AGE_MS } fr
 import { MAX_WINDOW_PARK_MS, maxWindowParkMinutes, planResumeDrain, RESUME_DEFAULTS } from '../../src/lib/domain/queue/resume-drain-policy.js'
 import { applyResumeDrain, carriedWindowParks } from '../../src/lib/domain/queue/apply-resume-drain.js'
 import { buildAgentTextMessage, sha256Hex } from '../../src/lib/domain/messages/ai-generated-message.js'
-import { agentTextScopeVerdict, cronManagedAgentTextScope, scopeHeldByRequester, AGENT_TEXT_SCOPE_SYNC_JOB } from '../../src/lib/domain/outreach/agent-text.js'
+import { agentTextScopeVerdict, agentTextPurposeVerdict, answerWaivesScope, AGENT_TEXT_ANSWER_PURPOSES, DEFAULT_AGENT_TEXT_POLICY, cronManagedAgentTextScope, scopeHeldByRequester, AGENT_TEXT_SCOPE_SYNC_JOB } from '../../src/lib/domain/outreach/agent-text.js'
 import { AGENT_MESSAGE_FAMILY_LOGIC } from '../../src/lib/domain/action-gateway/actions/agent-message/index.js'
 import { QUEUE_AGENT_TEXT_LOGIC } from '../../src/lib/domain/action-gateway/actions/agent-text/index.js'
 import { AI_SEND_POLICY_KEY } from '../../src/lib/domain/conversation-ai/send-policy.js'
@@ -225,12 +225,12 @@ test('L2 pure: the requesting agent\'s LIVE hold is inside a configured scope; n
   assert.equal(agentTextScopeVerdict(SCOPE, { thread_key: PHONE, market: 'Atlanta, GA' }), null)
 })
 
-function gatewayCtx({ owner, scope = SCOPE.scope, marker = true }) {
+function gatewayCtx({ owner, scope = SCOPE.scope, marker = true, purpose = 'reply', inReplyTo = 'in-1' }) {
   const st = { available: true, policy: {}, lead: { phone: PHONE, thread_id: null, property_id: null, master_owner_id: null, campaign_id: null }, target: { market: 'Memphis, TN' }, owner_agent_id: owner, usage: {} }
   const reads = { client: { rpc: async (fn) => (fn === 'action_gateway_agent_text_state' ? { data: st, error: null } : { data: null, error: null }) }, switches: async () => ({ [AI_SEND_POLICY_KEY]: stored(scope, { marker }) }) }
   // the hold registry answers "held" so the policy stops at the NEXT gate after scope + owner (deterministic)
   const services = { holdCheck: async () => ({ held: true, hold_type: 'manual' }) }
-  return { input: { purpose: 'reply', in_reply_to_message_id: 'in-1', body: BODY }, principal: { agent_id: 'agt_sloane' }, grant: null, reads, services, store: {}, now: () => DUE }
+  return { input: { purpose, ...(inReplyTo ? { in_reply_to_message_id: inReplyTo } : {}), body: BODY }, principal: { agent_id: 'agt_sloane' }, grant: null, reads, services, store: {}, now: () => DUE }
 }
 
 test('L2 gateway policy: the holder\'s first answer is not refused for the scope cron\'s lag; another agent / an unheld lead still is', async () => {
@@ -242,12 +242,46 @@ test('L2 gateway policy: the holder\'s first answer is not refused for the scope
   assert.equal((await QUEUE_AGENT_TEXT_LOGIC.policy(gatewayCtx({ owner: 'agt_sloane', scope: { thread_keys: [], market_ids: [], campaign_ids: [] } }))).code, 'AGENT_TEXT_SCOPE_NOT_SET')
 })
 
-test('L2 review 5cb8bffe: a NARROWED scope (one canary market / a thread list, no cron marker) keeps the strict check even for the holder', async () => {
-  for (const scope of [{ thread_keys: [], market_ids: ['Atlanta, GA'], campaign_ids: [] }, { thread_keys: ['+13125550111'], market_ids: [], campaign_ids: [] }]) {
-    assert.equal((await QUEUE_AGENT_TEXT_LOGIC.policy(gatewayCtx({ owner: 'agt_sloane', scope, marker: false }))).code, 'LEAD_NOT_IN_AI_SEND_SCOPE', JSON.stringify(scope))
+test('a NARROWED scope (one canary market / a thread list, no cron marker) keeps the strict check for texts WE start, never for an answer by the holder (founder 2026-12-24)', async () => {
+  const narrowed = [{ thread_keys: [], market_ids: ['Atlanta, GA'], campaign_ids: [] }, { thread_keys: ['+13125550111'], market_ids: [], campaign_ids: [] }]
+  for (const scope of narrowed) {
+    const run = async (o) => (await QUEUE_AGENT_TEXT_LOGIC.policy(gatewayCtx({ owner: 'agt_sloane', scope, marker: false, ...o }))).code
+    for (const purpose of ['first_touch', 'followup', 'reengage', 'nurture']) assert.equal(await run({ purpose, inReplyTo: null }), 'LEAD_NOT_IN_AI_SEND_SCOPE', `${purpose} ${JSON.stringify(scope)}`)
+    assert.equal(await run({}), 'AUTOMATION_HOLD', 'the answer goes on to the next gate, which still refuses')
+    assert.equal(await run({ owner: 'agt_other' }), 'LEAD_NOT_IN_AI_SEND_SCOPE', 'another agent\'s lead')
+    assert.equal(await run({ owner: null }), 'LEAD_NOT_IN_AI_SEND_SCOPE', 'nobody\'s lead')
+    assert.equal(await run({ inReplyTo: null }), 'LEAD_NOT_IN_AI_SEND_SCOPE', 'an answer that names no message')
   }
-  // inside the narrowed scope it still passes the scope gate as before
-  assert.equal((await QUEUE_AGENT_TEXT_LOGIC.policy(gatewayCtx({ owner: 'agt_sloane', scope: { thread_keys: [PHONE], market_ids: [], campaign_ids: [] }, marker: false }))).code, 'AUTOMATION_HOLD')
+  assert.equal((await QUEUE_AGENT_TEXT_LOGIC.policy(gatewayCtx({ owner: 'agt_sloane', scope: { thread_keys: [PHONE], market_ids: [], campaign_ids: [] }, marker: false, purpose: 'followup', inReplyTo: null }))).code, 'AUTOMATION_HOLD', 'a started text inside the narrowed scope passes it as before')
+})
+
+test('answerWaivesScope: only LEAD_NOT_IN_AI_SEND_SCOPE, only the holder, only the latest unanswered seller message (table)', () => {
+  const scopeDeny = { ok: false, code: 'LEAD_NOT_IN_AI_SEND_SCOPE' }
+  const inbound = { id: 'in-2', direction: 'inbound', body: 'Yes', at: iso(DUE) }
+  const outbound = { id: 'out-1', direction: 'outbound', body: 'Do you own it?', at: iso(DUE - H) }
+  const open = [{ ...inbound, id: 'in-1', at: iso(DUE - 2 * H) }, outbound, inbound]
+  const answered = [...open, { id: 'out-2', direction: 'outbound', body: 'Thanks', at: iso(DUE + M) }]
+  const run = ({ deny = scopeDeny, purpose = 'reply', inReplyTo = 'in-2', holdsLead = true, messages = open }) =>
+    answerWaivesScope(deny, { purpose, inReplyTo, holdsLead, purposeVerdict: agentTextPurposeVerdict({ purpose, inReplyTo, messages, now: iso(DUE + H) }) })
+  const table = [
+    ['the holder answers the latest seller message', {}, true],
+    ['negotiation is an answer too', { purpose: 'negotiation' }, AGENT_TEXT_ANSWER_PURPOSES.includes('negotiation')],
+    ['not the holder', { holdsLead: false }, false],
+    ['a truthy value is not a proven hold', { holdsLead: 'yes' }, false],
+    ['an older seller message', { inReplyTo: 'in-1' }, false],
+    ['already answered', { messages: answered }, false],
+    ['no message named', { inReplyTo: null }, false],
+    ['a follow-up', { purpose: 'followup', inReplyTo: null }, false],
+    ['a follow-up naming a message', { purpose: 'followup' }, false],
+    ['an unset scope', { deny: { ok: false, code: 'AGENT_TEXT_SCOPE_NOT_SET' } }, false],
+    ['no scope refusal: nothing to waive', { deny: null }, false],
+  ]
+  for (const [name, o, want] of table) assert.equal(run(o), want, name)
+})
+
+test('agent text languages: English and Spanish by default; a policy row that lists languages wins over the default', () => {
+  assert.deepEqual(DEFAULT_AGENT_TEXT_POLICY.languages, ['en', 'es'])
+  assert.deepEqual({ ...DEFAULT_AGENT_TEXT_POLICY, languages: ['en'] }.languages, ['en'])
 })
 
 /** a tiny table-backed fake of the supabase client (select/eq/neq/in/gte/limit/order, rpc recording; eq reads `col->>key`) */
@@ -270,9 +304,9 @@ function fake({ tables = {}, rpcs = {} } = {}) {
 
 test('L2 worker: the execution re-check accepts the sending agent\'s live hold (it already proved owner = agent); an unset scope still refuses', async () => {
   const INTENT = '3efd446f-0000-4000-8000-0000000000aa'
-  const run = async (scope, marker = true) => {
+  const run = async (scope, marker = true, params = { purpose: 'reply', in_reply_to_message_id: 'in-1' }) => {
     const sb = fake({ rpcs: {
-      lc_seller_action_load: () => ({ data: { intent: { intent_id: INTENT, state: 'succeeded', result_code: 'HANDOFF_QUEUED', action: 'queue_agent_text', agent_id: 'agt_sloane', params: { purpose: 'reply', in_reply_to_message_id: 'in-1' } }, receipt: { job_id: 'j1', state: 'requested' }, authorization: { tier: 3, standing: true, standing_live: true, authorization_id: 'a1' } }, error: null }),
+      lc_seller_action_load: () => ({ data: { intent: { intent_id: INTENT, state: 'succeeded', result_code: 'HANDOFF_QUEUED', action: 'queue_agent_text', agent_id: 'agt_sloane', params }, receipt: { job_id: 'j1', state: 'requested' }, authorization: { tier: 3, standing: true, standing_live: true, authorization_id: 'a1' } }, error: null }),
       lc_agent_text_activation: () => ({ data: { available: true, policy: {} }, error: null }),
       lc_agent_text_load: () => ({ data: { phone: PHONE, owner_agent_id: 'agt_sloane', agent_id: 'agt_sloane', submission: { body: BODY, attribution: { employee: 'sloane', route: 'agntei.acq' } } }, error: null }),
     } })
@@ -284,8 +318,10 @@ test('L2 worker: the execution re-check accepts the sending agent\'s live hold (
   const held = await run(SCOPE.scope)
   assert.ok(!held.codes.includes('LEAD_NOT_IN_AI_SEND_SCOPE'), JSON.stringify(held.codes))
   assert.notEqual(held.out.code, 'LEAD_NOT_IN_AI_SEND_SCOPE')
-  const narrowed = await run({ thread_keys: [], market_ids: ['Atlanta, GA'], campaign_ids: [] }, false)
-  assert.equal(narrowed.out.code, 'LEAD_NOT_IN_AI_SEND_SCOPE', 'a hand-narrowed scope stays strict at execution too')
+  const handNarrowed = { thread_keys: [], market_ids: ['Atlanta, GA'], campaign_ids: [] }
+  assert.equal((await run(handNarrowed, false, { purpose: 'followup' })).out.code, 'LEAD_NOT_IN_AI_SEND_SCOPE', 'a hand-narrowed scope stays strict at execution for a text we start')
+  const answer = await run(handNarrowed, false)
+  assert.notEqual(answer.out.code, 'LEAD_NOT_IN_AI_SEND_SCOPE', 'and never holds back the holder\'s answer (founder 2026-12-24)')
   const unset = await run({ thread_keys: [], market_ids: [], campaign_ids: [] })
   assert.equal(unset.out.code, 'AGENT_TEXT_SCOPE_NOT_SET')
 })
