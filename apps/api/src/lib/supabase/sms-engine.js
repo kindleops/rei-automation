@@ -2530,7 +2530,28 @@ export async function writeOutboundSuccessMessageEvent(row, send_result, options
 }
 
 export async function writeOutboundFailureMessageEvent(row, error, options = {}) {
-  const payload = buildFailureMessageEvent(row, error, options);
+  const outcome_unknown = options.outcome_unknown === true;
+  const failure_payload = buildFailureMessageEvent(row, error, options);
+  // The carrier may have delivered it: the thread must not show a failed text.
+  const payload = outcome_unknown
+    ? {
+        ...failure_payload,
+        event_type: "outbound_send",
+        trigger_name: "send-not-confirmed",
+        delivery_status: "unconfirmed",
+        provider_delivery_status: "unconfirmed",
+        raw_carrier_status: "unconfirmed",
+        failed_at: null,
+        error_message: null,
+        failure_reason: null,
+        is_final_failure: false,
+        metadata: {
+          ...failure_payload.metadata,
+          outcome_unknown: true,
+          client_send_id: clean(ensureObject(row?.metadata).client_send_id) || null,
+        },
+      }
+    : failure_payload;
 
   const normalized_for_sentry = normalizeSendQueueRow(row);
   const classified = classifyTextGridProviderError(error, {
@@ -2571,8 +2592,8 @@ export async function writeOutboundFailureMessageEvent(row, error, options = {})
 
   if (!is_handled_terminal_compliance) {
     sendCriticalAlert({
-      title: "SMS Send Failed",
-      description: `Failed to send SMS for queue row ${normalized_for_sentry.id ?? "unknown"}`,
+      title: outcome_unknown ? "SMS Send Not Confirmed" : "SMS Send Failed",
+      description: `${outcome_unknown ? "No confirmation from the carrier" : "Failed to send SMS"} for queue row ${normalized_for_sentry.id ?? "unknown"}`,
       color: 0xe74c3c,
       fields: [
         { name: "Queue Row ID", value: String(normalized_for_sentry.id ?? "?"), inline: true },
@@ -2591,7 +2612,7 @@ export async function writeOutboundFailureMessageEvent(row, error, options = {})
 
   try {
     const normalized = normalizeSendQueueRow(row);
-    await updateContactOutreachState({
+    if (!outcome_unknown) await updateContactOutreachState({
       master_owner_id: payload.master_owner_id,
       to_phone_number: payload.to_phone_number,
       event_type: 'failed',
@@ -2720,8 +2741,10 @@ export async function finalizeSendQueueFailure(row, lock_token, error, options =
     metadata: normalized.metadata,
   });
   const non_retryable = isNonRetryableProviderError(error);
+  // operator_send: a person sent this once. It is never re-queued or reworded for them.
+  const operator_send = options.operator_send === true;
   const is_final_failure =
-    classified.is_terminal || normalized_failure.is_terminal || non_retryable || next_retry_count >= normalized.max_retries;
+    operator_send || classified.is_terminal || normalized_failure.is_terminal || non_retryable || next_retry_count >= normalized.max_retries;
   const error_message =
     clean(classified.provider_message) ||
     clean(normalized_failure.provider_failure_reason) ||
@@ -2805,6 +2828,7 @@ export async function finalizeSendQueueFailure(row, lock_token, error, options =
   // `retry_count` still increments and still governs same-body behaviour
   // everywhere else -- that semantic is untouched.
   const rotation_eligible =
+    !operator_send &&
     tried_template_ids.length < MAX_VARIANT_ATTEMPTS &&
     rotation_failure_class === "content_filter_blocked" &&
     Boolean(originating_template_id);

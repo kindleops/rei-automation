@@ -8,16 +8,17 @@
  * the composer's send path. Every server check applies as for any other send.
  */
 import type { ThreadMessage } from '../../lib/data/inboxData'
+import { isOutcomeUnknown } from '../../lib/data/send-failure-wording'
 
 const lower = (value: unknown): string => String(value ?? '').trim().toLowerCase()
 
 /** An outbound text that is known to have failed. Delivered or unconfirmed is not that. */
 export function isRetryableFailure(message: ThreadMessage): boolean {
-  if (message.direction !== 'outbound' || message.deliveredAt) return false
+  if (message.direction !== 'outbound' || message.deliveredAt || isOutcomeUnknown({ metadata: message.metadata })) return false
   const statuses = [lower(message.deliveryStatusDisplay), lower(message.deliveryStatus), lower(message.rawStatus)]
   if (statuses.some((s) => s === 'unconfirmed' || s === 'delivered' || s.includes('cancel'))) return false
-  return Boolean(message.error)
-    || statuses.some((s) => /fail|undeliv|reject|blocked|error/.test(s))
+  // The status decides: an error left over on a text that went out is not a failure.
+  return statuses.some((s) => /fail|undeliv|reject|blocked|error/.test(s))
 }
 
 /** The exact message tapped. Never "the last failed one" instead. */

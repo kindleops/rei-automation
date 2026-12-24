@@ -708,7 +708,8 @@ test("8. a provider failure under manual authority is recorded as a failure: no 
   const { TextGridError } = await import("@/lib/providers/textgrid.js");
   const h = makeHarness({
     provider: async () => {
-      throw new TextGridError("Carrier rejected message", { status: 400, to: THREAD, from: FROM, body: "x" });
+      // A rejection the send seam recognises (21211). One it does not recognise is "not confirmed", not failed.
+      throw new TextGridError("Carrier rejected message", { status: 400, data: { code: "21211", message: "The 'To' number is not a valid phone number" }, to: THREAD, from: FROM, body: "x" });
     },
   });
   const result = await executeManualInboxSendNow(PAYLOAD, { ...h.deps, operator: OPERATOR });

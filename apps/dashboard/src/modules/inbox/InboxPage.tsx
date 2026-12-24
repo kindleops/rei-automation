@@ -19,6 +19,7 @@ import { VisibilityPendingNotice } from './VisibilityPendingNotice'
 import { openRealDealIntelligence } from './open-real-app'
 import { queueComposerTemplate, scheduleComposerMessage, sendComposerMessage } from './composer-send'
 import { retryFailedMessage } from './retry-failed-message'
+import { isOutcomeUnknown } from '../../lib/data/send-failure-wording'
 import { closePane as closeMultiPane, focusPane as focusMultiPane, openBeside as openMultiBeside, sameViewAs, deskSplitRoomState, setCount as setMultiCount, setPaneLens as setMultiPaneLens, clampCount, type PaneCount } from './multi/multi-inbox-model'
 import {
   describeThreadReference,
@@ -2998,7 +2999,9 @@ export default function InboxPage({ initialWorkspaceView, routeMode = 'workspace
         if (!belongsToSelection(row)) return
 
         const queueId = String(row.id ?? row.queue_id ?? '').trim()
-        const nextStatus = String(row.queue_status ?? row.status ?? 'pending').trim().toLowerCase()
+        // A row whose carrier outcome is unknown is stored 'failed': never show it as one.
+        const unconfirmed = isOutcomeUnknown(row)
+        const nextStatus = unconfirmed ? 'unconfirmed' : String(row.queue_status ?? row.status ?? 'pending').trim().toLowerCase()
         const rowCsid = String((row.metadata as Record<string, unknown> | null)?.client_send_id ?? '').trim()
         if (deskModeRef.current && payload.new) upsertDeskQueueRow(selectedKey, row)
 
@@ -3019,7 +3022,7 @@ export default function InboxPage({ initialWorkspaceView, routeMode = 'workspace
               ...message,
               deliveryStatus: nextStatus || message.deliveryStatus,
               rawStatus: nextStatus || message.rawStatus,
-              error: String(row.failed_reason ?? row.failure_reason ?? '').trim() || message.error,
+              error: unconfirmed ? null : String(row.failed_reason ?? row.failure_reason ?? '').trim() || message.error,
               developerMeta: {
                 ...(message.developerMeta ?? {}),
                 queue_id: queueId || String(message.developerMeta?.queue_id ?? ''),

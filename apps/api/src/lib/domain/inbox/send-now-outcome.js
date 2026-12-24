@@ -18,6 +18,7 @@
 
 import { supabase as defaultSupabase } from "@/lib/supabase/client.js";
 import { isUuid } from "@/lib/utils/is-uuid.js";
+import { isAmbiguousSendRow } from "@/lib/domain/messaging/ambiguous-send-evidence.js";
 
 const CANONICAL_THREAD_KEY = /^\+1\d{10}$/;
 
@@ -63,6 +64,8 @@ export function classifyManualSendRow(row = {}) {
   if (status === "delivered") return SEND_OUTCOME_STATES.DELIVERED;
   if (status === "sent") return SEND_OUTCOME_STATES.SENT;
   if (IN_FLIGHT_STATUSES.has(status)) return SEND_OUTCOME_STATES.IN_FLIGHT;
+  // The carrier may have taken it: not known to have failed, so never "failed".
+  if (!clean(row?.provider_message_id) && (isAmbiguousSendRow(row) || isAmbiguousSendRow({ failure_class: row?.provider_failure_class }))) return SEND_OUTCOME_STATES.IN_FLIGHT;
   // failed, failed_transport, cancelled, blocked*, expired, paused_invalid_queue_row, ...
   return SEND_OUTCOME_STATES.FAILED;
 }
@@ -146,7 +149,7 @@ export async function lookupManualSendOutcome(
 
   const { data, error } = await supabase
     .from("send_queue")
-    .select("id,queue_status,provider_message_id,sent_at,delivered_at,failed_reason,created_at")
+    .select("id,queue_status,provider_message_id,sent_at,delivered_at,failed_reason,created_at,failure_class:metadata->>failure_class,provider_failure_class:metadata->provider_error->>failure_class")
     .eq("thread_key", key)
     .eq("metadata->>client_send_id", id)
     .order("created_at", { ascending: false })

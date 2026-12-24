@@ -13,11 +13,17 @@ import {
   MANUAL_BURST_REASONS,
   OWNER_PAST_LOCK_MARKER,
   contentFilterDispatchRefusal,
+  isContentFilterFailureRow,
 } from "@/lib/domain/inbox/manual-send-burst-guard.js";
 import { __setOwnerSendPrincipalDepsForTests, isVerifiedOwnerPrincipal, resolveVerifiedOwnerPrincipal } from "@/lib/domain/inbox/owner-send-principal.js";
 import { GATE_REASONS, __setFinalDispatchGateModeForTests, evaluateFinalDispatchGate } from "@/lib/domain/queue/final-dispatch-gate.js";
 import { drainPostSendProjections } from "@/lib/domain/inbox/post-send-projection.js";
 import { createMemoryS11Store } from "../helpers/s11-memory-store.mjs";
+import { TextGridError } from "@/lib/providers/textgrid.js";
+import { runQueueAction } from "@/lib/cockpit/cockpit-service.js";
+import { finalizeSendQueueFailure, writeOutboundFailureMessageEvent } from "@/lib/supabase/sms-engine.js";
+import { isAmbiguousSendRow } from "@/lib/domain/messaging/ambiguous-send-evidence.js";
+import { SEND_OUTCOME_STATES, classifyManualSendRow, lookupManualSendOutcome } from "@/lib/domain/inbox/send-now-outcome.js";
 
 const THREAD = "+15005550006";
 const FROM = "+15005550088";
@@ -147,7 +153,11 @@ function makeFakeSupabase({ send_queue = [], message_events = [], extra_tables =
 
 
 const SENT = (n) => ({ ok: true, sid: `SM${n}`, provider_message_id: `SM${n}` });
-const FILTERED = () => ({ ok: false, failure_class: "content_filter_blocked", error: "Blocked by TextGrid content filter" });
+// The real adapter throws when the carrier answers with a failed message.
+const FILTERED = () => {
+  const data = { sid: "SM1", status: "failed", error_message: "Blocked by TextGrid content filter" };
+  throw new TextGridError(`Carrier rejected message: ${JSON.stringify(data)}`, { status: 200, data });
+};
 
 /** The real manual path; only the database, the provider and the bookkeeping writes are fakes. */
 function harness({ operator = OWNER, rows = [], provider = SENT, extra = {} } = {}) {
@@ -338,8 +348,8 @@ test("the send-now ROUTE: an owner claimed in the body, with another operator's 
     fetched.push(String(input?.url ?? input));
     return new Response("[]", { status: 200, headers: { "content-type": "application/json" } });
   };
-  const env = { SUPABASE_URL: process.env.SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY };
-  Object.assign(process.env, { SUPABASE_URL: "http://127.0.0.1:9", SUPABASE_SERVICE_ROLE_KEY: "placeholder" });
+  const placeholders = { SUPABASE_URL: "http://127.0.0.1:9", SUPABASE_SERVICE_ROLE_KEY: "placeholder" };
+  Object.assign(process.env, placeholders);
   primeSystemControlValue("manual_send_mode", "enabled");
   primeSystemControlValue("global_send_shutdown_at", null);
   const supabase = makeFakeSupabase({
@@ -366,7 +376,7 @@ test("the send-now ROUTE: an owner claimed in the body, with another operator's 
     __setInboxActionDepsForTests(null);
     globalThis.fetch = real_fetch;
     clearSystemControlCache();
-    for (const [k, v] of Object.entries(env)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    for (const name of Object.keys(placeholders)) delete process.env[name];
   }
 });
 
@@ -494,5 +504,166 @@ test("an owner send refused by the final gate never reaches the provider and say
   const r = await h.send();
   assert.equal(r.ok, false);
   assert.equal(r.provider_attempted, false);
+  assert.equal(h.provider_calls.length, 0);
+});
+
+// ── review of d8375268: what the carrier did, carried through the real dispatch seam ──
+
+const throws = (...args) => () => { throw new TextGridError(...args); };
+const TIMEOUT = throws("The operation was aborted due to timeout", { network_phase: "inflight", may_have_transmitted: true, cause_name: "TimeoutError" });
+const NOT_FAILED = /fail|undeliv|error|blocked|reject/i;
+
+/** The real seam, the real row finalizer and the real event builder; only the carrier and the database are fakes. */
+function seam(provider, { gate = {}, ...options } = {}) {
+  __setFinalDispatchGateModeForTests("enforce");
+  const events = [];
+  const h = harness({ ...options, provider, extra: {
+    finalDispatchGate: manualGate(gate),
+    finalizeSendQueueFailureImpl: finalizeSendQueueFailure,
+    writeOutboundFailureMessageEventImpl: (row, error, deps) =>
+      writeOutboundFailureMessageEvent(row, error, { ...deps, writeOutboundFailureMessageEvent: async (payload) => { events.push(payload); return payload; } }),
+    ...options.extra,
+  } });
+  return { ...h, events, row: () => h.supabase.tables.send_queue.at(-1) };
+}
+
+for (const [who, operator] of [["owner", OWNER], ["another operator", OPERATOR]]) {
+  test(`B1: a carrier timeout is not confirmed, never failed (${who})`, async () => {
+    const h = seam(TIMEOUT, { operator });
+    const first = await h.send();
+    assert.equal(first.ok, false);
+    assert.equal(first.outcome_pending, true, JSON.stringify({ reason: first.reason, display: first.delivery_status_display }));
+    assert.equal(first.reason, "send_outcome_unknown");
+    assert.equal(first.provider_attempted, true);
+    assert.equal(first.delivery_status_display, "pending");
+    assert.equal(first.operator_override_allowed, false);
+    assert.match(first.detail_reason, /may have reached the seller/);
+
+    assert.equal(isAmbiguousSendRow(h.row()), true);
+    assert.equal(h.row().queue_status, "failed", "terminal: no runner picks it up");
+    assert.equal(h.row().next_retry_at, null);
+    assert.equal(classifyManualSendRow(h.row()), SEND_OUTCOME_STATES.IN_FLIGHT);
+
+    // What a thread reload reads.
+    assert.equal(h.events.length, 1);
+    const [event] = h.events;
+    assert.equal(event.delivery_status, "unconfirmed");
+    assert.equal(event.metadata.client_send_id, "tap-1");
+    for (const key of ["event_type", "delivery_status", "provider_delivery_status", "raw_carrier_status"]) assert.doesNotMatch(event[key], NOT_FAILED);
+    for (const key of ["failed_at", "error_message", "failure_reason"]) assert.equal(event[key], null, key);
+
+    const again = await h.send();
+    assert.equal(again.outcome_pending, true, JSON.stringify(again));
+    assert.equal(again.outcome_pending, true);
+    assert.equal(again.reason, "send_outcome_unknown");
+    assert.equal(h.provider_calls.length, 1, "one tap, one carrier call");
+  });
+}
+
+test("B1: the send-status lookup reads the evidence and does not call a timeout failed", async () => {
+  const id = "33333333-3333-4333-8333-333333333333";
+  const h = seam(TIMEOUT);
+  await h.send({ client_send_id: id });
+  let selected = "";
+  const chain = { select(cols) { selected = cols; return chain; }, eq: () => chain, order: () => chain, limit: async () => ({ data: [h.row()].map((r) => Object.fromEntries(selected.split(",").map((c) => {
+    const [name, path = name] = c.split(/:(.*)/);
+    return [name, path.split(/->>?/).reduce((value, key) => value?.[key], r)];
+  }))), error: null }) };
+  const found = await lookupManualSendOutcome({ client_send_id: id, thread_key: THREAD }, { supabase: { from: () => chain } });
+  assert.equal(found.state, SEND_OUTCOME_STATES.IN_FLIGHT);
+});
+
+test("B1: an answer nobody recognises, or a crash after the carrier was called, is also not confirmed", async () => {
+  const odd = seam(throws("Something new", { status: 418, data: { message: "Something new" } }));
+  assert.equal((await odd.send()).outcome_pending, true);
+  assert.equal(isAmbiguousSendRow(odd.row()), true);
+
+  const store = createMemoryS11Store();
+  const crash = seam(TIMEOUT, { extra: { store: { ...store, recordAttemptOutcome: async () => { throw new Error("db_down"); } } } });
+  assert.equal((await crash.send()).outcome_pending, true);
+  assert.equal(isAmbiguousSendRow(crash.row()), true);
+  assert.equal(crash.provider_calls.length, 1);
+});
+
+test("B1: the queue page's Retry refuses a row whose outcome is unknown", async () => {
+  const h = seam(TIMEOUT);
+  await h.send();
+  const supabase = makeFakeSupabase({ send_queue: [h.row()] });
+  const result = await runQueueAction({ action: "retry", payload: { queue_item_id: h.row().id, dry_run: false }, supabase, getFlags: async () => ({ outbound_sms_enabled: true, queue_runner_enabled: true }), getValue: async () => "live", dispatchGate: async () => ({ blocked: false }) });
+  assert.equal(result.ok, false);
+  assert.match(JSON.stringify(result), /send_outcome_unknown/);
+  assert.equal(supabase.tables.send_queue[0].queue_status, "failed");
+});
+
+test("a text known not to have been sent is failed, retryable by the owner, and never re-queued by us", async () => {
+  const h = seam(throws("connect ECONNREFUSED", { network_phase: "pre_request", may_have_transmitted: false, cause_code: "ECONNREFUSED" }));
+  const result = await h.send();
+  assert.notEqual(result.outcome_pending, true, JSON.stringify(result));
+  assert.equal(result.delivery_status_display, "failed");
+  assert.equal(h.row().queue_status, "failed");
+  assert.equal(h.row().next_retry_at, null, "no automatic resend");
+  assert.equal(classifyManualSendRow(h.row()), SEND_OUTCOME_STATES.FAILED);
+  assert.equal(h.events[0].delivery_status, "failed");
+});
+
+test("a synchronous TextGrid filter block is stored and worded as one, and is never reworded", async () => {
+  const data = { sid: "SM1", status: "failed", error_message: "Blocked by TextGrid content filter" };
+  const h = seam(throws(`Carrier rejected message: ${JSON.stringify(data)}`, { status: 200, data }));
+  const result = await h.send({ template_id: "tpl-1", selected_template_id: "tpl-1" });
+  assert.equal(result.reason, "content_filter_blocked");
+  assert.equal(result.provider_attempted, true);
+  assert.equal(result.detail_reason, "TextGrid's spam filter blocked this text. It did not reach the seller.");
+  assert.equal(h.row().metadata.provider_error.failure_class, "content_filter_blocked");
+  assert.notEqual(h.row().queue_status, "queued");
+  assert.equal(h.row().message_body, BODY);
+});
+
+test("our own refusal at the send seam says no carrier was asked, on the tap and on its replay", async () => {
+  const h = seam(throws("Message contains unresolved placeholder", { local_refusal: true, local_refusal_reason: "content_blocked", may_have_transmitted: false }));
+  for (const result of [await h.send(), await h.send()]) {
+    assert.equal(result.ok, false);
+    assert.equal(result.provider_attempted, false);
+    assert.notEqual(result.outcome_pending, true);
+  }
+});
+
+test("replaying a tap the final gate refused says LeadCommand stopped it, and the row can never go out later", async () => {
+  for (const [gate, reason] of [
+    [{ readSuppression: async () => ({ suppressed: true, reason: "opt_out", lookup_error: null }) }, GATE_REASONS.SUPPRESSED],
+    [{ readThreadSendHistory: async () => ({ ok: true, rows: [blockedRow({ created_at: ago(-1) })] }) }, GATE_REASONS.CONTENT_FILTER_LOCKED],
+  ]) {
+    const h = seam(SENT, { gate, operator: OPERATOR });
+    const first = await h.send();
+    assert.equal(first.reason, reason);
+    assert.equal(first.provider_attempted, false);
+    assert.equal(h.row().queue_status, "cancelled", "lease recovery re-queues a row left processing");
+    assert.equal(isContentFilterFailureRow(h.row()), false, "our refusal is not a new filter block");
+    const again = await h.send();
+    assert.equal(again.idempotent_replay, true);
+    assert.equal(again.reason, reason);
+    assert.equal(again.provider_attempted, false);
+    assert.notEqual(again.outcome_pending, true);
+    assert.equal(h.provider_calls.length, 0);
+  }
+});
+
+test("replaying a tap compliance cancelled does not claim the carrier was asked", async () => {
+  const h = harness();
+  await h.send();
+  Object.assign(h.supabase.tables.send_queue[0], { queue_status: "cancelled", failed_reason: "suppressed_at_send_time", provider_message_id: null });
+  const again = await h.send();
+  assert.equal(again.ok, false);
+  assert.equal(again.provider_attempted, false);
+  assert.notEqual(again.outcome_pending, true);
+});
+
+test("a row another runner holds is reported as pending, never as not sent", async () => {
+  const h = harness();
+  const insert = h.deps.insertImpl;
+  h.deps.insertImpl = async (payload) => { const r = await insert(payload); h.supabase.tables.send_queue.at(-1).queue_status = "processing"; return r; };
+  const result = await h.send();
+  assert.equal(result.reason, "queue_item_claim_conflict");
+  assert.equal(result.outcome_pending, true);
+  assert.doesNotMatch(result.detail_reason, /not sent|stopped/i);
   assert.equal(h.provider_calls.length, 0);
 });

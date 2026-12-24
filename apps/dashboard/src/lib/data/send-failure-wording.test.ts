@@ -38,6 +38,16 @@ describe('what happened to this text, in plain words', () => {
     expect(describeFailedMessage(null).text).toBeNull()
   })
 
+  it('the sentences for a text nobody confirmed blame no one and never say it was not sent', () => {
+    for (const [reason, detail] of [
+      ['send_outcome_unknown', 'TextGrid did not confirm this text. It may have reached the seller.'],
+      ['queue_item_claim_conflict', 'This text is already being handled by another send. LeadCommand did not send it a second time.'],
+    ]) {
+      expect(describeSendFailure({ reason, detail })).toBe(detail)
+      expect(wasStoppedByLeadCommand({ reason, providerAttempted: undefined, outcomePending: true })).toBe(false)
+    }
+  })
+
   it("who stopped it is the server's word; a text that may be on its way is never called stopped", () => {
     expect(wasStoppedByLeadCommand({ reason: 'duplicate_blocked', providerAttempted: false })).toBe(true)
     expect(wasStoppedByLeadCommand({ reason: 'missing_routing', providerAttempted: true })).toBe(false)

@@ -13,6 +13,7 @@ import {
   loadRowHistoryFacts,
 } from '@/lib/domain/queue/final-dispatch-gate.js'
 import { signOwnerRelease } from '@/lib/domain/queue/owner-release-signature.js'
+import { isAmbiguousSendRow } from '@/lib/domain/messaging/ambiguous-send-evidence.js'
 
 const logger = child({ module: 'cockpit.cockpit_service' })
 
@@ -331,6 +332,10 @@ export async function runQueueAction({
   if (!row) return blockedResponse(action, 'queue_item_not_found', { queue_item_id: queueItemId, dry_run: dryRun })
 
   if (isIncidentQuarantine(row)) return blockedResponse(action, 'incident_quarantine', { queue_item_id: queueItemId, dry_run: dryRun })
+  // The carrier may already have delivered this row: sending it again could text the seller twice.
+  if (RELEASING_ACTIONS.has(action) && action !== 'owner-release' && !clean(row.provider_message_id) && isAmbiguousSendRow(row)) {
+    return blockedResponse(action, 'send_outcome_unknown', { queue_item_id: queueItemId, dry_run: dryRun })
+  }
   // A review hold (paused_review / paused_operator_review) is released ONLY by
   // the explicit, audited, per-row owner release below; approve / retry /
   // retry-routing / reschedule can never move it back to sendable.

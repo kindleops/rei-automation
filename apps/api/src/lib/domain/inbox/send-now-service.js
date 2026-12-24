@@ -75,6 +75,8 @@ import {
   runManualSendBurstGuard,
 } from "@/lib/domain/inbox/manual-send-burst-guard.js";
 import { isVerifiedOwnerPrincipal } from "@/lib/domain/inbox/owner-send-principal.js";
+import { AMBIGUOUS_FAILURE_CLASSES, isAmbiguousSendRow } from "@/lib/domain/messaging/ambiguous-send-evidence.js";
+import { classifyTextGridProviderError } from "@/lib/domain/messaging/textgrid-provider-error-classifier.js";
 import { SEND_OUTCOME_STATES, classifyManualSendRow } from "@/lib/domain/inbox/send-now-outcome.js";
 
 // Final safety rail before provider dispatch: never let an SMS go out addressed to
@@ -1151,15 +1153,61 @@ async function findUnfinishedSendOfThisTap(queue_keys, { supabase }) {
   }
 }
 
+/** The carrier was called and we do not know what it did: never "failed", never an offer to send again. */
+const OUTCOME_UNKNOWN_ANSWER = Object.freeze({
+  ok: false,
+  status: 409,
+  error: "send_outcome_unknown",
+  reason: "send_outcome_unknown",
+  detail_reason: "TextGrid did not confirm this text. It may have reached the seller.",
+  provider_attempted: true,
+  outcome_pending: true,
+  hard_block: false,
+  operator_override_allowed: false,
+  delivery_status_display: "pending",
+});
+
+/**
+ * Close a row our own dispatch check refused. Left `processing`, lease recovery
+ * would queue it again and send later what the sender was told was stopped, and
+ * a replay of the tap would read as still sending. Best effort.
+ */
+async function closeRefusedRow(row, { supabase, lock_token, stage, reason, now }) {
+  try {
+    const { error } = await supabase
+      .from("send_queue")
+      .update({
+        queue_status: "cancelled",
+        // Not the gate's own code: some name the content filter, and this row was never filtered.
+        failed_reason: "stopped_before_provider",
+        is_locked: false,
+        locked_at: null,
+        lock_token: null,
+        updated_at: now,
+        metadata: { ...objectMetadata(row.metadata), dispatch_refused: { stage, reason, at: now } },
+      })
+      .eq("id", row.id)
+      .eq("lock_token", lock_token);
+    if (error) throw error;
+  } catch (error) {
+    logger.warn("inbox_send_now.refused_row_not_closed", { queue_row_id: row.id, message: error?.message || null });
+  }
+}
+
 /** The answer for a tap that already has a row: that row's outcome, as it is now. */
 function replayedSendResult(row = {}, { queue_row_id = null } = {}) {
   const id = clean(row.id) || queue_row_id || null;
   const provider_message_id = clean(row.provider_message_id) || null;
   const state = classifyManualSendRow(row);
+  const metadata = objectMetadata(row.metadata);
+  const stopped_by_us =
+    /^(cancelled|blocked|expired)/.test(clean(row.queue_status).toLowerCase()) ||
+    metadata.provider_error?.failure_class === "local_refusal_before_request";
   const base = {
     idempotent_replay: true,
     // This request called no provider; the first one may have.
-    provider_attempted: state !== SEND_OUTCOME_STATES.IN_FLIGHT,
+    provider_attempted:
+      state !== SEND_OUTCOME_STATES.IN_FLIGHT && (Boolean(provider_message_id) || !stopped_by_us),
     queue_created: true,
     queue_inserted: true,
     queue_row_id: id,
@@ -1177,6 +1225,9 @@ function replayedSendResult(row = {}, { queue_row_id = null } = {}) {
   if (state === SEND_OUTCOME_STATES.SENT || state === SEND_OUTCOME_STATES.DELIVERED) {
     return { ...base, ok: true, status: 200, error: null, reason: null, delivery_status_display: state };
   }
+  if (state === SEND_OUTCOME_STATES.IN_FLIGHT && isAmbiguousSendRow(row)) {
+    return { ...base, ...OUTCOME_UNKNOWN_ANSWER };
+  }
   if (state === SEND_OUTCOME_STATES.IN_FLIGHT) {
     return {
       ...base,
@@ -1188,6 +1239,10 @@ function replayedSendResult(row = {}, { queue_row_id = null } = {}) {
       outcome_pending: true,
       delivery_status_display: "pending",
     };
+  }
+  const refusal = clean(metadata.dispatch_refused?.reason);
+  if (refusal) {
+    return { ...base, ok: false, status: 423, error: refusal, reason: refusal, delivery_status_display: "failed" };
   }
   const failure = mapProcessedManualSendFailure(
     isContentFilterFailureRow(row) ? "content_filter_blocked" : clean(row.failed_reason) || "failed",
@@ -1761,6 +1816,12 @@ export async function createInboxSendNowQueueRow(input = {}, deps = {}) {
     };
   }
   if (!burst?.ok) {
+    // The text the guard found may be this very tap, sent or still unconfirmed:
+    // then the answer is that text's outcome, not "it was not sent".
+    if (immediate_operator_send && client_send_id) {
+      const same_tap = await findUnfinishedSendOfThisTap([normalized.queue_key], { supabase });
+      if (same_tap.row) return replayedSendResult(same_tap.row);
+    }
     const reason = clean(burst?.reason) || MANUAL_BURST_REASONS.HISTORY_UNREADABLE;
     const detail_reason = clean(burst?.detail_reason) || reason;
     const proof = buildManualSendProof({
@@ -2691,9 +2752,12 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
     return {
       ok: false,
       status: 409,
-      error: "provider_not_attempted",
+      error: "queue_item_claim_conflict",
       reason: "queue_item_claim_conflict",
-      detail_reason: "row_already_processed_or_locked",
+      // Whoever holds the row may be sending it right now.
+      detail_reason: "This text is already being handled by another send. LeadCommand did not send it a second time.",
+      outcome_pending: true,
+      delivery_status_display: "pending",
       queue_row_id,
     };
   }
@@ -2828,6 +2892,20 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
 
   let send_result = null;
   let provider_error = null;
+  let provider_called = false;
+  let outcome_unknown = false;
+  // The seam keeps only a class of what the carrier said; the row and the sender need its own answer.
+  const keepCarrierAnswer = async (call) => {
+    provider_called = true;
+    try {
+      send_result = await call();
+      return send_result;
+    } catch (error) {
+      provider_error = error;
+      throw error;
+    }
+  };
+  let local_refusal = false;
 
   // 3. Provider Dispatch — via §11 CANONICAL DISPATCH
   //
@@ -2859,7 +2937,7 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
       // The same server-side principal: dispatch re-evaluates the SAME
       // authority immediately before provider_request_started.
       operator,
-      sendProvider: (args) => sendTextgridImpl({
+      sendProvider: (args) => keepCarrierAnswer(() => sendTextgridImpl({
         ...args,
       client_reference_id: clean(queue_row_id) || clean(audit_result?.queue_key) || null,
       bypass_system_control: true,
@@ -2877,13 +2955,18 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
         ...(bypassed_queue_emergency_stop ? { bypassed_queue_emergency_stop: true } : {}),
       },
       ...(deps.supervisor ? { supervisor: deps.supervisor } : {}),
-      }),
+      })),
     });
 
     if (dispatch.provider_invoked === false) {
       logger.warn("inbox_send_now.canonical_dispatch_refused", {
         queue_row_id, stage: dispatch.stage, reason: dispatch.reason,
       });
+      if (["runtime_authority", "content"].includes(dispatch.stage)) {
+        await closeRefusedRow(normalized_row, {
+          supabase, lock_token: manual_lock_token, stage: dispatch.stage, reason: dispatch.reason, now,
+        });
+      }
       return {
         ok: false,
         sent: false,
@@ -2898,9 +2981,23 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
         send_authority: send_authority.authority || "canonical_runtime",
       };
     }
-    send_result = dispatch.raw_provider_result;
+    // Anything the seam cannot prove unsent may have reached the seller.
+    // A filter block TextGrid names itself never went out.
+    outcome_unknown =
+      !send_result?.ok &&
+      send_result?.failure_class !== "content_filter_blocked" &&
+      dispatch.delivery_possibility !== "definitely_not_sent";
+    local_refusal =
+      dispatch.reason === "local_refusal_before_request" || provider_error?.local_refusal === true;
   } catch (error) {
-    provider_error = error;
+    // The seam itself failed. If the carrier was already called, its answer
+    // stands when it accepted the text, and is unknown otherwise.
+    outcome_unknown = provider_called && !send_result?.ok;
+    provider_error = provider_error || error;
+  }
+
+  if (provider_error && !send_result?.ok) {
+    const error = provider_error;
     logger.error("inbox_send_now.dispatch_failed", {
       queue_row_id,
       thread_key: clean(normalized_row.thread_key) || clean(manual_input.thread_key) || null,
@@ -3055,21 +3152,28 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
   } else {
     // Failure path
     try {
-      const failure_error = provider_error || new Error("provider_dispatch_failed");
-      
+      let failure_error = provider_error || new Error("provider_dispatch_failed");
+      if (
+        outcome_unknown &&
+        !AMBIGUOUS_FAILURE_CLASSES.includes(classifyTextGridProviderError(failure_error).failure_class)
+      ) {
+        // Durable: isAmbiguousSendRow must recognise this row from now on.
+        failure_error = Object.assign(new Error(failure_error.message), { no_sid_ambiguous_send: true });
+      }
+
       // a. Update send_queue row to 'failed'
       const failed_row = await finalizeSendQueueFailureImpl(
         normalized_row,
         manual_lock_token,
         failure_error,
-        bookkeeping_deps
+        { ...bookkeeping_deps, operator_send: true }
       );
 
       // b. Log failure event
       await writeOutboundFailureMessageEventImpl(
         normalized_row,
         failure_error,
-        { ...bookkeeping_deps, send_result }
+        { ...bookkeeping_deps, send_result, outcome_unknown }
       );
 
       bookkeeping_result = {
@@ -3148,6 +3252,26 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
     };
   }
 
+  if (outcome_unknown) {
+    return {
+      ...OUTCOME_UNKNOWN_ANSWER,
+      action: "send-now",
+      queue_created: true,
+      queue_inserted: true,
+      queue_row_id,
+      queue_audit_id: queue_row_id,
+      queue_id: audit_result?.queue_id || queue_row_id,
+      queue_key: audit_result?.queue_key || null,
+      queue_status: bookkeeping_result?.final_queue_status || "failed",
+      message_event_id,
+      provider_message_id,
+      provider_message_sid: provider_message_id,
+      warning_codes: audit_result?.warning_codes || [],
+      proof: audit_result?.proof || null,
+      diagnostics: { bookkeeping_result, provider_error: provider_error?.message },
+    };
+  }
+
   // The provider's own failure words travel with the mapping, so a content
   // filter reported in the provider result (not only in a thrown error) is
   // recognised and the operator is told the thread is now locked.
@@ -3169,7 +3293,7 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
   // Refused by our own send seam before the network (template placeholder, no
   // provider configured, no sender): the carrier never saw it.
   const refused_before_provider =
-    !send_result && ["content_blocked", "provider_configuration_missing", "missing_routing"].includes(mapped_failure.reason);
+    local_refusal || !send_result && ["content_blocked", "provider_configuration_missing", "missing_routing"].includes(mapped_failure.reason);
 
   return {
     ok: false,

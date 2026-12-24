@@ -37,7 +37,7 @@ import {
   verdictFromConfirmation,
   type SendStatusSnapshot,
 } from '../../domain/inbox/send-outcome-confirmation'
-import { describeSendFailure, wasStoppedByLeadCommand } from './send-failure-wording'
+import { describeSendFailure, isOutcomeUnknown, wasStoppedByLeadCommand } from './send-failure-wording'
 import { dataLayerNow, loadDashboardViewModel, logHydrationPhaseDone } from './dashboardDataLayer'
 
 const TEXTGRID_NUMBERS = new Set([
@@ -3309,6 +3309,10 @@ export const toThreadMessage = (row: AnyRecord): ThreadMessage => {
   else if (statusCandidates.some((status) => status.includes('queue') || status.includes('pending') || status.includes('schedul') || status.includes('approval'))) deliveryStatus = 'queued'
   else if (statusCandidates.some((status) => status.includes('sent') || status === 'success' || status === 'accepted')) deliveryStatus = 'sent'
 
+  // The carrier never confirmed this one: not failed, and no Retry on reload.
+  const unconfirmed = direction === 'outbound' && deliveryStatus !== 'delivered' && isOutcomeUnknown(row)
+  if (unconfirmed) deliveryStatus = 'unconfirmed'
+
   const { sellerPhone, canonicalE164: msgCanonical } = getSellerPhoneFromMessage(row)
   const rowThreadKey = asString(row['thread_key'] ?? row['threadKey'] ?? row['canonical_e164'], '') || msgCanonical || sellerPhone
   const conversationThreadId = buildConversationThreadIdFromRecord({
@@ -3360,8 +3364,8 @@ export const toThreadMessage = (row: AnyRecord): ThreadMessage => {
     templateName: null,
     agentId: asString(row['sms_agent_id'], '') || null,
     source,
-    rawStatus: normalizeStatus(row['lifecycle_status'] ?? row['delivery_status'] ?? row['provider_status'] ?? row['provider_delivery_status'] ?? row['raw_carrier_status'] ?? row['queue_status']),
-    error: asString(row['error_message'] ?? row['failure_reason'] ?? row['failure_code'], '') || null,
+    rawStatus: unconfirmed ? 'unconfirmed' : normalizeStatus(row['lifecycle_status'] ?? row['delivery_status'] ?? row['provider_status'] ?? row['provider_delivery_status'] ?? row['raw_carrier_status'] ?? row['queue_status']),
+    error: unconfirmed ? null : asString(row['error_message'] ?? row['failure_reason'] ?? row['failure_code'], '') || null,
     eventType: asString(row['event_type'], ''),
     metadata: (row['metadata'] as Record<string, unknown> | null | undefined) ?? ({} as Record<string, unknown>),
     developerMeta,
@@ -5505,7 +5509,7 @@ export const sendInboxMessageNow = async (
       queueId: proof.queueRowId,
       messageEventId: asString(upstream.message_event_id, '') || null,
       providerMessageSid: asString(upstream.provider_message_id || upstream.provider_message_sid, '') || null,
-      deliveryStatus: asString(upstream.delivery_status_display, '') || 'failed',
+      deliveryStatus: upstream.outcome_pending === true ? 'unconfirmed' : asString(upstream.delivery_status_display, '') || 'failed',
       errorMessage: simplified.message,
       stoppedByLeadCommand: simplified.stoppedByLeadCommand,
       // This same tap is still being sent: neither failed nor stopped.

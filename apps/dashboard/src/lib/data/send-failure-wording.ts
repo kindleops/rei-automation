@@ -76,6 +76,24 @@ export function isCarrierFilterBlock(value: unknown): boolean {
   return !isOurRefusalCode(c) && (c.includes('content_filter') || c.includes('spam_filter'))
 }
 
+const OUTCOME_UNKNOWN_CLASSES = new Set([
+  'provider_ambiguous_transport', 'provider_ambiguous_accept', 'provider_outcome_unknown_after_request', 'provider_response_missing_sid',
+])
+
+/**
+ * The carrier was called and never confirmed: the text may have reached the
+ * seller. Same evidence as the API's isAmbiguousSendRow, read from a send_queue
+ * or message_events row. Never a failure, so never a Retry.
+ */
+export function isOutcomeUnknown(row: { metadata?: unknown; delivered_at?: unknown; provider_message_id?: unknown; provider_message_sid?: unknown }): boolean {
+  if (row.delivered_at || row.provider_message_id || row.provider_message_sid) return false
+  const meta = (row.metadata && typeof row.metadata === 'object' ? row.metadata : {}) as Record<string, unknown>
+  const provider = (meta.provider_error && typeof meta.provider_error === 'object' ? meta.provider_error : {}) as Record<string, unknown>
+  return meta.outcome_unknown === true
+    || [meta.failure_class, meta.normalized_reason, provider.failure_class, provider.normalized_reason, provider.non_retryable_reason]
+      .some((value) => OUTCOME_UNKNOWN_CLASSES.has(code(value)))
+}
+
 /** A detail a person can read: a sentence, with no snake_case or bracketed codes left in it. */
 const readableSentence = (value: unknown): string => {
   const text = String(value ?? '').replace(/\[[^\]]*\]\s*/g, '').replace(/\s+/g, ' ').trim()

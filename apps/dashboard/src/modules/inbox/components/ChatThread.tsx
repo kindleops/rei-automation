@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import type { ThreadMessage } from '../../../lib/data/inboxData'
 import type { InboxWorkflowThread } from '../../../lib/data/inboxWorkflowData'
 import { describeFailedMessage } from '../../../lib/data/send-failure-wording'
+import { isRetryableFailure } from '../retry-failed-message'
 import { Icon } from '../../../shared/icons'
 import { InboxStreetViewThumb } from './InboxStreetViewThumb'
 import { formatCurrency, formatMessageDateTime, formatPercent } from '../../../shared/formatters'
@@ -1510,7 +1511,7 @@ export const ChatThread = ({
                           </div>
                         )}
 
-                        {deliveryBadge === 'failed' && !deskMode && (
+                        {deliveryBadge === 'failed' && !deskMode && isRetryableFailure(msg) && (
                           <button type="button" className="nx-retry-btn" onClick={() => onThreadAction?.(thread.id, 'retry_send', { messageId: msg.id })} title="Retry send">
                             <Icon name="refresh-cw" />
                           </button>
@@ -1552,7 +1553,7 @@ export const ChatThread = ({
                   )}
 
                   <div className="nx-bubble-hover-actions">
-                    {isFailed && isOutbound && !deskMode && (
+                    {isFailed && isOutbound && !deskMode && isRetryableFailure(msg) && (
                       <button type="button" title="Retry send" className="nx-bubble-action" onClick={() => onThreadAction?.(thread.id, 'retry_send', { messageId: msg.id })}>
                         <Icon name="refresh-cw" />
                       </button>

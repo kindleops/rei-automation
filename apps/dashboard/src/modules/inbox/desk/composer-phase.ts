@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { ThreadMessage } from '../../../lib/data/inboxData'
-import { describeFailedMessage, isCarrierFilterBlock } from '../../../lib/data/send-failure-wording'
+import { describeFailedMessage, isCarrierFilterBlock, isOutcomeUnknown } from '../../../lib/data/send-failure-wording'
 import { humanizeIntent } from './ledger-model'
 
 /**
@@ -252,9 +252,11 @@ export interface QueueRowLike {
   property_id?: unknown
   master_owner_id?: unknown
   prospect_id?: unknown
+  provider_message_id?: unknown
+  metadata?: unknown
 }
 
-export const QUEUE_COLUMNS = 'id,queue_status,source,message_body,message_text,scheduled_for_utc,scheduled_for,created_at,sent_at,delivered_at,failed_reason,blocked_reason,paused_reason,to_phone_number,from_phone_number,thread_key,property_id,master_owner_id,prospect_id'
+export const QUEUE_COLUMNS = 'id,queue_status,source,message_body,message_text,scheduled_for_utc,scheduled_for,created_at,sent_at,delivered_at,failed_reason,blocked_reason,paused_reason,to_phone_number,from_phone_number,thread_key,property_id,master_owner_id,prospect_id,provider_message_id,metadata'
 
 const SENT_QUEUE = new Set(['sent', 'delivered'])
 
@@ -269,9 +271,10 @@ export function queueRowToBubble(row: QueueRowLike): ThreadMessage | null {
   const status = str(row.queue_status).toLowerCase()
   if (!id || !AUTOMATION_QUEUE_SOURCES.has(str(row.source).toLowerCase())) return null
   const blocked = status.includes('blocked') || status.startsWith('paused')
-  const failed = status === 'failed' || blocked
+  const unconfirmed = status === 'failed' && isOutcomeUnknown(row)
+  const failed = (status === 'failed' && !unconfirmed) || blocked
   const sent = SENT_QUEUE.has(status)
-  if (!PENDING_QUEUE.has(status) && !SENDING_QUEUE.has(status) && !failed && !sent) return null
+  if (!PENDING_QUEUE.has(status) && !SENDING_QUEUE.has(status) && !failed && !sent && !unconfirmed) return null
   const body = str(row.message_body) || str(row.message_text) || str(row.rendered_message)
   if (!body) return null
   const when = str(row.scheduled_for_utc) || str(row.scheduled_for) || str(row.created_at) || new Date().toISOString()
@@ -284,7 +287,7 @@ export function queueRowToBubble(row: QueueRowLike): ThreadMessage | null {
     timelineAt: when,
     sentAt: sent ? (str(row.sent_at) || when) : null,
     deliveredAt: status === 'delivered' ? (str(row.delivered_at) || null) : null,
-    deliveryStatus: failed ? 'failed' : sent ? status : SENDING_QUEUE.has(status) ? 'sending' : 'queued',
+    deliveryStatus: unconfirmed ? 'unconfirmed' : failed ? 'failed' : sent ? status : SENDING_QUEUE.has(status) ? 'sending' : 'queued',
     fromNumber: str(row.from_phone_number),
     toNumber: str(row.to_phone_number),
     ownerId: str(row.master_owner_id),
@@ -296,7 +299,7 @@ export function queueRowToBubble(row: QueueRowLike): ThreadMessage | null {
     templateName: null,
     agentId: null,
     source: 'send_queue',
-    rawStatus: status,
+    rawStatus: unconfirmed ? 'unconfirmed' : status,
     error: failed ? (describeFailedMessage(str(row.failed_reason) || str(row.blocked_reason) || str(row.paused_reason)).text ?? (blocked ? 'Blocked before sending' : 'Send failed')) : null,
     metadata: {},
     developerMeta: { queue_id: id, origin: 'automation_queue' },

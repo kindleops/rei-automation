@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { ThreadMessage } from '../../lib/data/inboxData'
+import { toThreadMessage, type ThreadMessage } from '../../lib/data/inboxData'
 import { findFailedMessage, retryFailedMessage } from './retry-failed-message'
-import { deriveComposerPhase } from './desk/composer-phase'
+import { deriveComposerPhase, queueRowToBubble } from './desk/composer-phase'
 
 const msg = (over: Partial<ThreadMessage>): ThreadMessage => ({
   id: 'm', direction: 'outbound', body: 'hello', createdAt: '2026-12-23T18:00:00.000Z', timelineAt: '2026-12-23T18:00:00.000Z',
@@ -40,6 +40,38 @@ describe('Retry on a failed bubble', () => {
       msg({ id: 'c', direction: 'inbound', error: 'x' }), msg({ id: 'd' }),
     ]
     for (const id of ['a', 'b', 'c', 'd', 'nope', '']) expect(findFailedMessage(rows, id)).toBeNull()
+  })
+
+  it('an error left over on a text that went out offers no Retry', () => {
+    expect(findFailedMessage([msg({ id: 'a', error: 'earlier attempt failed' })], 'a')).toBeNull()
+  })
+
+  it('a text the carrier never confirmed is not a failed bubble after a reload, and cannot be retried', () => {
+    const base = { id: 'ev-9', direction: 'outbound', message_body: 'hello', created_at: '2026-12-23T18:00:00.000Z', to_phone_number: '+16125550101', from_phone_number: '+16125559001' }
+    const rows = [
+      // As the API records it now, and as earlier timeouts were recorded.
+      { ...base, event_type: 'outbound_send', delivery_status: 'unconfirmed', metadata: { outcome_unknown: true } },
+      { ...base, event_type: 'outbound_send_failed', delivery_status: 'failed', failed_at: base.created_at, error_message: 'timeout', metadata: { failure_class: 'provider_ambiguous_transport' } },
+      { ...base, queue_status: 'failed', failed_reason: 'timeout', metadata: { provider_error: { failure_class: 'provider_ambiguous_accept' } } },
+    ]
+    for (const row of rows) {
+      const message = toThreadMessage(row)
+      expect(message).toMatchObject({ deliveryStatus: 'unconfirmed', rawStatus: 'unconfirmed', error: null })
+      expect(findFailedMessage([message], 'ev-9')).toBeNull()
+      expect(deriveComposerPhase([message], Date.parse(base.created_at) + 1000).kind).not.toBe('failed')
+      // Even if a live update has painted the bubble failed.
+      expect(findFailedMessage([{ ...message, deliveryStatus: 'failed', rawStatus: 'failed' }], 'ev-9')).toBeNull()
+    }
+    const failed = toThreadMessage({ ...base, delivery_status: 'failed', error_message: 'connect refused', metadata: { failure_class: 'provider_unreachable_before_request' } })
+    expect(findFailedMessage([failed], 'ev-9')?.id).toBe('ev-9')
+    const late = toThreadMessage({ ...base, delivery_status: 'failed', provider_message_id: 'SM1', metadata: { failure_class: 'provider_ambiguous_transport' } })
+    expect(late.deliveryStatus).toBe('failed')
+  })
+
+  it('an unconfirmed automation row is shown unconfirmed, a failed one failed', () => {
+    const row = { id: 'q1', source: 'auto_reply', queue_status: 'failed', message_body: 'hello', failed_reason: 'timeout', created_at: '2026-12-23T18:00:00.000Z' }
+    expect(queueRowToBubble({ ...row, metadata: { provider_error: { failure_class: 'provider_ambiguous_transport' } } })).toMatchObject({ deliveryStatus: 'unconfirmed', rawStatus: 'unconfirmed', error: null })
+    expect(queueRowToBubble(row)).toMatchObject({ deliveryStatus: 'failed', rawStatus: 'failed' })
   })
 
   it('the desk composer line retries the same message it is about, a filter block included', () => {
