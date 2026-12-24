@@ -29,12 +29,13 @@
 //   asset words     the words must fit the property's canonical asset group (the transport's final asset guard)
 import { validateOutbound, askedInOpenBurst, AUTOMATION_DISCLOSURE_RE, validateWriterSafety } from './outbound-validator.js'
 import { buildCanonicalLedger, AUTOMATION_QUESTION_RE } from './fact-ledger.js'
+import { bareNoAnswer } from './answers.js'
 import { claimedNames } from './playbook/v3/style-validator.js'
 import { isStopRequest } from './stop-request.js'
 import { conditionGroundingReasons, conditionEvidenceOf, conditionFamiliesIn } from './condition-grounding.js'
-import { replyLanguageOf } from './send-policy.js'
+import { replyLanguageOf, isSignalLessText } from './send-policy.js'
 import { NO_COMPANY_IDENTITY } from './company-identity.js'
-import { statedFigures, acceptsSellerPrice, contractPrice, sellerPrices, unauthorizedTerms, affirmsBinding, namesOtherAddress, durationsInDigits } from './agent-text-commitments.js'
+import { statedFigures, priceCommitment, priceState, unauthorizedTerms, affirmsBinding, namesOtherAddress, durationsInDigits } from './agent-text-commitments.js'
 import { hasPlaceholder, claimsOtherCompany, deniesCompany, claimsCredential, claimsToBeHuman, claimedSpanishNames, claimsFunds, claimsInspection, namesForeignSite, saysWrongNumberInSpanish } from './agent-text-identity.js'
 import { transportContentReasons } from '@/lib/domain/messaging/transport-content-rules.js'
 import { isTemplateCompatibleWithProperty, canonicalPropertyGroupOf } from '@/lib/domain/templates/template-asset-compatibility.js'
@@ -139,13 +140,13 @@ const isPriceTalk = (sentence) => OFFER_TERMS_RE.test(sentence) || OFFER_TERMS_E
 const figuresOf = (text, { property = null, messages = null } = {}) => statedFigures(text, { property, messages, priceTalk: isPriceTalk })
 /**
  * THE price a text states (the largest explicit figure of ours, else the largest bare one), or null: what a send permit is
- * consumed for. A contract promised without a figure states the seller's price it answers. The property and the thread tell an address and the seller's own figure from ours, as the validator reads them.
+ * consumed for. An acceptance or a contract without a figure states the one price on the table (priceCommitment). The property and the thread tell an address and the seller's own figure from ours, as the validator reads them.
  */
 export function statedPrice(text, { property = null, messages = null } = {}) {
   const all = figuresOf(text, { property, messages }).filter((f) => f.amount > 0)
   const figures = all.some((f) => !f.deposit) ? all.filter((f) => !f.deposit) : all
   const pick = figures.some((f) => f.explicit) ? figures.filter((f) => f.explicit) : figures
-  return pick.length ? Math.max(...pick.map((f) => f.amount)) : contractPrice(text, { messages })
+  return pick.length ? Math.max(...pick.map((f) => f.amount)) : priceCommitment(text, { messages: messages || [], property }).amount
 }
 
 // MINTED TERMS (founder 2026-12-20 standing offer authority): a permit minted under the owner's standing negotiation
@@ -220,6 +221,15 @@ const STYLE_ONLY = new Set(['style:too_long', 'style:too_many_sentences', 'style
   // money is judged below against the negotiation authority (one amount, ≤ the live send authorization's ceiling)
   'style:dollar_amount', 'content:unsupported_monetary_amount'])
 const NOT_OWNER_VALUES = new Set(['denied', 'former_owner'])
+// "Do you own it?" / "How much?" / "We can do $90,000 cash." / "nope": that no answers our price, not the first question. The ledger
+// still has the ownership question open and reads it as a denial, which would hold every later reply to a seller who is talking price.
+function noToOurPrice(thread, fact) {
+  const i = thread.findIndex((m) => m.id === fact?.source_message_ids?.at(-1))
+  if (i < 1 || !bareNoAnswer(thread[i].body).matched) return false
+  const ours = []
+  for (let k = i - 1; k >= 0 && thread[k].direction === 'outbound'; k -= 1) ours.push(String(thread[k].body || ''))
+  return ours.some((x) => statedFigures(x, { messages: thread.slice(0, i) }).length > 0) && !ours.some((x) => /\bown(?:er|s|ed)?\b|(?<![\p{L}])(?:due[nñ]\p{L}*|propietari\p{L}*|es\s+suya)(?![\p{L}])/iu.test(x))
+}
 const clean = (v) => String(v ?? '').trim()
 const cap = (s) => clean(s).split(/[\s._-]+/)[0].replace(/^./, (c) => c.toUpperCase())
 
@@ -237,6 +247,8 @@ const REFUSES = new Set([
   'persona:denies_automation', 'identity:automation_question_unanswered', 'persona:name_not_established', 'identity:company_name_mismatch',
   'property:names_another_address', 'claim:inspected_property', 'claim:funds_without_evidence',
   'content:placeholder_or_masked_name', 'persona:claims_credential', 'identity:denies_company',
+  // English and Spanish always send; a language we do not speak does not
+  'language:seller_language_not_enabled', 'language:text_language_not_enabled',
 ])
 // the playbook's readings that agent-text-identity.js decides
 const REREAD = new Set(['identity:unverified_website', 'identity:denies_company', 'claim:funds_without_evidence', 'claim:inspected_property'])
@@ -390,6 +402,16 @@ function unansweredFollowUpRepeat(kind, { purpose, ledger, thread }) {
   return firstAsk >= 0 && !thread.slice(firstAsk + 1).some((m) => m.direction === 'inbound')
 }
 
+/**
+ * The seller's language over the WHOLE conversation: the latest message that shows one. A number, an emoji, a name or "ok" shows
+ * none. Another language only when nothing they wrote is English or Spanish; 'unknown' = English and Spanish both send.
+ */
+function sellerLanguageOf(bodies) {
+  if (!bodies.length) return null
+  const shown = bodies.map((b) => String(b || '')).filter((b) => !isSignalLessText(b)).map((b) => replyLanguageOf({ inboundText: b })).filter((l) => l !== 'unknown')
+  return [...shown].reverse().find((l) => l === 'en' || l === 'es') || shown[shown.length - 1] || 'unknown'
+}
+
 export function validateAgentText(body, { purpose = null, messages = [], policy = {}, companyIdentity = NO_COMPANY_IDENTITY, authorEmployee = null, establishedPersona = null, moneyAuthority = null, property = null, firstName = null, ownershipConfirmedByPerson = false, conditionEvidence = [], now = new Date().toISOString() } = {}) {
   const text = String(body ?? '')
   const t = text.replace(/\s+/g, ' ').trim()
@@ -431,22 +453,22 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
   // the inbound: a STOP (any language) in the seller's latest message is an opt-out; wrong number / not the owner
   if ((latest?.direction === 'inbound' && isStopRequest(latest.body)) || ledger.facts?.opt_out) { add('inbound:opt_out'); code = 'STOP_REQUESTED' }
   const own = ledger.facts?.ownership?.value
-  if (!code && (NOT_OWNER_VALUES.has(own) || inbound.some((m) => ['wrong_number', 'ownership_denied'].includes(clean(m.intent)) || saysWrongNumberInSpanish(m.body)))) { add('inbound:wrong_number_or_not_owner'); code = 'CONTACT_NOT_PERMITTED' }
+  if (!code && ((NOT_OWNER_VALUES.has(own) && !noToOurPrice(thread, ledger.facts.ownership)) || inbound.some((m) => ['wrong_number', 'ownership_denied'].includes(clean(m.intent)) || saysWrongNumberInSpanish(m.body)))) { add('inbound:wrong_number_or_not_owner'); code = 'CONTACT_NOT_PERMITTED' }
 
   // the seller's language (their own words) and the text's
-  const languages = Array.isArray(policy?.languages) && policy.languages.length ? policy.languages.map((l) => clean(l).toLowerCase()) : ['en']
-  const sellerLanguage = latestIn ? replyLanguageOf({ inboundText: latestIn.body || '' }) : null
-  const replyLanguage = sellerLanguage === 'es' ? 'es' : 'en'
-  if (sellerLanguage && !['en', 'unknown'].includes(sellerLanguage) && !languages.includes(sellerLanguage)) add('language:seller_language_not_enabled')
+  const languages = Array.isArray(policy?.languages) && policy.languages.length ? [...new Set([...policy.languages.map((l) => clean(l).toLowerCase()), 'en', 'es'])] : ['en', 'es']
+  const sellerLanguage = sellerLanguageOf(inbound.map((m) => m.body))
+  if (sellerLanguage && !['unknown', ...languages].includes(sellerLanguage)) add('language:seller_language_not_enabled')
   const textLanguage = t ? replyLanguageOf({ inboundText: t }) : null
-  if (textLanguage && textLanguage !== 'unknown' && !languages.includes(textLanguage)) add('language:text_language_not_enabled')
+  if (textLanguage && !['unknown', ...languages].includes(textLanguage)) add('language:text_language_not_enabled')
+  if (['en', 'es'].includes(sellerLanguage) && ['en', 'es'].includes(textLanguage) && textLanguage !== sellerLanguage) add('language:reply_not_in_seller_language')
 
   // the shared outbound validator over the ledger (its writer-playbook style preferences are filtered out)
   const previousOutbound = [...thread].reverse().find((m) => m.direction === 'outbound')?.body || null
   const knownNumbers = [...new Set([...thread.map((m) => m.body), clean(property?.property_address), clean(property?.property_address_full), clean(property?.property_address_zip)].flatMap((b) => String(b || '').match(/[0-9]{3,}/g) || []))]
   if (namesOtherAddress(t, { property, messages: thread })) add('property:names_another_address')
   const author = cap(authorEmployee)
-  const v = validateOutbound(t, { ledger, category: purpose, establishedPersona: author || establishedPersona || null, companyIdentity, previousOutbound, knownNumbers, firstName, replyLanguage })
+  const v = validateOutbound(t, { ledger, category: purpose, establishedPersona: author || establishedPersona || null, companyIdentity, previousOutbound, knownNumbers, firstName, replyLanguage: textLanguage === 'es' ? 'es' : 'en' })
   const allowedNames = new Set([author, cap(establishedPersona)].filter(Boolean).map((n) => n.toLowerCase()))
   const namesOk = [...claimedNames(t), ...claimedSpanishNames(t)].every((n) => allowedNames.has(n.toLowerCase()))
   const companyNamed = companyIdentity?.configured && companyIdentity.name && t.toLowerCase().includes(companyIdentity.name.toLowerCase())
@@ -507,10 +529,14 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
   let moneyRefused = false
   let pricedAmount = amounts.length === 1 ? amounts[0] : null
   const refuseMoney = (r) => { add(r); moneyRefused = true }
-  if (figures.length && !moneyAuthority) {
+  const accepts = priceCommitment(t, { messages: thread, priceMessageIds: ledger.facts?.asking_price?.source_message_ids || [], property })
+  // our own offer, still open, said again ("Our best is still the 90,000") offers nothing new
+  const standing = priceState(thread, { property }).ours
+  const repeatsOurs = amounts.length === 1 && standing.length === 1 && amounts[0] === standing[0]
+  if (figures.length && !moneyAuthority && !repeatsOurs) {
     if (figures.some((f) => f.explicit)) refuseMoney('money:no_negotiation_authority_for_this_lead')
     if (figures.some((f) => !f.explicit)) refuseMoney('commitment:price_without_authority')
-  } else if (figures.length && !minted) {
+  } else if (figures.length && moneyAuthority && !minted) {
     if (amounts.length !== 1 || amounts[0] == null) refuseMoney('money:exactly_one_amount_required')
     else if (Number(moneyAuthority.ceiling) > 0 && amounts[0] > Number(moneyAuthority.ceiling)) refuseMoney('money:amount_above_authorized_ceiling')
   }
@@ -521,20 +547,14 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
     pricedAmount = amounts.includes(offer) ? offer : null
     if (pricedAmount != null && Number(moneyAuthority.ceiling) > 0 && pricedAmount > Number(moneyAuthority.ceiling)) refuseMoney('money:amount_above_authorized_ceiling')
   }
-  // agreeing to the seller's price commits us to that price: it needs a permit for it, and the text states the figure (the
-  // permit is consumed for a stated amount). Beside our own authorized figure, "deal" answers ours.
-  const acceptedPriceWithin = () => {
-    const theirs = [...inbound].reverse().map((m) => sellerPrices(m.body)).find((p) => p.length) || []
-    return theirs.length > 0 && theirs.every((n) => (minted ? n === Math.round(Number(minted.offer_amount)) : n <= Number(moneyAuthority.ceiling)))
-  }
-  const accepts = acceptsSellerPrice(t, { messages: thread, priceMessageIds: ledger.facts?.asking_price?.source_message_ids || [] })
-  // the contract for a price the permit covers sends, and consumes the permit for that price (statedPrice reads the same one)
-  if (accepts === 'to_paper' && moneyAuthority && !figures.length && acceptedPriceWithin()) pricedAmount = contractPrice(t, { messages: thread })
-  if (accepts && !moneyAuthority) refuseMoney('commitment:price_without_authority')
-  else if (accepts && !(accepts !== 'their_price' && pricedAmount != null)) {
-    if (!acceptedPriceWithin()) refuseMoney('commitment:price_without_authority')
-    else if (pricedAmount == null) refuseMoney('money:authorized_amount_not_stated')
-  }
+  // accepting, or going to a contract, needs one of two things: the seller took OUR stated price, or a permit for exactly THEIR
+  // price. The price comes from the conversation (priceCommitment), so a plain "Deal." binds it. Beside our own authorized figure, "deal" answers ours.
+  const covers = (n) => n != null && Boolean(moneyAuthority) && (minted ? n === Math.round(Number(minted.offer_amount)) : n <= Number(moneyAuthority.ceiling))
+  if (accepts.kind && !figures.length) {
+    if (moneyAuthority ? covers(accepts.amount) : accepts.agreed && accepts.amount != null) pricedAmount = accepts.amount
+    else refuseMoney('commitment:price_without_authority')
+  } else if (accepts.kind === 'their_price' && !covers(accepts.amount)) refuseMoney('commitment:price_without_authority')
+  else if (accepts.kind && (pricedAmount == null || (!moneyAuthority && !accepts.agreed))) refuseMoney('commitment:price_without_authority')
   for (const r of unauthorizedTerms(t, { minted: Boolean(minted), practices })) add(r)
 
   // asset words: the transport's final asset guard (the words must fit the property's canonical group)

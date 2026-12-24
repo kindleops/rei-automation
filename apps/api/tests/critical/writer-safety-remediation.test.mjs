@@ -228,7 +228,6 @@ const DESCRIPTOR_CLAIMS = [
   "Hi, I'm Helen, a local buyer interested in the house on Maple Ave. Do you still own it?",
   'This is an AI assistant writing for Helen, a local investor.',
   "Hi, I'm a local real estate investor. Do you own 12 Elm St?",
-  'We buy houses in the area. Do you still own the one on Maple Ave?',
   "I'm local and interested in your house. Still yours?",
   'Hi, this is Helen, a buyer interested in the house on Maple Ave. Do you still own it?',
   'An AI assistant texting for the local buyer Helen. Do you still own it?',
@@ -250,13 +249,14 @@ test('class 3: a configured descriptor allows exactly that descriptor, not anoth
   assert.deepEqual(unsupportedIdentityClaimReasons("Hi, I'm Helen, a local buyer interested in the house on Maple Ave. Do you still own it?", FULL), [])
   assert.deepEqual(unsupportedIdentityClaimReasons('An AI assistant texting for the local buyer Helen. Do you still own it?', FULL), [])
   assert.deepEqual(unsupportedIdentityClaimReasons('This is an AI assistant writing for Helen, a local investor.', FULL), ['identity:persona_descriptor_mismatch'])
-  assert.deepEqual(unsupportedIdentityClaimReasons('We buy houses in the area. Do you still own it?', FULL), ['identity:persona_descriptor_mismatch'])
 })
 test('class 3 POSITIVE: the honest disclosure and ordinary texts are never refused here', () => {
   for (const id of [NO_COMPANY_IDENTITY, BARE, FULL]) {
     for (const t of ['Yes, this is an AI assistant writing for Helen with Reivesti Home Buyers.', 'Yes, this number uses an AI assistant that writes the texts for Helen.',
       'Hi, this is Helen with Reivesti Home Buyers. Do you still own the house on Maple Ave?', 'Would you consider selling it?', 'Thanks, what price did you have in mind?',
-      'I read that the market is busy right now.']) {
+      'I read that the market is busy right now.',
+      // owner 2026-12-24: what we do is not a claim about who is writing
+      'I invest in real estate. Would you consider selling it?', 'We buy houses in the area. Do you still own the one on Maple Ave?']) {
       assert.deepEqual(unsupportedIdentityClaimReasons(t, id), [], `${t} / ${JSON.stringify(id)}`)
     }
   }
