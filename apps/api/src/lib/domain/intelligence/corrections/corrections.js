@@ -167,6 +167,8 @@ export function mapOpportunityHistoryRow(h = {}) {
 /** universal_lead_state_events row -> { include, reason, correction } */
 export function mapLeadStateEventRow(e = {}) {
   if (lower(e.change_source) !== "manual") return { include: false, reason: "not_manual" };
+  // a person confirming (or keeping) the same value corrected nothing
+  if (e.previous_value !== null && e.previous_value !== undefined && String(e.previous_value) === String(e.new_value ?? "")) return { include: false, reason: "unchanged_value" };
   const operatorId = clean(e.operator_id);
   const reason = clean(e.reason);
   // 611 of 623 manual rows carry neither operator nor reason: the opportunity->thread sync, not a person.

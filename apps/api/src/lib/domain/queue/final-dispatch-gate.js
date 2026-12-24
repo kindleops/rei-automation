@@ -430,7 +430,8 @@ export function lastRealManualStatus(events = []) {
  * the label. The audit trail can: the last status a PERSON chose for the thread.
  * (A person's status set through the action gateway is not in this trail. It is kept
  * in operational_status with source 'manual', which already fails the label test, and
- * record sync lets an agent replace it only on seller evidence newer than the edit.)
+ * record sync lets an agent replace it only on seller evidence newer than the edit;
+ * the state patcher copies it into this trail before software re-stamps the source.)
  * last_manual_status = { value, error } from readLastManualStatus; unread = held.
  */
 export function personHoldsReview(last_manual_status = null) {

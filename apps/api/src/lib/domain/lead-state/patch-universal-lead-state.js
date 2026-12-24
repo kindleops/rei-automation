@@ -124,6 +124,28 @@ async function writeAuditEvents(supabase, {
   const events = [];
   const now = new Date().toISOString();
   const metadata = buildAuditMetadata(meta);
+  const changeSource = meta.change_source || STATE_SOURCE_CODES.MANUAL;
+  // A status a person set elsewhere (the action gateway) is only on the row, as
+  // status_source 'manual'. Software is about to re-stamp that source, so the
+  // person's status goes into the history first: overwriting it never hides it.
+  const personStatus = String(previous?.operational_status ?? '');
+  if ('operational_status' in patch && changeSource !== STATE_SOURCE_CODES.MANUAL
+    && previous?.status_source === STATE_SOURCE_CODES.MANUAL && personStatus && personStatus !== 'snoozed') {
+    events.push({
+      thread_key: threadKey,
+      property_id: propertyId || previous?.property_id || null,
+      field_name: 'operational_status',
+      previous_value: personStatus,
+      new_value: personStatus,
+      operator_id: previous?.updated_by || null,
+      source_view: null,
+      reason: 'person_status_kept_before_software_change',
+      change_source: STATE_SOURCE_CODES.MANUAL,
+      executed_next_action: false,
+      created_at: now,
+      metadata: { recorded_from: 'inbox_thread_state.status_source' },
+    });
+  }
   for (const field of TRACKED_FIELDS) {
     if (!(field in patch)) continue;
     const previousValue = previous?.[field] ?? null;
@@ -132,7 +154,7 @@ async function writeAuditEvents(supabase, {
     // it is recorded even though the value is the same (the final dispatch gate
     // reads the person's last status here, and software re-stamps status_source).
     const confirms = field === 'operational_status'
-      && (meta.change_source || STATE_SOURCE_CODES.MANUAL) === STATE_SOURCE_CODES.MANUAL;
+      && changeSource === STATE_SOURCE_CODES.MANUAL;
     if (!confirms && String(previousValue ?? '') === String(newValue ?? '')) continue;
     events.push({
       thread_key: threadKey,

@@ -144,6 +144,29 @@ test("a person's status set through the action gateway holds", async () => {
   }
 });
 
+test("software overwriting a person's gateway status never hides it", async () => {
+  for (const status of ["needs_review", "paused"]) for (const source of ["autopilot", "ai", "system"]) {
+    const db = client();
+    await label(db);
+    record(db, status, "manual");
+    await patch(db, { operational_status: "needs_review" }, source);
+    assert.equal(db.tables.inbox_thread_state[0].status_source, source);
+    assert.equal(await verdict(db), HELD, `${status}, ${source}`);
+    record(db, "waiting_on_seller");
+    assert.equal(await verdict(db), HELD, `${status}, ${source}, then an agent's working status`);
+    await person(db, "active_communication");
+    await label(db);
+    assert.equal(await verdict(db), null, "the person ended it");
+  }
+  // a person's working status through the gateway is no hold, and software's own repeats write nothing
+  const db = client();
+  record(db, "active_communication", "manual");
+  await label(db);
+  await label(db);
+  assert.deepEqual(db.tables[AUDIT].filter((e) => e.change_source === "manual").map((e) => e.new_value), ["active_communication"]);
+  assert.equal(await verdict(db), null);
+});
+
 test("a person putting the thread back to work ends their hold", async () => {
   const db = client();
   await person(db, "needs_review");
