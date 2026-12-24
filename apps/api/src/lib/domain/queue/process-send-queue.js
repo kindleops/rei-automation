@@ -1867,6 +1867,24 @@ async function processSupabaseQueueItem(resolved_queue_row, deps = {}) {
       mailingGeography: mailing_geography || deps.mailingGeography || null,
     });
     const contact_window = dispatch_window.contact_window;
+    // The same decision again at the time of asking. The work between here and the provider call can
+    // take a while on a slow database, long enough to cross 21:00: the final gate calls this.
+    const currentContactWindow = () => {
+      const at = new Date(Date.parse(now) + (Date.now() - started_at)).toISOString();
+      const current = evaluateDispatchWindow(queue_row, {
+        ...deps,
+        now: at,
+        windowMinutes: conversational_reply_window_minutes,
+        evaluateContactWindow: evaluate_contact_window,
+        propertyGeography: property_geography,
+        mailingGeography: mailing_geography || deps.mailingGeography || null,
+      });
+      return {
+        now: at,
+        contact_window: current.contact_window,
+        in_session_reply: current.in_session?.in_session === true && current.active_conversation_lawful === true,
+      };
+    };
     const inbound_auto_reply = in_session_reply.in_session === true && dispatch_window.active_conversation_lawful === true;
 
     console.log("CONTACT WINDOW CHECK", {
@@ -2746,6 +2764,7 @@ async function processSupabaseQueueItem(resolved_queue_row, deps = {}) {
         claim_token: lock_token,
         contact_window,
         in_session_reply: inbound_auto_reply === true,
+        currentContactWindow,
         operator_attended: fresh_manual_inbox_send === true,
         ...(deps.finalGateReaders ? { finalGateReaders: deps.finalGateReaders } : {}),
         ...(typeof deps.finalDispatchGate === "function" ? { finalDispatchGate: deps.finalDispatchGate } : {}),

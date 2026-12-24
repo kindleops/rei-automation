@@ -254,14 +254,16 @@ test("one row that takes longer than the lock can be trusted never reaches the p
   await clock.run(6 * MINUTE);
   assert.equal(world.provider.length, 0, "the last check before the provider call refused it");
   assert.equal(runs[0].result.reason, "global_execution_lock_lost");
+  assert.equal(world.value("queue_processor_heartbeat_at"), null, "not recorded as a completed run, so the stall alarm sees it");
 });
 
 test("a lock renewal that fails counts as lost; a long healthy run keeps its lock well past 300 s", async () => {
   const world = makeWorld({ tables: { send_queue: Array.from({ length: 10 }, (_, i) => queueRow(`r-${i}`, { now: NOW })) }, latency_ms: 0 });
   const slow = async (row, d) => { await sleep(MINUTE); return world.processSendQueueItem(row, d); };
   const runs = [];
-  startRun(world, runs, { processSendQueueItem: slow });
-  for (let i = 0; i < 9; i += 1) { await clock.run(MINUTE); startRun(world, runs, { processSendQueueItem: slow }); }
+  const long = { processSendQueueItem: slow, sendPhaseBudgetMs: 60 * MINUTE };
+  startRun(world, runs, long);
+  for (let i = 0; i < 9; i += 1) { await clock.run(MINUTE); startRun(world, runs, long); }
   await clock.run(2 * MINUTE);
   assert.equal(runs[0].result.sent_count, 10);
   assert.ok(runs[0].ended - runs[0].started >= 10 * MINUTE);
@@ -368,4 +370,56 @@ test("progress: the current phase and durations are stored while the run works; 
   const outcome = JSON.parse(world.value("queue_runner_last_outcome"));
   assert.equal(outcome.outcome, "completed");
   assert.ok(outcome.durations_ms.send > 0);
+});
+
+// ── Independent review of ae1c7b8d: the clock, and replies that arrive while a run is sending ──
+
+test("clock: every row is judged at the time it is processed, not at the time the run began", async () => {
+  const world = makeWorld({ tables: { send_queue: ["f-1", "f-2", "f-3"].map((id) => queueRow(id, { now: NOW })) } });
+  const judged_at = [];
+  const runs = [];
+  startRun(world, runs, { processSendQueueItem: async (row, d) => { judged_at.push(Date.parse(d.now) - Date.now()); await sleep(20_000); return { ok: true, sent: true }; } });
+  await clock.run(2 * MINUTE, { until: () => runs[0].ended });
+  assert.equal(judged_at.length, 3);
+  assert.ok(judged_at.every((off) => Math.abs(off) < 1000), JSON.stringify(judged_at));
+});
+
+test("a run stops starting rows after its send time; it still completes, the rest stays queued and nothing is lost or sent twice", async () => {
+  const world = makeWorld({ tables: { send_queue: Array.from({ length: 12 }, (_, i) => queueRow(`f-${i}`, { now: NOW })) } });
+  const slow = { processSendQueueItem: async (row, d) => { await sleep(20_000); return world.processSendQueueItem(row, d); } };
+  const runs = [];
+  startRun(world, runs, slow);
+  await clock.run(3 * MINUTE, { until: () => runs[0].ended });
+  assert.equal(runs[0].result.ok, true);
+  assert.equal(runs[0].result.sent_count, 5, "rows start at 0, 20, 40, 60 and 80 s");
+  assert.equal(runs[0].result.left_for_next_run, 7);
+  assert.ok(world.value("queue_processor_heartbeat_at"), "a completed run");
+  assert.equal(world.lock, null);
+  assert.equal(world.rows("send_queue").filter((row) => row.queue_status === "queued").length, 7);
+  await cron(world, 6, slow);
+  assert.equal(world.provider.length, 12);
+  assertEachRowSentOnce(world);
+});
+
+test("one row slower than the whole send time still goes out, one per run", async () => {
+  const world = makeWorld({ tables: { send_queue: [queueRow("f-1", { now: NOW }), queueRow("f-2", { now: NOW })] } });
+  await cron(world, 6, { processSendQueueItem: async (row, d) => { await sleep(100_000); return world.processSendQueueItem(row, d); } });
+  assert.deepEqual(world.provider.map((send) => send.id).sort(), ["f-1", "f-2"]);
+  assertEachRowSentOnce(world);
+});
+
+test("a seller reply that arrives while 50 slow follow-ups are being sent goes out in the next run, not after all 50", async () => {
+  const world = makeWorld({ tables: { send_queue: Array.from({ length: 50 }, (_, i) => queueRow(`f-${i}`, { now: NOW, overdue_minutes: 5 })) } });
+  const slow = { processSendQueueItem: async (row, d) => { await sleep(20_000); return world.processSendQueueItem(row, d); } };
+  const runs = [];
+  startRun(world, runs, slow);
+  await clock.run(30_000);
+  const arrived = Date.now();
+  world.rows("send_queue").push(queueRow("a-9000", { now: new Date(arrived).toISOString(), overdue_minutes: 0, type: "auto_reply" }));
+  await clock.run(30_000);
+  await cron(world, 4, slow);
+  const reply = world.provider.find((send) => send.id === "a-9000");
+  assert.ok(reply, "the reply went out");
+  assert.ok(reply.at - arrived <= 3 * MINUTE, `${(reply.at - arrived) / 1000} s; the whole batch takes 1,000 s`);
+  assertEachRowSentOnce(world);
 });

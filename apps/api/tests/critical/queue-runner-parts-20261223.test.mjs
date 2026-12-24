@@ -11,9 +11,11 @@ import { applyResumeDrain, isResumeDrainRow } from "@/lib/domain/queue/apply-res
 import { checkQueueRunnerStall } from "@/lib/domain/queue/queue-run-progress.js";
 import { handleQueueReconcileRequest } from "@/lib/domain/queue/queue-reconcile-request.js";
 import { dispatchSellerQueueRow } from "@/lib/domain/communications/dispatch-seller-queue-row.js";
+import { processSendQueueItem } from "@/lib/domain/queue/process-send-queue.js";
+import { extendSupabaseForHealthyCompliance } from "../helpers/compliance-test-harness.js";
 import { createMemoryS11Store } from "../helpers/s11-memory-store.mjs";
-import { makeLiveQueueSystemValue } from "../helpers/queue-run-test-harness.js";
-import { makeWorld, queueRow, startClock } from "../helpers/queue-incident-world.mjs";
+import { buildSupabaseQueueRow, makeLiveQueueSystemValue, makeQueueTestRpc } from "../helpers/queue-run-test-harness.js";
+import { makeWorld, queueRow, sleep, startClock } from "../helpers/queue-incident-world.mjs";
 
 const NOW = "2026-12-23T18:00:00.000Z";
 let clock;
@@ -77,7 +79,7 @@ test("drain: 600 overdue rows are written side by side; cleared rows are only th
 
 test("drain: out of time, it stops; what it did not reach is neither changed nor cleared, and the next pass finishes it", async () => {
   const world = makeWorld({ tables: { send_queue: overdue(100, { queue_status: "queued" }) }, latency_ms: 1000 });
-  const first = await finish(applyResumeDrain({ supabase: world.supabase, now: NOW, time_budget_ms: 3500 }));
+  const first = await finish(applyResumeDrain({ supabase: world.supabase, now: NOW, write_budget_ms: 2500 }));
   assert.equal(first.ok, true);
   assert.ok(first.changed > 0 && first.changed < 100, String(first.changed));
   assert.equal(first.unfinished_threads, 100 - first.changed);
@@ -89,7 +91,7 @@ test("drain: out of time, it stops; what it did not reach is neither changed nor
 test("drain: rows it never read are not cleared; an unreadable page fails the whole pass", async () => {
   const rows = Array.from({ length: 700 }, (_, i) => queueRow(`due-${i}`, { now: NOW }));
   const world = makeWorld({ tables: { send_queue: rows }, latency_ms: 1000 });
-  const partial = await finish(applyResumeDrain({ supabase: world.supabase, now: NOW, time_budget_ms: 500 }));
+  const partial = await finish(applyResumeDrain({ supabase: world.supabase, now: NOW, read_budget_ms: 500 }));
   assert.equal(partial.fully_read, false);
   assert.equal(partial.cleared_ids.length, 500);
   assert.ok(rows.every((row) => isResumeDrainRow(row, NOW)), "so the runner holds the other 200 back");
@@ -99,6 +101,29 @@ test("drain: rows it never read are not cleared; an unreadable page fails the wh
   const failed = await finish(applyResumeDrain({ supabase: world.supabase, now: NOW }));
   assert.equal(failed.ok, false);
   assert.equal(failed.reason, "resume_drain_read_failed");
+});
+
+test("drain: a backlog whose reads use up the read time is still written, and shrinks with every pass", async () => {
+  const world = makeWorld({ tables: { send_queue: overdue(3000, { queue_status: "queued" }) }, latency_ms: 3000 });
+  const first = await finish(applyResumeDrain({ supabase: world.supabase, now: NOW, read_budget_ms: 6000, write_budget_ms: 9000 }));
+  assert.equal(first.fully_read, false);
+  assert.ok(first.changed > 0, "the base commit wrote nothing here, on every pass");
+  const second = await finish(applyResumeDrain({ supabase: world.supabase, now: NOW, read_budget_ms: 6000, write_budget_ms: 9000 }));
+  assert.ok(second.changed > 0);
+  assert.equal(world.rows("send_queue").filter((row) => row.metadata.resume_drain).length, first.changed + second.changed, "different rows each time");
+});
+
+test("drain: a fresh seller reply behind a backlog too large to read is read anyway and cleared to send", async () => {
+  const rows = [...overdue(1500, { queue_status: "queued" }), queueRow("a-9000", { now: NOW, overdue_minutes: 1, type: "auto_reply" })];
+  const world = makeWorld({ tables: { send_queue: rows }, latency_ms: 1000 });
+  const result = await finish(applyResumeDrain({ supabase: world.supabase, now: NOW, read_budget_ms: 500 }));
+  assert.equal(result.fully_read, false);
+  assert.deepEqual(result.cleared_ids, ["a-9000"]);
+
+  const replies = (r) => r.table === "send_queue" && r.op === "select" && world.requests.filter((q) => q.op === "select").length === 2;
+  world.requests.length = 0;
+  world.fail = (r) => (replies(r) ? { message: "timeout" } : null);
+  assert.equal((await finish(applyResumeDrain({ supabase: world.supabase, now: NOW, read_budget_ms: 500 }))).reason, "resume_drain_read_failed");
 });
 
 // ── stall alarm ──
@@ -187,5 +212,48 @@ test("dispatch: a row whose run no longer holds the lock never reaches the provi
     }));
     assert.equal(sent.length, held ? 1 : 0, JSON.stringify(result));
     if (!held) assert.equal(result.reason, "queue_run_lock_lost");
+  }
+});
+
+// ── 21:00 is judged when the text is about to leave ──
+
+test("quiet hours: a follow-up picked up at 20:59:40 whose checks take 30 s is not sent at 21:00:10; it stays queued", async () => {
+  // Chicago is UTC-6 in December: 21:00 there is 03:00Z.
+  for (const [picked_up, sent] of [["2026-12-24T02:59:40.000Z", false], ["2026-12-24T02:50:00.000Z", true]]) {
+    clock.stop();
+    clock = startClock(picked_up);
+    const provider = [];
+    const gate = [];
+    const written = [];
+    const query = new Proxy(() => {}, { get: (_, key) => (key === "then" ? (resolve) => resolve({ data: [], error: null }) : ["maybeSingle", "single"].includes(key) ? async () => ({ data: null, error: null }) : () => query) });
+    const row = buildSupabaseQueueRow("r-2100", { lock_token: "claim", to_phone_number: "+17135550123", thread_key: "+17135550123", timezone: "America/Chicago", property_address_state: "TX", property_address_zip: "77002", created_at: picked_up, scheduled_for: picked_up, scheduled_for_utc: picked_up });
+    const result = await finish(processSendQueueItem(row, {
+      now: picked_up,
+      store: createMemoryS11Store(),
+      supabaseClient: extendSupabaseForHealthyCompliance({ rpc: makeQueueTestRpc(), from: () => query }),
+      getSystemValue: makeLiveQueueSystemValue(),
+      loadOutboundNumberByPhone: async (phone_number) => { await sleep(30_000); return { id: "tn-1", phone_number, status: "active", health_state: "unverified", daily_limit: 800, messages_sent_today: 0 }; },
+      selectAvailableTextgridNumber: async () => { return { ok: true, from_phone_number: row.from_phone_number, selected: { id: "tn-1", phone_number: row.from_phone_number, market: "houston" } }; },
+      finalSenderContinuityCheck: async () => ({ ok: true }),
+      finalDispatchGate: async (input) => {
+        gate.push(input);
+        const ok = input.contact_window?.allowed === true || input.in_session_reply === true;
+        return { ok, reason: ok ? null : "final_gate_outside_contact_window", refusals: [] };
+      },
+      updateSendQueueRowWithLock: async (id, lock_token, payload) => { written.push(payload); return { ...row, ...payload, id, lock_token }; },
+      updateQueueRow: async (id, payload) => { written.push(payload); return { ok: true }; },
+      sendTextgridSMS: async () => { provider.push(new Date().toISOString()); return { sid: "SM-2100", raw: { status: "queued" } }; },
+      finalizeSendQueueSuccess: async (queue_row) => ({ ...queue_row, queue_status: "sent" }),
+      writeOutboundSuccessMessageEvent: async () => ({ item_id: "evt" }),
+    }));
+    assert.equal(gate.length, 1, JSON.stringify(result));
+    assert.ok(Date.parse(gate[0].now) - Date.parse(picked_up) >= 30_000, "the gate is told the time it is asked");
+    assert.equal(provider.length, sent ? 1 : 0, JSON.stringify(result));
+    if (!sent) {
+      assert.equal(result.reason, "final_gate_outside_contact_window");
+      assert.equal(result.skipped, true);
+      assert.ok(Date.parse(result.next_eligible_at) > Date.parse(picked_up));
+      assert.ok(!written.some((w) => ["failed", "blocked", "cancelled", "sent"].includes(w.queue_status)), "released, not ended");
+    }
   }
 });

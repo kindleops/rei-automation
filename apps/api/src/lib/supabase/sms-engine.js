@@ -1007,7 +1007,7 @@ function getQueueSortValues(row) {
 }
 
 // Seller replies, by the `type` the reply writers stamp (auto-reply, agent text answer, inbox reply).
-const SELLER_REPLY_TYPES = ["auto_reply", "reply", "inbox_reply", "manual_reply"];
+export const SELLER_REPLY_TYPES = ["auto_reply", "reply", "inbox_reply", "manual_reply"];
 
 /** A message that answers a seller (or an operator's own inbox send), not outreach we started. */
 export function isSellerReplyRow(row = {}) {

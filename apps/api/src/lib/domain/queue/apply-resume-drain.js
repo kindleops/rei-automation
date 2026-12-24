@@ -21,12 +21,16 @@
 import { info, warn } from "@/lib/logging/logger.js";
 import { planResumeDrain, RESUME_DRAIN_POLICY_VERSION } from "@/lib/domain/queue/resume-drain-policy.js";
 import { loadConversationalReplyWindowMinutes } from "@/lib/domain/queue/conversational-reply-window.js";
+import { SELLER_REPLY_TYPES } from "@/lib/supabase/sms-engine.js";
 import { runBounded } from "@/lib/utils/run-bounded.js";
 
 const OVERDUE_STATUSES = ["queued", "scheduled", "pending"];
 const READ_PAGE = 500;
 const THREAD_CONCURRENCY = 10;
-const DEFAULT_TIME_BUDGET_MS = 60_000;
+// Reading and writing have their own time: with one shared budget, a backlog slow enough to use it up
+// on reads was never written, tick after tick.
+const READ_BUDGET_MS = 30_000;
+const WRITE_BUDGET_MS = 60_000;
 
 const clean = (v) => String(v ?? "").trim();
 
@@ -66,29 +70,44 @@ export async function applyResumeDrain({
   now = new Date().toISOString(),
   plan = planResumeDrain,
   getSystemValue = null,
-  time_budget_ms = DEFAULT_TIME_BUDGET_MS,
+  read_budget_ms = READ_BUDGET_MS,
+  write_budget_ms = WRITE_BUDGET_MS,
 } = {}) {
   if (!supabase?.from) return { ok: false, reason: "resume_drain_no_client", changed: 0 };
   const now_ms = Date.parse(now);
-  const deadline_ms = Date.now() + time_budget_ms;
+  const read_deadline_ms = Date.now() + read_budget_ms;
 
-  // Oldest first, page by page. Rows past the deadline are simply not read, so not cleared.
-  const data = [];
-  let fully_read = false;
-  while (!fully_read && (data.length === 0 || Date.now() < deadline_ms)) {
-    const query = supabase
+  const overduePage = (from, reply_types = null) => {
+    let query = supabase
       .from("send_queue")
       // queue_key / source_event_id / inbound_message_id / touch_number: the
       // in-session reply predicate (OWNER 2026-10-10) reads them.
       .select("id,queue_key,queue_status,scheduled_for,scheduled_for_utc,created_at,to_phone_number,thread_key,type,message_type,timezone,source_event_id,inbound_message_id,touch_number,metadata")
       .in("queue_status", OVERDUE_STATUSES)
-      .lt("scheduled_for_utc", now)
-      .order("scheduled_for_utc", { ascending: true })
-      .order("id", { ascending: true });
-    const page = await (data.length ? query.range(data.length, data.length + READ_PAGE - 1) : query.limit(READ_PAGE));
-    if (page.error) return { ok: false, reason: "resume_drain_read_failed", error: clean(page.error.message), changed: 0 };
-    data.push(...(page.data || []));
+      .lt("scheduled_for_utc", now);
+    if (reply_types) query = query.in("type", reply_types);
+    // Backlog oldest first; replies newest first, because a seller is waiting for the newest one.
+    query = query.order("scheduled_for_utc", { ascending: !reply_types }).order("id", { ascending: true });
+    return from ? query.range(from, from + READ_PAGE - 1) : query.limit(READ_PAGE);
+  };
+  const readFailed = (error) => ({ ok: false, reason: "resume_drain_read_failed", error: clean(error.message), changed: 0 });
+
+  // Oldest first, page by page. Rows past the deadline are simply not read, so not cleared.
+  const backlog = [];
+  let fully_read = false;
+  while (!fully_read && (backlog.length === 0 || Date.now() < read_deadline_ms)) {
+    const page = await overduePage(backlog.length);
+    if (page.error) return readFailed(page.error);
+    backlog.push(...(page.data || []));
     fully_read = (page.data || []).length !== READ_PAGE;
+  }
+  let data = backlog;
+  if (!fully_read) {
+    // Part of the backlog is unread, and the newest rows are the unread ones: a reply to a seller who
+    // just texted would wait until the whole backlog is worked off. Read the replies on their own.
+    const replies = await overduePage(0, SELLER_REPLY_TYPES);
+    if (replies.error) return readFailed(replies.error);
+    data = [...new Map([...backlog, ...(replies.data || [])].map((row) => [String(row.id), row])).values()];
   }
   const rows = data.map((r) => ({
     ...r,
@@ -116,10 +135,11 @@ export async function applyResumeDrain({
   });
 
   // One thread is one unit, its rows in order; different threads run side by side.
+  const write_deadline_ms = Date.now() + write_budget_ms;
   const units = [...threads.values()].filter((thread) => thread.writes.length);
   const { error: failure } = await runBounded(units, async (thread) => {
     for (const { row, patch } of thread.writes) {
-      if (thread.written > 0 && Date.now() >= deadline_ms) return;
+      if (thread.written > 0 && Date.now() >= write_deadline_ms) return;
       // Guarded update: only rows still in an overdue-claimable status.
       const { error } = await supabase
         .from("send_queue")
@@ -129,7 +149,7 @@ export async function applyResumeDrain({
       if (error) throw error;
       thread.written += 1;
     }
-  }, { concurrency: THREAD_CONCURRENCY, deadline_ms });
+  }, { concurrency: THREAD_CONCURRENCY, deadline_ms: write_deadline_ms });
 
   const all = [...threads.values()];
   const changed = all.reduce((sum, thread) => sum + thread.written, 0);

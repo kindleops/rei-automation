@@ -216,6 +216,8 @@ export async function dispatchSellerQueueRow(queue_row = {}, message_fields = {}
       // automation holds, campaign state, quiet hours, sender continuity.
       evaluateRuntimeAuthority: async () => {
         const gate = deps.finalDispatchGate || evaluateFinalDispatchGate;
+        // Quiet hours are judged now, not with the verdict from when the row was picked up.
+        const current = typeof deps.currentContactWindow === 'function' ? deps.currentContactWindow() : deps;
         const verdict = await gate(
           {
             path: 'queue',
@@ -228,10 +230,10 @@ export async function dispatchSellerQueueRow(queue_row = {}, message_fields = {}
             thread_key: clean(queue_row.thread_key) || null,
             // The atomic claim's lock token: proof THIS worker owns the row.
             claim_token: clean(deps.claim_token || queue_row.lock_token) || null,
-            contact_window: deps.contact_window ?? null,
-            in_session_reply: deps.in_session_reply === true,
+            contact_window: current.contact_window ?? null,
+            in_session_reply: current.in_session_reply === true,
             operator_attended: deps.operator_attended === true,
-            now: deps.now,
+            now: current.now,
           },
           {
             supabase: deps.supabase,

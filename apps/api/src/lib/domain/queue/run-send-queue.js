@@ -40,6 +40,10 @@ export { filterRowsByLiveCampaigns };
 // Overdue-row clean-up may use this much of a run before sending starts. Rows it did not reach wait
 // for the next run; nothing is capped.
 const RECONCILE_BUDGET_MS = 45_000;
+// How long one run keeps starting rows. Not a limit on how much is sent: the rest stays queued and the
+// next run, at most a minute later, continues with it, seller replies first. Without it a reply that
+// arrives during a run waits for the whole batch.
+const SEND_PHASE_BUDGET_MS = 90_000;
 
 function normalizeRows(data) {
   return Array.isArray(data) ? data : [];
@@ -180,6 +184,10 @@ export async function runSendQueue(
 
   const run_started_at = now;
   const processing_run_id = crypto.randomUUID();
+  // The run's clock moves. A row is judged at the time it is processed, not when the run began, so a
+  // run that started at 20:59 does not text anyone at 21:03.
+  const clock_started_ms = Date.now();
+  const currentTime = () => new Date(Date.parse(now) + (Date.now() - clock_started_ms)).toISOString();
 
   log_info("queue.run_started", { limit, dry_run, now_utc: now });
 
@@ -537,8 +545,18 @@ export async function runSendQueue(
   // Do not pre-claim here; the processor owns claim->send->finalize.
   if (!(await enterPhase("send"))) return lockLost();
   let lock_lost = false;
-  for (const row of rows) {
+  const send_budget_ms = deps.sendPhaseBudgetMs ?? SEND_PHASE_BUDGET_MS;
+  const send_started_ms = Date.now();
+  let left_for_next_run = 0;
+  for (const [index, row] of rows.entries()) {
     const queue_item_id = row.id;
+
+    // Always at least one row, so every run makes progress however slow the database is.
+    if (!dry_run && index > 0 && Date.now() - send_started_ms >= send_budget_ms) {
+      left_for_next_run = rows.length - index;
+      log_info("queue.send_phase_time_spent", { processing_run_id, processed_count, left_for_next_run });
+      break;
+    }
 
     // Renewed before every row; the send path checks it once more right before the provider call.
     if (!dry_run && !(await lock_guard.renew())) {
@@ -565,7 +583,7 @@ export async function runSendQueue(
     try {
         const result = await process_item(row, {
           ...deps,
-          now,
+          now: currentTime(),
           supabaseClient: supabase,
           processing_run_id,
           run_started_at,
@@ -622,7 +640,8 @@ export async function runSendQueue(
     }
   }
 
-  if (lock_lost) {
+  // Also when the last row found it lost: such a run did not complete and must not look healthy.
+  if (lock_lost || (!dry_run && lock_guard.lostReason())) {
     return lockLost({ skipped: false, sent_count, failed_count, skipped_count, claimed_count: rows.length, processed_count, attempted_count: processed_count, results, queue_execution_mode: execution_mode });
   }
 
@@ -633,6 +652,7 @@ export async function runSendQueue(
       sent_count,
       failed_count,
       skipped_count,
+      left_for_next_run,
       batch_duplicate_suppressed_count,
       batch_duration_ms: Date.now() - new Date(run_started_at).getTime()
   });
@@ -674,6 +694,7 @@ export async function runSendQueue(
     claimed_count: rows.length,
     processed_count,
     attempted_count: processed_count,
+    left_for_next_run,
     results,
     eligible_claim_count: candidates.eligible_claim_count,
     due_rows: candidates.due_rows,
