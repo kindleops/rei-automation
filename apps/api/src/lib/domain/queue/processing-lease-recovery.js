@@ -35,6 +35,8 @@ import { acceptedAttemptOf, resolveUnstartedAttempts } from '../communications/r
 //     the row gets its ONE re-dispatch (the RT-14 "manual review instead of a single send" cause);
 //   - an attempt that carries the PROVIDER MESSAGE ID was accepted: the row is reconciled to `sent` from
 //     that id (never re-submitted; RT-15).
+// A person's own press of Send is never re-dispatched (2026-12-24): they were already told it was not
+// sent, or saw no answer and may have pressed again, so sending it later could text the seller twice.
 // Anything else stays manual review, now with an explicit operator-review escalation on the row (the
 // supervisor surfaces it: lease_manual_review).
 
@@ -42,6 +44,8 @@ export const LEASE_RECOVERY_VERSION = 'processing-lease-recovery.v1'
 export const LEASE_MANUAL_REVIEW_REASON = 'processing_lease_expired_manual_review'
 export const LEASE_REDISPATCH_REASON = 'processing_lease_expired_redispatched_no_provider_call'
 export const MAX_LEASE_REDISPATCHES = 1
+/** A person's own press of Send: they were told how it ended, so it is never sent later on its own. */
+export const MANUAL_SEND_LOCK_PREFIX = 'manual_send:'
 export const LEASE_RECONCILED_SENT_REASON = 'processing_lease_expired_reconciled_sent_from_attempt'
 
 const clean = (v) => String(v ?? '').trim()
@@ -57,6 +61,11 @@ export function rowProviderEvidence(row = {}) {
   if (row.delivered_at) found.push('delivered_at')
   for (const k of ['provider_message_sid', 'provider_message_id', 'textgrid_message_id', 'provider_sid', 'sid']) if (clean(m[k])) found.push(`metadata.${k}`)
   return found
+}
+
+/** Was this row claimed by a person's press of Send (send-now-service.js)? Pure. */
+export function isManualSendClaim(row = {}) {
+  return clean(row.lock_token).startsWith(MANUAL_SEND_LOCK_PREFIX) || Boolean(clean(obj(row.metadata).manual_lock_token))
 }
 
 /** Is this attempt row compatible with "no provider call happened for this row"? Pure. */
@@ -84,6 +93,7 @@ export function evaluateExpiredProcessingLease(row = {}, { attempts_readable = f
   for (const a of attempts || []) blockers.push(...attemptBlockers(a))
   const prior = Number(obj(row.metadata).lease_redispatch_count || 0)
   if (prior >= MAX_LEASE_REDISPATCHES) blockers.push('lease_redispatch_exhausted')
+  if (isManualSendClaim(row)) blockers.push('manual_send_never_requeued')
   const unique = [...new Set(blockers)]
   // RT-15: exactly one attempt carries the provider's message id ⇒ accepted; reconcile, never re-send
   const accepted = attempts_readable ? acceptedAttemptOf(attempts) : null

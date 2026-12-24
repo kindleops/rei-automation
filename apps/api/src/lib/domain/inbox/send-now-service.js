@@ -1202,12 +1202,18 @@ function earlierCallMayHaveStarted({ stage, reason, state, delivery_possibility 
 }
 
 const SEND_CHECK_UNREADABLE_TEXT = "LeadCommand could not finish its check before sending, so this text was not sent. Press Send to try again.";
+// The row could not be closed: recovery ends it unsent, but until then a second press may be refused.
+const SEND_CHECK_UNREADABLE_NOT_CLOSED_TEXT = "LeadCommand could not finish its check before sending, so this text was not sent and will not go out later.";
+// How long this tap owns its row before recovery may end it (the automatic claim's own limit).
+const MANUAL_CLAIM_LEASE_MS = 10 * 60_000;
 const CONVERSATION_ON_HOLD_TEXT = "LeadCommand has this conversation on hold, so this text was not sent.";
 
 /**
  * Close a row our own dispatch check refused. Left `processing`, lease recovery
  * would queue it again and send later what the sender was told was stopped, and
- * a replay of the tap would read as still sending. Best effort.
+ * a replay of the tap would read as still sending. Best effort: true only when
+ * the database confirms this tap's own row was closed. A row left open is ended
+ * unsent by lease recovery, which never re-queues a manual send.
  *
  * `outcome_unknown`: an earlier attempt may have texted the seller. The row then
  * ends like a carrier timeout: failed, never re-queued, read as not confirmed.
@@ -1234,12 +1240,17 @@ async function closeRefusedRow(row, { supabase, lock_token, stage, reason, now, 
         },
       })
       .eq("id", row.id)
-      .eq("lock_token", lock_token);
+      .eq("lock_token", lock_token)
+      .select("id");
   let failure = null;
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
-      const { error } = await write();
-      if (!error) return;
+      const { data, error } = await write();
+      if (!error && (Array.isArray(data) ? data.length > 0 : Boolean(data))) return true;
+      if (!error) {
+        failure = { message: "row_no_longer_held_by_this_send" };
+        break;
+      }
       failure = error;
     } catch (error) {
       failure = error;
@@ -1247,6 +1258,7 @@ async function closeRefusedRow(row, { supabase, lock_token, stage, reason, now, 
     if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 200 * attempt));
   }
   logger.warn("inbox_send_now.refused_row_not_closed", { queue_row_id: row.id, message: failure?.message || null });
+  return false;
 }
 
 /** The answer for a tap that already has a row: that row's outcome, as it is now. */
@@ -2629,6 +2641,7 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
       message: manual_hold.fail_closed
         ? SEND_CHECK_UNREADABLE_TEXT
         : "This conversation is under an automation hold. A manual send needs an override with a reason, an approval reference and your operator id.",
+      detail_reason: manual_hold.fail_closed ? SEND_CHECK_UNREADABLE_TEXT : CONVERSATION_ON_HOLD_TEXT,
       provider_attempted: false,
       provider_message_id: null,
       provider_message_sid: null,
@@ -2794,6 +2807,8 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
         ...operatorIdentityMetadata(operator_identity),
         manual_send_attempted_at: now,
         manual_lock_token,
+        processing_started_at: now,
+        processing_timeout_at: new Date(Date.parse(now) + MANUAL_CLAIM_LEASE_MS).toISOString(),
       }
     })
     .eq("id", queue_row_id)
@@ -2850,7 +2865,7 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
   if (compliance_block.blocked && compliance_block.result?.deferred === true) {
     const deferral = compliance_block.result;
     const on_hold = deferral.reason === "automation_hold_active";
-    await closeRefusedRow(normalized_row, {
+    const closed = await closeRefusedRow(normalized_row, {
       supabase,
       lock_token: manual_lock_token,
       stage: "send_time_guard",
@@ -2862,7 +2877,8 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
       queue_row_id,
       reason: deferral.reason,
       detail: deferral.detail || null,
-      retryable: !on_hold,
+      row_closed: closed,
+      retryable: !on_hold && closed,
       to_mask: maskPhoneForLog(to_phone),
     });
     return {
@@ -2872,7 +2888,9 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
       action: "send-now",
       error: "compliance_blocked_at_send_time",
       reason: "compliance_blocked_at_send_time",
-      detail_reason: on_hold ? CONVERSATION_ON_HOLD_TEXT : SEND_CHECK_UNREADABLE_TEXT,
+      detail_reason: on_hold
+        ? CONVERSATION_ON_HOLD_TEXT
+        : closed ? SEND_CHECK_UNREADABLE_TEXT : SEND_CHECK_UNREADABLE_NOT_CLOSED_TEXT,
       compliance_block_reason: deferral.reason,
       compliance_reason_code: deferral.reason,
       queue_created: true,
@@ -2881,13 +2899,13 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
       queue_audit_id: queue_row_id,
       queue_id: audit_result?.queue_id || queue_row_id,
       queue_key: audit_result?.queue_key || null,
-      queue_status: "cancelled",
+      queue_status: closed ? "cancelled" : "processing",
       message_event_id: null,
       provider_attempted: false,
       provider_message_id: null,
       provider_message_sid: null,
       provider_skipped: true,
-      retryable: !on_hold,
+      retryable: !on_hold && closed,
       delivery_status_display: "blocked",
       hard_block: on_hold,
       operator_override_allowed: false,

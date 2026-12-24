@@ -336,9 +336,11 @@ export async function holdSendForTemplateAuthority(queue_row = {}, lock_token = 
 function guardDetailForRow(guard = {}) {
   const d = guard?.detail && typeof guard.detail === "object" ? guard.detail : {};
   const out = {};
-  for (const key of ["read", "hold_type", "hold_reason", "hold_id"]) {
+  for (const key of ["read", "hold_type", "hold_id"]) {
     if (d[key]) out[key] = clean(d[key]).slice(0, 120);
   }
+  // A real hold's reason can be a person's own words, so only our own lookup-error code is copied.
+  if (out.hold_type === "lookup_error" && d.hold_reason) out.hold_reason = clean(d.hold_reason).slice(0, 120);
   return Object.keys(out).length ? out : null;
 }
 

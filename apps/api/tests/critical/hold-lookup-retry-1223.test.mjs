@@ -14,6 +14,8 @@ import { readSupervisorGateStatus, readSupervisorThreadLock } from "@/lib/domain
 import { evaluateSendTimeContactGuard, SEND_TIME_GUARD_REASONS } from "@/lib/domain/queue/send-time-contact-guard.js";
 import { deferSendAtGuard } from "@/lib/domain/queue/block-send-at-compliance.js";
 import { executeManualInboxSendNow } from "@/lib/domain/inbox/send-now-service.js";
+import { buildLeaseRecoveryPatch, evaluateExpiredProcessingLease } from "@/lib/domain/queue/processing-lease-recovery.js";
+import { reconcileCanonicalQueueLifecycle } from "@/lib/supabase/sms-engine.js";
 import { s11ManualSendDeps } from "../helpers/s11-memory-store.mjs";
 import { describeSendFailure, wasStoppedByLeadCommand } from "../../../dashboard/src/lib/data/send-failure-wording.ts";
 
@@ -86,7 +88,15 @@ test("a connection that never answers is given up on and tried again", async () 
     init.signal.addEventListener("abort", () => { clearTimeout(keep_alive); reject(init.signal.reason); });
   });
   const { supabase, calls } = client(hang, () => json([]));
-  const r = await readRpc(supabase, "automation_hold_for", {}, { timeout_ms: 30, delays_ms: [0] });
+  const limits = [];
+  const real_timeout = AbortSignal.timeout;
+  AbortSignal.timeout = (ms) => { limits.push(ms); return real_timeout.call(AbortSignal, ms); };
+  let r;
+  try {
+    r = await readRpc(supabase, "automation_hold_for", {}, { timeout_ms: 30, delays_ms: [0] });
+    await readRpc(client(() => json([])).supabase, "automation_hold_for", {});
+  } finally { AbortSignal.timeout = real_timeout; }
+  assert.deepEqual(limits, [30, 30, 5000]);
   assert.deepEqual([r.error, r.data, r.attempts, calls.length], [null, [], 2, 2]);
 });
 
@@ -122,12 +132,13 @@ test("the send-time guard blocks both, and names them apart", () => {
 });
 
 /** send_queue over a Map; update() honours the lock token like the database does. */
-function queueDb(first_row, { fail_closing_writes = 0 } = {}) {
+function queueDb(first_row, { fail_closing_writes = 0, closing_filters = [] } = {}) {
   const rows = new Map([[first_row.id, { ...first_row }]]);
   let failures = fail_closing_writes;
   const chain = (patch) => {
     const eq = {}; let statuses = null;
     const run = () => {
+      if (patch?.queue_status === "cancelled") closing_filters.push({ ...eq });
       if (patch?.queue_status === "cancelled" && failures > 0) { failures -= 1; return { data: null, error: { message: "fetch failed" } }; }
       const r = rows.get(eq.id);
       if (!r || (eq.lock_token !== undefined && r.lock_token !== eq.lock_token) || (statuses && !statuses.includes(r.queue_status))) return { data: null, error: null };
@@ -192,6 +203,81 @@ test("closing the row survives two failed writes", async () => {
   const supabase = queueDb(row(), { fail_closing_writes: 2 });
   await sendNow(supabase, async (r) => evaluateSendTimeContactGuard(r, { automation_hold: LOOKUP_ERROR }));
   assert.deepEqual([supabase.rows.get("r1").queue_status, supabase.rows.get("r1").lock_token], ["cancelled", null]);
+});
+
+const READ_FAILS = async (r) => evaluateSendTimeContactGuard(r, { automation_hold: LOOKUP_ERROR });
+
+test("closing only ever touches the row while this press still holds it", async () => {
+  const closing_filters = [];
+  const supabase = queueDb(row(), { closing_filters });
+  const { result } = await sendNow(supabase, async (r) => {
+    // Something else ended the row while the check was still running.
+    Object.assign(supabase.rows.get("r1"), { queue_status: "expired", is_locked: false, lock_token: null });
+    return READ_FAILS(r);
+  });
+  assert.deepEqual([closing_filters.length, /^manual_send:/.test(closing_filters[0].lock_token)], [1, true]);
+  assert.equal(supabase.rows.get("r1").queue_status, "expired");
+  assert.deepEqual([result.sent, result.queue_status, result.retryable], [false, "processing", false]);
+  assert.equal(onScreen(result), "LeadCommand could not finish its check before sending, so this text was not sent and will not go out later.");
+});
+
+test("a row that could not be closed is not reported as closed, and recovery never sends it", async () => {
+  const supabase = queueDb(row(), { fail_closing_writes: 3 });
+  const { result, provider_calls } = await sendNow(supabase, READ_FAILS);
+  const left = supabase.rows.get("r1");
+  assert.deepEqual([left.queue_status, result.queue_status, result.retryable, provider_calls], ["processing", "processing", false, 0]);
+  const verdict = evaluateExpiredProcessingLease(left, { attempts_readable: true, attempts: [] });
+  assert.deepEqual([verdict.action, verdict.blockers], ["manual_review", ["manual_send_never_requeued"]]);
+  assert.equal(buildLeaseRecoveryPatch(left, verdict).queue_status, "expired");
+  // Known by its lock alone, and by its record once the lock is gone.
+  assert.equal(evaluateExpiredProcessingLease({ ...left, metadata: {} }, { attempts_readable: true }).action, "manual_review");
+  assert.equal(evaluateExpiredProcessingLease({ ...left, lock_token: null }, { attempts_readable: true }).action, "manual_review");
+  assert.equal(evaluateExpiredProcessingLease({ ...left, lock_token: "run-1", metadata: {} }, { attempts_readable: true }).action, "redispatch");
+});
+
+test("a queue tick leaves a manual text alone while its checks run, and ends it unsent after ten minutes", async () => {
+  const supabase = queueDb(row());
+  let during = null;
+  await sendNow(supabase, async (r) => { during = structuredClone(supabase.rows.get("r1")); return READ_FAILS(r); });
+  const claimed_at = Date.parse(during.locked_at);
+  assert.equal(Date.parse(during.metadata.processing_timeout_at) - claimed_at, 600_000);
+  // As the tick reads it: its select does not load locked_at.
+  const { locked_at: _not_loaded, ...as_read } = during;
+  const tick = async (at) => {
+    const writes = [];
+    const answer = (data) => {
+      const q = new Proxy(() => q, { get: (_t, k) => (k === "then" ? (a) => a({ data, error: null, count: 0 }) : k === "maybeSingle" || k === "single" ? async () => ({ data: null, error: null }) : () => q) });
+      return q;
+    };
+    let first = true;
+    const db = {
+      rpc: async () => ({ data: [], error: null }),
+      from: (table) => ({
+        select: () => { const rows = table === "send_queue" && first ? [as_read] : []; if (table === "send_queue") first = false; return answer(rows); },
+        update: (patch) => { if (table === "send_queue") writes.push(patch); return answer([{ id: "r1" }]); },
+        insert: () => answer([]), upsert: () => answer([]),
+      }),
+    };
+    const out = await reconcileCanonicalQueueLifecycle({ now: new Date(at).toISOString(), queue_emergency_stop_at: null, queue_processor_mode: "live", supabase: db });
+    return { expired: out.expired_processing_leases, statuses: writes.map((w) => w.queue_status).filter(Boolean) };
+  };
+  assert.deepEqual(await tick(claimed_at + 60_000), { expired: 0, statuses: [] });
+  assert.deepEqual(await tick(claimed_at + 601_000), { expired: 1, statuses: ["expired"] });
+});
+
+test("a hold lookup that fails before a row exists also tells the person why", async () => {
+  __setAutomationHoldResolverForTests(() => ({ held: true, fail_closed: true, holds: [], hold_ids: [], reason: "automation_hold_lookup_failed" }));
+  try {
+    const { result, provider_calls } = await sendNow(queueDb(row()), READ_FAILS);
+    assert.deepEqual([result.ok, result.queue_created, provider_calls], [false, false, 0]);
+    assert.equal(onScreen(result), "LeadCommand could not finish its check before sending, so this text was not sent. Press Send to try again.");
+  } finally { __setAutomationHoldResolverForTests(null); }
+});
+
+test("a real hold's own words are never copied to the row or the log", async () => {
+  const supabase = queueDb(row());
+  await sendNow(supabase, async (r) => evaluateSendTimeContactGuard(r, { automation_hold: { held: true, hold_type: "legal_hold", reason: `call Jane on ${THREAD}`, hold_id: "h1" } }));
+  assert.deepEqual(supabase.rows.get("r1").metadata.dispatch_refused.detail, { hold_type: "legal_hold", hold_id: "h1" });
 });
 
 test("a manual text with nothing against it goes out once", async () => {
