@@ -338,6 +338,9 @@ export function resolveFollowUpPlan(intent, opts = {}) {
   };
 }
 
+/** Refusal of a lifecycle-only writer (context.lifecycle_required) while the lifecycle is not live. */
+export const FOLLOWUP_LIFECYCLE_NOT_LIVE = "followup_lifecycle_not_live";
+
 /**
  * Writes a deferred nurture follow-up row through the canonical send-queue writer.
  * Message/template resolution happens later at send time.
@@ -432,7 +435,7 @@ export async function scheduleFollowUp(intent, thread_key, context = {}, supabas
     }
   }
   // Never persisted as metadata: the reply text and the loader hook.
-  const { reply_text: _reply_text, render_context_loader: _loader, inbound_to: _inbound_to, lifecycle_read_switch: _lifecycle_rs, lifecycle_bypass: _lifecycle_bypass, ...persisted_context } = context;
+  const { reply_text: _reply_text, render_context_loader: _loader, inbound_to: _inbound_to, lifecycle_read_switch: _lifecycle_rs, lifecycle_bypass: _lifecycle_bypass, lifecycle_required: _lifecycle_required, ...persisted_context } = context;
 
   const use_case_template =
     intent === STAGE_NO_REPLY_FOLLOWUP_INTENT
@@ -531,6 +534,11 @@ export async function scheduleFollowUp(intent, thread_key, context = {}, supabas
   // validates and re-checks it, then writes ONE nonempty send-ready row. Absent / off: unchanged.
   if (context.lifecycle_bypass !== true && (await followUpLifecycleLive({ readSwitch: context.lifecycle_read_switch || null, supabase }))) {
     return planFollowUpFromScheduler({ intent, plan, payload: buildPayload(base_dedupe_key), context: persisted_context, supabase });
+  }
+  // A lifecycle-only writer (the first-touch planner) never falls through to the legacy row below: the
+  // switch turned off, or unreadable, in the middle of its page means nothing more is written.
+  if (context.lifecycle_required === true) {
+    return { ok: false, skipped: true, followup_created: false, reason: FOLLOWUP_LIFECYCLE_NOT_LIVE, thread_key: normalized_thread_key };
   }
 
   // rc-8.5.21 P0 HARD INVARIANT (the legacy writer too): a SELLING nurture requires a selling-intent

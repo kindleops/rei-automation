@@ -551,12 +551,16 @@ const tallyKey = (reason) => clean(reason).slice(0, 80) || 'unknown'
 
 /**
  * ONE page of the planner pass. Never throws (a failure is a code in the result).
- * @param {{ supabase: object, now?: Date, pageSize?: number, scheduleImpl?: Function, lifecycleLiveImpl?: Function, writeValues?: Function }} deps
+ * time_budget_ms (optional): stop inside the page once the budget is used (at least one candidate is always
+ * handled) and save the cursor at the last candidate handled, so the next pass continues right after it.
+ * @param {{ supabase: object, now?: Date, pageSize?: number, time_budget_ms?: number, nowMs?: () => number, scheduleImpl?: Function, lifecycleLiveImpl?: Function, writeValues?: Function }} deps
  */
 export async function runFirstTouchSilencePass(deps = {}) {
   const { supabase } = deps
   const now = deps.now instanceof Date ? deps.now : new Date()
   if (!supabase?.from || typeof supabase.rpc !== 'function') return { code: 'FIRST_TOUCH_UNWIRED' }
+  const clock = deps.nowMs || Date.now
+  const deadline = Number(deps.time_budget_ms) > 0 ? clock() + Number(deps.time_budget_ms) : null
   let mode
   try { mode = resolveFirstTouchMode(await readValue(supabase, FIRST_TOUCH_MODE_KEY)) } catch { return { code: 'FIRST_TOUCH_SWITCH_UNREADABLE' } }
   if (mode === 'off') return { code: 'FIRST_TOUCH_OFF', mode }
@@ -585,9 +589,11 @@ export async function runFirstTouchSilencePass(deps = {}) {
   if (r?.error) return { code: 'FIRST_TOUCH_CANDIDATES_UNREADABLE', mode, error: clean(r.error.message).slice(0, 120) }
   const rows = Array.isArray(r?.data) ? r.data : []
   const cadence = firstTouchCadence()
-  const schedule = deps.scheduleImpl || (async (...a) => {
+  // lifecycle_required: this planner writes intents only. Without it, the lifecycle switch turned off in the
+  // middle of a page made the scheduler write body-less send_queue rows instead (incident 2026-12-24).
+  const schedule = deps.scheduleImpl || (async (thread_key, context, ...rest) => {
     const m = await import('../seller-flow/seller-followup-scheduler.js')
-    return m.scheduleFollowUp(m.STAGE_NO_REPLY_FOLLOWUP_INTENT, ...a)
+    return m.scheduleFollowUp(m.STAGE_NO_REPLY_FOLLOWUP_INTENT, thread_key, { ...context, lifecycle_required: true }, ...rest)
   })
   const page = { examined: 0, eligible: 0, planned: 0 }
   // the materializer's own body validation (lazy: the lifecycle module imports this one)
@@ -600,7 +606,10 @@ export async function runFirstTouchSilencePass(deps = {}) {
   } catch (error) {
     return { code: 'FIRST_TOUCH_RENDER_FACTS_UNREADABLE', mode, error: clean(error?.message).slice(0, 120) }
   }
+  let after = clean(cursor.after)
   for (const { c, v: verdict } of verdicts) {
+    if (deadline !== null && page.examined > 0 && clock() >= deadline) break
+    after = clean(c.thread_key)
     page.examined += 1
     cursor.examined += 1
     let v = verdict
@@ -626,18 +635,22 @@ export async function runFirstTouchSilencePass(deps = {}) {
     try { s = await schedule(clean(c.thread_key), buildFirstTouchScheduleContext(c, v.plan, render), supabase) } catch (error) { s = { ok: false, reason: `schedule_threw:${clean(error?.message).slice(0, 40)}` } }
     if (s?.ok && s.followup_created) { page.planned += 1; cursor.planned += 1 } else if (s?.idempotent_replay || s?.reason === 'duplicate_followup_exists') cursor.replayed += 1
     else bump(cursor.plan_refused, clean(s?.reason).slice(0, 60) || 'unknown')
+    // switched off mid-page: stop here; the cursor is not saved, so this page is planned again (idempotent)
+    // once the lifecycle is live
+    if (s?.reason === 'followup_lifecycle_not_live') return { code: 'FIRST_TOUCH_LIFECYCLE_NOT_LIVE', mode, page }
   }
   cursor.pages += 1
-  const done = rows.length < pageSize
+  const partial = page.examined < rows.length
+  const done = !partial && rows.length < pageSize
   try {
     if (done) {
       const report = { ...cursor, after: undefined, version: FIRST_TOUCH_SILENCE_VERSION, pass_completed_at: now.toISOString(), backfill_since: since, held_states: heldStates, approved_languages: approvedLanguages, cadence }
       await writeValues({ [FIRST_TOUCH_REPORT_KEY]: report, [FIRST_TOUCH_CURSOR_KEY]: { mode, after: '', pass_started_at: '' } })
     } else {
-      await writeValues({ [FIRST_TOUCH_CURSOR_KEY]: { ...cursor, after: clean(rows[rows.length - 1].thread_key) } })
+      await writeValues({ [FIRST_TOUCH_CURSOR_KEY]: { ...cursor, after } })
     }
   } catch (error) {
     return { code: 'FIRST_TOUCH_PROGRESS_WRITE_FAILED', mode, page, error: clean(error?.message).slice(0, 120) }
   }
-  return { code: done ? 'FIRST_TOUCH_PASS_COMPLETE' : 'FIRST_TOUCH_PAGE_DONE', mode, page }
+  return { code: done ? 'FIRST_TOUCH_PASS_COMPLETE' : partial ? 'FIRST_TOUCH_PAGE_PARTIAL' : 'FIRST_TOUCH_PAGE_DONE', mode, page }
 }
