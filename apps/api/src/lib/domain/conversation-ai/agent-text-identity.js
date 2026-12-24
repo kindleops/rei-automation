@@ -65,6 +65,7 @@ const WAS_THERE_RE = new RegExp([
   `\\b(?:i|we)\\s+(?:was|were)\\s+(?:just\\s+)?(?:at|in|inside|by|over\\s+at|outside|in\\s+front\\s+of)\\s+${THE_HOUSE}\\b`,
   `\\b(?:i|we)(?:'ve|\\s+have)?\\s+(?:just\\s+|already\\s+)?(?:drove|driven|walked|stopped|swung|went|passed|came)\\s+(?:by|past|through|over)\\b(?:\\s+(?:${THE_HOUSE}|it|there)|\\s*(?:yesterday|today|earlier|last|this|on)\\b)`,
   `\\b${OUR_PERSON}\\s+(?:(?:has|have|had|already|just)\\s+)*(?:went|gone|walked|looked|saw|seen|checked|inspected|visited|toured|drove|stopped|came|was|were|been)\\b[^.?!]{0,20}?\\b(?:${THE_HOUSE}|it|by|there|out)\\b`,
+  `\\b(?:i|we)(?:'ve|\\s+have)?\\s+(?:already\\s+|just\\s+)?(?:toured|visited|walked(?:\\s+through)?|inspected)\\s+(?:${THE_HOUSE}|it)\\b`,
   `\\b(?:i|we)(?:'ve)?\\s+(?:already\\s+|just\\s+)?(?:had|got|gotten)\\s+(?:${THE_HOUSE}|it)\\s+(?:inspected|looked\\s+at|checked(?:\\s+out)?|walked)\\b`,
   `\\b(?:i|we)\\s+(?:had|sent|got)\\s+(?:someone|somebody|a\\s+\\p{L}+|(?:my|our)\\s+\\p{L}+)\\s+(?:out\\s+)?(?:to\\s+)?(?:check|look|walk|inspect|see|go|drive|visit|over|by|out)\\b[^.?!]{0,20}?\\b(?:${THE_HOUSE}|it|there)\\b`,
 ].join('|'), 'iu')
