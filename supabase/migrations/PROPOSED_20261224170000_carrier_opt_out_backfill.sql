@@ -3,12 +3,14 @@
 -- (2026-09-09 to 2026-12-24). Data only, additive, safe to run again.
 --
 -- Left out: anyone who wrote to us, or received a text from us, after the
--- carrier's last refusal. They opted back in.
+-- carrier's last refusal. The carrier may take our texts to them again.
 -- Left alone: any number that already has a recipient-wide row, active or not.
 -- An inactive one was cleared by a person.
 --
--- Undo: update public.sms_suppression_list set is_active = false
+-- Undo: delete from public.sms_suppression_list
 --       where source = 'textgrid_21610_backfill_20261224';
+-- (Switching the rows off instead would make a later run skip those people.)
+-- Applied to production 2026-12-24: 240 rows added.
 with refused as (
   select q.to_phone_number as phone,
          max(a.created_at) as last_refused_at
