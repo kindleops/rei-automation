@@ -473,6 +473,12 @@ const drainFailing = (bad) => (args) => applyResumeDrain({ ...args, plan: (rows,
 const loaderFailing = (bad) => (limit, d) => loadRunnableSendQueueRows(limit, { ...d, evaluateContactWindow: (row, ...rest) => { if (bad(row)) throw new Error("uncheckable"); return evaluateContactWindow(row, ...rest); } });
 const lastOutcome = (world) => JSON.parse(world.value("queue_runner_last_outcome"));
 const isBad = (row) => String(row.id).startsWith("bad");
+// The real sender leaves a row on a held thread untouched, on every run.
+const skipsHeld = {
+  processSendQueueItem: async (row, deps) => String(row.id).startsWith("held")
+    ? { ok: true, skipped: true, reason: "automation_hold", queue_status: row.queue_status }
+    : deps.world_send(row, deps),
+};
 const FAULTS = {
   drain: (bad) => ({ applyResumeDrain: drainFailing(bad) }),
   loader: (bad) => ({ loadRunnableSendQueueRows: loaderFailing(bad) }),
@@ -480,7 +486,7 @@ const FAULTS = {
 async function oneRun(rows, overrides, tables = {}) {
   const world = makeWorld({ tables: { send_queue: rows, ...tables }, latency_ms: 10 });
   const runs = [];
-  startRun(world, runs, overrides);
+  startRun(world, runs, { world_send: world.processSendQueueItem, ...overrides });
   await clock.run(MINUTE);
   return { world, result: runs[0].result, sent: world.provider.map((send) => send.id).sort() };
 }
@@ -491,7 +497,7 @@ for (const [where, fault] of Object.entries(FAULTS)) {
     assert.equal(result.threw, undefined, result.threw?.stack);
     assert.deepEqual(sent, ["r-1", "r-2"]);
     assert.equal(world.row("bad").queue_status, "queued", "still waiting, and checked again next run");
-    assert.deepEqual([lastOutcome(world).outcome, lastOutcome(world).unchecked_rows, lastOutcome(world).sendable_rows], ["completed", 1, 2]);
+    assert.deepEqual([lastOutcome(world).outcome, lastOutcome(world).unchecked_rows, lastOutcome(world).sent_rows], ["completed", 1, 2]);
   });
 
   test(`${where}: when the check throws for every due row the run fails, whatever else is in the queue`, async () => {
@@ -531,6 +537,28 @@ for (const [where, fault] of Object.entries(FAULTS)) {
       assert.equal(world.value("queue_processor_heartbeat_at"), null, name);
       assert.equal(world.row("stuck").queue_status, "queued", name);
     }
+  });
+}
+
+for (const [where, fault] of Object.entries(FAULTS)) {
+  test(`${where}: texts on held threads do not make a full stop look healthy, nor soften the alert`, async () => {
+    const held = Array.from({ length: 10 }, (_, i) => queueRow(`held-${i}`, { now: NOW }));
+    const bad = [queueRow("bad-1", { now: NOW }), queueRow("bad-2", { now: NOW })];
+    const stop = await oneRun([...bad, ...held], { ...fault(isBad), ...skipsHeld });
+    assert.match(stop.result.threw?.message || "", /no_due_row_could_be_checked \(2\)/);
+    assert.deepEqual([stop.sent, lastOutcome(stop.world).outcome, stop.world.value("queue_processor_heartbeat_at")], [[], "crashed", null]);
+    assert.equal(stop.world.row("held-0").queue_status, "queued");
+
+    // One text goes out beside them: a completed run, and only that text counts against the unchecked ones.
+    const partly = await oneRun([...bad, ...held, queueRow("good", { now: NOW }), { ...queueRow("paused", { now: NOW }), campaign_id: "camp-paused" }],
+      { ...fault(isBad), ...skipsHeld }, { campaigns: [{ id: "camp-paused", status: "paused" }] });
+    assert.equal(partly.result.threw, undefined, partly.result.threw?.stack);
+    assert.deepEqual(partly.sent, ["good"]);
+    assert.deepEqual([lastOutcome(partly.world).outcome, lastOutcome(partly.world).unchecked_rows, lastOutcome(partly.world).sent_rows], ["completed", 2, 1]);
+
+    const healthy = await oneRun(held, skipsHeld);
+    assert.equal(healthy.result.threw, undefined, "held threads alone are not a fault");
+    assert.equal(lastOutcome(healthy.world).outcome, "completed");
   });
 }
 

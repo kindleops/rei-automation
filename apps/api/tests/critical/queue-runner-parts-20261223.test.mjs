@@ -175,10 +175,10 @@ test("stall alarm: quiet and resolved while runs complete, quiet when sending is
   assert.equal((await broken.run()).ok, false);
 });
 
-test("unchecked texts: a completed run that left texts out raises its own alert, critical when they outnumber the sendable ones, and resolves after a clean run", async () => {
+test("unchecked texts: a completed run that left texts out raises its own alert, critical when they outnumber the ones sent, and resolves after a clean run", async () => {
   const outcome = (over) => JSON.stringify({ run_id: "run-1", outcome: "completed", at: NOW, ...over });
   const unchecked = (list) => list.filter((alert) => alert.code === "queue_rows_unchecked");
-  for (const [counts, severity] of [[{ unchecked_rows: 1, sendable_rows: 40 }, "warning"], [{ unchecked_rows: 30, sendable_rows: 1 }, "critical"], [{ unchecked_rows: 2, sendable_rows: 0 }, "critical"]]) {
+  for (const [counts, severity] of [[{ unchecked_rows: 1, sent_rows: 40 }, "warning"], [{ unchecked_rows: 30, sent_rows: 1 }, "critical"], [{ unchecked_rows: 2, sent_rows: 0 }, "critical"]]) {
     const { calls, run } = stallCheck({ completed_minutes_ago: 1, last_outcome: outcome(counts) });
     assert.equal((await run()).stalled, false);
     assert.equal(unchecked(calls.recorded).length, 1);

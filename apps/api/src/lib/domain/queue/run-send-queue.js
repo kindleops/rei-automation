@@ -531,14 +531,6 @@ export async function runSendQueue(
   const deduped = dedupeRunnableRows(campaign_filtered, log_warn);
   const rows = deduped.rows;
   const batch_duplicate_suppressed_count = deduped.duplicate_count;
-  // Checks that throw for some rows cost only those rows. When they throw and nothing at all is left to send,
-  // the run fails, so it is never recorded as a healthy one. Any other row proves nothing, whatever keeps it
-  // back (not due, no_send, a paused campaign): one such row would make a full stop look healthy forever.
-  // A single bad row with nothing else to send fails the run too: somebody has to look at that row.
-  const unchecked_rows = drain_undecided.rows + candidates.preclaim_check_failed_count;
-  if (unchecked_rows > 0 && rows.length === 0) {
-    throw new Error(`no_due_row_could_be_checked (${unchecked_rows}): ${candidates.preclaim_check_error?.message || drain_undecided.error || "unknown_error"}`);
-  }
   if (campaign_gated_held_back > 0) {
     log_info("queue.campaign_gated_rows_held", {
       held_back: campaign_gated_held_back,
@@ -658,9 +650,18 @@ export async function runSendQueue(
     return lockLost({ skipped: false, sent_count, failed_count, skipped_count, claimed_count: rows.length, processed_count, attempted_count: processed_count, results, queue_execution_mode: execution_mode });
   }
 
+  // Checks that throw for some rows cost only those rows. When they throw and no text went out either, the run
+  // fails, so it is never recorded as a healthy one. Any other row proves nothing, whatever keeps it back (not
+  // due, no_send, a paused campaign, a held thread): one such row would make a full stop look healthy forever.
+  // A single bad row with nothing sent beside it fails the run too: somebody has to look at that row.
+  const unchecked_rows = drain_undecided.rows + candidates.preclaim_check_failed_count;
+  if (unchecked_rows > 0 && (dry_run ? rows.length : sent_count) === 0) {
+    throw new Error(`no_due_row_could_be_checked (${unchecked_rows}): ${candidates.preclaim_check_error?.message || drain_undecided.error || "unknown_error"}`);
+  }
+
   run_outcome = "completed";
   // Rows left out because checking them threw: the run went on without them, and says so where it is looked for.
-  if (unchecked_rows) run_detail = { unchecked_rows, sendable_rows: rows.length };
+  if (unchecked_rows) run_detail = { unchecked_rows, sent_rows: sent_count };
   log_info("queue_run_completed", {
       processing_run_id,
       claimed_count: rows.length,

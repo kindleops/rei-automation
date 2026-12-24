@@ -86,12 +86,12 @@ async function reportUncheckedRows(last_outcome, { record, resolve }) {
     await resolve({ ...alert_ref, resolution_message: "Every due text can be checked again." });
     return;
   }
-  const sendable = Number(run.sendable_rows) || 0;
+  const sent = Number(run.sent_rows) || 0;
   await record({
     ...alert_ref,
-    severity: unchecked > sendable ? "critical" : "warning",
-    summary: `${unchecked} due text${unchecked === 1 ? "" : "s"} not sent: checking ${unchecked === 1 ? "it" : "them"} fails (${sendable} other${sendable === 1 ? "" : "s"} could be sent)`,
-    metadata: { unchecked_rows: unchecked, sendable_rows: sendable, last_run_id: run.run_id, last_run_at: run.at },
+    severity: unchecked > sent ? "critical" : "warning",
+    summary: `${unchecked} due text${unchecked === 1 ? "" : "s"} not sent: checking ${unchecked === 1 ? "it" : "them"} fails (${sent} other${sent === 1 ? "" : "s"} went out)`,
+    metadata: { unchecked_rows: unchecked, sent_rows: sent, last_run_id: run.run_id, last_run_at: run.at },
   });
 }
 
