@@ -708,8 +708,30 @@ test("8. a provider failure under manual authority is recorded as a failure: no 
   const { TextGridError } = await import("@/lib/providers/textgrid.js");
   const h = makeHarness({
     provider: async () => {
-      // A rejection the send seam recognises (21211). One it does not recognise is "not confirmed", not failed.
-      throw new TextGridError("Carrier rejected message", { status: 400, data: { code: "21211", message: "The 'To' number is not a valid phone number" }, to: THREAD, from: FROM, body: "x" });
+      throw new TextGridError("Carrier rejected message", { status: 400, to: THREAD, from: FROM, body: "x" });
+    },
+  });
+  const result = await executeManualInboxSendNow(PAYLOAD, { ...h.deps, operator: OPERATOR });
+  await drainPostSendProjections();
+
+  assert.equal(result.ok, false);
+  assert.equal(result.queue_status, "failed");
+  assert.equal(result.provider_message_id, null);
+  assert.equal(result.delivery_status_display, "failed");
+  assert.equal(h.provider_args.length, 1, "the provider was attempted exactly once");
+  assert.ok(h.events.includes("finalize_failure"), "the row is finalized failed");
+  assert.ok(h.events.includes("failure_event"), "the failure is written as an event");
+  assert.ok(!h.events.includes("message_event"), "no outbound success event");
+  assert.ok(!h.events.includes("finalize"), "no success finalization");
+});
+
+test("8b. so is a refusal TextGrid names (21211, not a valid number)", async () => {
+  const { TextGridError } = await import("@/lib/providers/textgrid.js");
+  const h = makeHarness({
+    provider: async () => {
+      throw new TextGridError("Carrier rejected message", {
+        status: 400, data: { code: "21211", message: "The 'To' number is not a valid phone number" }, to: THREAD, from: FROM, body: "x",
+      });
     },
   });
   const result = await executeManualInboxSendNow(PAYLOAD, { ...h.deps, operator: OPERATOR });

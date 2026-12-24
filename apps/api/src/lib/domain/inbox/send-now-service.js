@@ -1159,13 +1159,47 @@ const OUTCOME_UNKNOWN_ANSWER = Object.freeze({
   status: 409,
   error: "send_outcome_unknown",
   reason: "send_outcome_unknown",
-  detail_reason: "TextGrid did not confirm this text. It may have reached the seller.",
+  detail_reason: "TextGrid did not confirm this text. It may have reached the seller. Check before sending again.",
   provider_attempted: true,
   outcome_pending: true,
   hard_block: false,
   operator_override_allowed: false,
   delivery_status_display: "pending",
 });
+
+/**
+ * TextGrid answered and said no: a 4xx (408 is a timeout), or a success page
+ * whose message is already failed. The seller was not texted, whatever the
+ * wording of the refusal. A timeout, a 5xx, an unreadable success page or a
+ * missing message id is not a refusal.
+ */
+function carrierRefused(answer) {
+  const http = Number(answer?.http_status ?? answer?.status) || 0;
+  if (http >= 400 && http < 500) return http !== 408;
+  if (http && (http < 200 || http >= 300)) return false;
+  return [answer?.data?.status, answer?.raw?.status, answer?.status].some((status) =>
+    ["failed", "undelivered", "rejected"].includes(clean(status).toLowerCase())
+  );
+}
+
+const STATES_WITHOUT_A_CARRIER_CALL = Object.freeze([
+  "created", "ready", "failed_retry_allowed", "failed_terminal", "suppressed", "no_send", "cancelled",
+]);
+
+/**
+ * The dispatch refused because an EARLIER attempt of the same action exists that
+ * may have reached the carrier. This request called nobody, but "not sent" would
+ * be a claim nobody can make.
+ */
+function earlierCallMayHaveStarted({ stage, reason, state, delivery_possibility } = {}) {
+  if (stage === "transport_authority") {
+    return delivery_possibility !== "definitely_not_sent" || !STATES_WITHOUT_A_CARRIER_CALL.includes(clean(state));
+  }
+  return (
+    stage === "attempt_allocation" &&
+    ["ambiguous_outcome_absorbing", "state_forbids_attempt", "attempt_already_in_flight"].includes(reason)
+  );
+}
 
 /**
  * Close a row our own dispatch check refused. Left `processing`, lease recovery
@@ -2877,6 +2911,9 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
 
   if (!operator_action.ok) {
     logger.warn("inbox_send_now.operator_action_not_durable", { reason: operator_action.reason });
+    await closeRefusedRow(normalized_row, {
+      supabase, lock_token: manual_lock_token, stage: "identity", reason: operator_action.reason, now,
+    });
     return {
       ok: false,
       sent: false,
@@ -2962,11 +2999,23 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
       logger.warn("inbox_send_now.canonical_dispatch_refused", {
         queue_row_id, stage: dispatch.stage, reason: dispatch.reason,
       });
-      if (["runtime_authority", "content"].includes(dispatch.stage)) {
-        await closeRefusedRow(normalized_row, {
-          supabase, lock_token: manual_lock_token, stage: dispatch.stage, reason: dispatch.reason, now,
-        });
+      // Not ours to close: that attempt may have texted the seller. The action's ledger refuses another.
+      if (earlierCallMayHaveStarted(dispatch)) {
+        return {
+          ...OUTCOME_UNKNOWN_ANSWER,
+          sent: false,
+          queue_created: Boolean(queue_row_id),
+          queue_row_id,
+          provider_attempted: false,
+          provider_message_id: null,
+          operator_action_id,
+          logical_communication_id: dispatch.logical_communication_id || null,
+          send_authority: send_authority.authority || "canonical_runtime",
+        };
       }
+      await closeRefusedRow(normalized_row, {
+        supabase, lock_token: manual_lock_token, stage: dispatch.stage, reason: dispatch.reason, now,
+      });
       return {
         ok: false,
         sent: false,
@@ -2981,18 +3030,19 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
         send_authority: send_authority.authority || "canonical_runtime",
       };
     }
-    // Anything the seam cannot prove unsent may have reached the seller.
-    // A filter block TextGrid names itself never went out.
+    // Anything the seam cannot prove unsent may have reached the seller, unless
+    // TextGrid itself refused it. A filter block it names never went out either.
     outcome_unknown =
       !send_result?.ok &&
+      !carrierRefused(send_result || provider_error) &&
       send_result?.failure_class !== "content_filter_blocked" &&
       dispatch.delivery_possibility !== "definitely_not_sent";
     local_refusal =
       dispatch.reason === "local_refusal_before_request" || provider_error?.local_refusal === true;
   } catch (error) {
     // The seam itself failed. If the carrier was already called, its answer
-    // stands when it accepted the text, and is unknown otherwise.
-    outcome_unknown = provider_called && !send_result?.ok;
+    // stands when it accepted or refused the text, and is unknown otherwise.
+    outcome_unknown = provider_called && !send_result?.ok && !carrierRefused(send_result || provider_error);
     provider_error = provider_error || error;
   }
 
@@ -3153,12 +3203,20 @@ export async function executeManualInboxSendNow(raw_input = {}, deps = {}) {
     // Failure path
     try {
       let failure_error = provider_error || new Error("provider_dispatch_failed");
-      if (
-        outcome_unknown &&
-        !AMBIGUOUS_FAILURE_CLASSES.includes(classifyTextGridProviderError(failure_error).failure_class)
-      ) {
+      const reads_as_unknown = AMBIGUOUS_FAILURE_CLASSES.includes(
+        classifyTextGridProviderError(failure_error).failure_class
+      );
+      if (outcome_unknown && !reads_as_unknown) {
         // Durable: isAmbiguousSendRow must recognise this row from now on.
         failure_error = Object.assign(new Error(failure_error.message), { no_sid_ambiguous_send: true });
+      } else if (!outcome_unknown && reads_as_unknown) {
+        // A refusal with an unreadable body (a 403 page): the row must not read as unknown.
+        failure_error = Object.assign(new Error(failure_error.message), {
+          status: failure_error.status,
+          provider_http_status: failure_error.status,
+          no_sid_ambiguous_send: false,
+          seam_delivery_possibility: "definitely_not_sent",
+        });
       }
 
       // a. Update send_queue row to 'failed'

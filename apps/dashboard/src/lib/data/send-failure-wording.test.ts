@@ -40,7 +40,7 @@ describe('what happened to this text, in plain words', () => {
 
   it('the sentences for a text nobody confirmed blame no one and never say it was not sent', () => {
     for (const [reason, detail] of [
-      ['send_outcome_unknown', 'TextGrid did not confirm this text. It may have reached the seller.'],
+      ['send_outcome_unknown', 'TextGrid did not confirm this text. It may have reached the seller. Check before sending again.'],
       ['queue_item_claim_conflict', 'This text is already being handled by another send. LeadCommand did not send it a second time.'],
     ]) {
       expect(describeSendFailure({ reason, detail })).toBe(detail)
