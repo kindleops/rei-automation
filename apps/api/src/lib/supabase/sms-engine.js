@@ -173,20 +173,44 @@ async function persistProviderBlacklistSuppression(row = {}, error = {}, options
 
   if (!to_phone) return { ok: false, reason: "missing_to_phone_number" };
 
+  // The 21610 gate finds these rows by the code in their reason.
+  const provider_message = clean(classified.provider_message);
+  const suppression_reason = provider_message.includes("21610")
+    ? provider_message
+    : ["provider_blacklist_21610", provider_message].filter(Boolean).join(": ");
+  const rowFor = (sender_phone_e164) => ({
+    phone_e164: to_phone,
+    sender_phone_e164,
+    phone_number: to_phone,
+    suppression_type: "provider_blacklist_pair",
+    suppression_reason,
+    is_active: true,
+    suppressed_at: now,
+    source: "textgrid_21610",
+  });
+  // supabase-js reports a refused write in `error`; it does not throw.
+  const write = async (sender_phone_e164) => {
+    const result = await supabase_client
+      .from("sms_suppression_list")
+      .upsert(rowFor(sender_phone_e164), { onConflict: "phone_e164,sender_phone_e164", ignoreDuplicates: false });
+    if (result?.error) throw result.error;
+  };
+
   try {
-    await supabase_client.from("sms_suppression_list").upsert(
-      {
-        phone_e164: to_phone,
-        sender_phone_e164: from_phone || null,
-        phone_number: to_phone,
-        suppression_type: "provider_blacklist_pair",
-        suppression_reason: classified.provider_message || "provider_blacklist_21610",
-        is_active: true,
-        suppressed_at: now,
-        source: "textgrid_21610",
-      },
-      { onConflict: "phone_e164,sender_phone_e164", ignoreDuplicates: false }
-    );
+    if (from_phone) await write(from_phone);
+    // The person opted out, not one of our numbers: the recipient-wide row
+    // (no sender) keeps every other sender from texting them. An active one,
+    // such as the seller's own recorded stop, already does that and keeps its
+    // own reason and source.
+    const existing = await supabase_client
+      .from("sms_suppression_list")
+      .select("id")
+      .eq("phone_e164", to_phone)
+      .is("sender_phone_e164", null)
+      .eq("is_active", true)
+      .limit(1);
+    if (existing?.error) throw existing.error;
+    if (!(Array.isArray(existing?.data) && existing.data.length)) await write(null);
   } catch (suppression_error) {
     warn("provider_blacklist_suppression_persist_failed", {
       queue_row_id: row?.id || null,
@@ -3113,7 +3137,8 @@ export async function finalizeSendQueueFailure(row, lock_token, error, options =
       to_phone_number: normalized.to_phone_number || null,
     });
     if (classified.provider_code === "21610") {
-      await persistProviderBlacklistSuppression(normalized, error, options);
+      const suppression = await persistProviderBlacklistSuppression(normalized, error, options);
+      payload.metadata.carrier_opt_out_recorded = suppression.ok === true;
     }
   }
 
