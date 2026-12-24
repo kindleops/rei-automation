@@ -423,3 +423,43 @@ test("a seller reply that arrives while 50 slow follow-ups are being sent goes o
   assert.ok(reply.at - arrived <= 3 * MINUTE, `${(reply.at - arrived) / 1000} s; the whole batch takes 1,000 s`);
   assertEachRowSentOnce(world);
 });
+
+// ── The second cause, found live 2026-12-24: 132 follow-ups stored with "Pacific" / "Central" as their zone ──
+
+test("one overdue row with a zone label, or an unreadable zone, never stops the other texts", async () => {
+  const at = "2026-12-24T06:33:00.000Z"; // 22:33 in Los Angeles, later everywhere else: every row is outside its local window
+  clock.stop();
+  clock = startClock(at);
+  const zones = ["Pacific", "Central", "Eastern", "Mountain", "Not/AZone", "nonsense"];
+  const rows = zones.map((timezone, i) => queueRow(`label-${i}`, { now: at, overdue_minutes: 200, timezone }));
+  const world = makeWorld({ tables: { send_queue: rows }, latency_ms: 10 });
+  const run = { result: null };
+  runSendQueue({ limit: 50, now: at }, deps(world)).then((r) => { run.result = r; }, (e) => { run.result = { threw: e }; });
+  await clock.run(MINUTE);
+  assert.equal(run.result?.threw, undefined, run.result?.threw?.stack);
+  assert.equal(run.result.ok, true);
+  for (const [i] of zones.entries()) assert.ok(world.row(`label-${i}`).metadata.resume_drain, `${zones[i]} was planned`);
+  // 08:00 to 21:00 on the row's own clock, not Chicago's.
+  const hour = (iso, timeZone) => Number(new Intl.DateTimeFormat("en-US", { timeZone, hour: "2-digit", hour12: false }).format(new Date(iso))) % 24;
+  const iana = { Pacific: "America/Los_Angeles", Central: "America/Chicago", Eastern: "America/New_York", Mountain: "America/Denver" };
+  for (const [label, zone] of Object.entries(iana)) {
+    const due = world.row(`label-${zones.indexOf(label)}`).scheduled_for_utc;
+    assert.ok(hour(due, zone) >= 8 && hour(due, zone) <= 9, `${label}: planned for ${due}`);
+  }
+});
+
+test("a run that throws records why, gives the lock back and still throws", async () => {
+  const world = makeWorld({ tables: { send_queue: [queueRow("r-1", { now: NOW })] }, latency_ms: 10 });
+  const run = { error: null };
+  runSendQueue({ limit: 50, now: NOW }, deps(world, { applyResumeDrain: async () => { throw new RangeError("Invalid time zone specified: Pacific 13145550101"); } }))
+    .then(() => {}, (error) => { run.error = error; });
+  await clock.run(MINUTE);
+  assert.match(run.error?.message || "", /Invalid time zone/);
+  const crash = world.errors?.find((entry) => entry.event === "queue_runner.crashed");
+  assert.equal(crash?.detail.phase, "resume_drain");
+  assert.equal(crash?.detail.error, "Invalid time zone specified: Pacific #");
+  const next = { result: null };
+  runSendQueue({ limit: 50, now: new Date(Date.now()).toISOString() }, deps(world)).then((r) => { next.result = r; });
+  await clock.run(MINUTE);
+  assert.equal(next.result?.sent_count, 1, "the lock was free for the next run");
+});

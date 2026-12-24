@@ -272,6 +272,7 @@ export async function runSendQueue(
     return true;
   };
   let run_outcome = "stopped_early";
+  let run_detail = {};
   const lockLost = (partial = {}) => {
     run_outcome = "lock_lost";
     log_error("queue_runner.global_lock_lost", { processing_run_id, phase: progress.current(), reason: lock_guard.lostReason() });
@@ -710,10 +711,16 @@ export async function runSendQueue(
     skipped_missing_body_count: candidates.skipped_missing_body_count,
     queue_execution_mode: execution_mode,
   };
+  } catch (run_error) {
+    // A run that throws must say so where it is looked for: "stopped_early" with no reason hid the cause of an outage.
+    run_outcome = "crashed";
+    run_detail = { error: String(run_error?.message || run_error || "unknown_error").replace(/\d{7,}/g, "#").slice(0, 200) };
+    log_error("queue_runner.crashed", { processing_run_id, phase: progress.current(), ...run_detail });
+    throw run_error;
   } finally {
     const released = await releaseGlobalExecutionLock(supabase, lock.token);
     if (!released && !lock_guard.lostReason()) log_warn("queue_runner.global_lock_release_failed", { processing_run_id });
-    await progress.finish(run_outcome);
+    await progress.finish(run_outcome, run_detail);
     // The lock is free and the texts are out: only now the work that prepares later sends.
     if (!dry_run && !lock_guard.lostReason()) {
       const follow_on = await runQueueFollowOnWork({ supabase, run_id: processing_run_id, holdReviews: hold_reviews, deps });

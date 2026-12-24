@@ -29,6 +29,7 @@ import {
   evaluateInSessionReply,
   DEFAULT_CONVERSATIONAL_REPLY_WINDOW_MINUTES,
 } from "@/lib/domain/queue/conversational-reply-window.js";
+import { storedTimezoneToIana } from "@/lib/domain/queue/recipient-timezone.js";
 
 export const RESUME_DRAIN_POLICY_VERSION = "resume_drain.v1.2026-10-08";
 export const RESUME_DEFAULTS = Object.freeze({
@@ -96,7 +97,10 @@ export function planResumeDrain(rows = [], { now = Date.now(), config = RESUME_D
     const overdue_min = Number.isFinite(due) ? (now - due) / 60000 : Infinity;
     const kind = rowKind(row);
     const thread = clean(row.thread_key || row.to_phone_number);
-    const tz = clean(row.timezone) || "America/Chicago";
+    // Incident 2026-12-23: rows stored "Pacific" / "Central" as their zone, Intl throws on those, and the throw
+    // stopped every send in every run. A label is mapped; a zone nobody can read plans on Chicago time, like a
+    // missing one. This only plans: the send-time check resolves the recipient's zone itself and holds if it cannot.
+    const tz = storedTimezoneToIana(row.timezone) || "America/Chicago";
     let decision;
     if (overdue_min <= 0) decision = { action: "send", reason: "not_overdue" };
     else if (kind === "reply" && overdue_min > c.REPLY_STALE_MIN) decision = { action: "reevaluate", reason: "stale_reply" };
