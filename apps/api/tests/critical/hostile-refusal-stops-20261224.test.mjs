@@ -136,3 +136,8 @@ test('"do not press me" followed by a reason to wait is not a refusal of contact
   for (const t of ['no me insistan, lo voy a pensar', 'No insista, déjeme pensarlo']) assert.equal(isStopRequest(t), false, t)
   for (const t of ['Ya no insista, no vendo', 'no insistan más', 'No me insista']) assert.equal(isStopRequest(t), true, t)
 })
+
+test('phone spelling of the same refusal is the same refusal (the production message of 2026-12-24)', () => {
+  for (const s of ['Que chingas le importa dega de estar chingado la la madre', 'deja de estar chingado', 'dega de molestar', 'degen de moleztar', 'dege de estar jodiedo', 'Degen de estar mandado mensajes']) assert.equal(isStopRequest(s), true, s)
+  for (const s of ['Mi vecino está bien chingado', 'La casa está fregada', 'Ya no está molestado con ustedes', 'Que tr inporta es muy temprano pa esta mierda', 'Degamos el trato en 90 mil']) assert.equal(isStopRequest(s), false, s)
+})

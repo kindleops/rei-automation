@@ -291,10 +291,22 @@ const ES_OTHER_SUBJECT = /\b(?:cuando|hasta\s+que|para\s+que|ojala|a\s+ver\s+si|
 const ES_DEAL_TALK = /\d|\b(?:mil|millon\w*|precio|oferta\w*|dinero|poc[oa]|poquito|barat\w*|caro|vale|pag(?:a|an|o|ar|ue|uen)|dolares|pesos|trato)\b/;
 /** What a dismissal may be said with inside its own clause and still be only that. */
 const ES_LEAVE_TAIL = /^(?:(?:ya|por\s+favor|porfa|de\s+una\s+vez|mejor|a\s+la\s+(?:verga|chingada|mierda|goma)|al\s+(?:carajo|diablo)|pues|cabron\w*|pendej\w*|pinche\w*|put[oa]s?|idiotas?|estafador\w*|ratas?|rater[oa]s?|y\s+no\s+(?:me\s+)?\w+)(?:\s+|$))*$/;
-const ES_VOCATIVE_TAIL = /^(?:(?:mas|ya|nunca|jamas|por\s+favor|porfa|de\s+una\s+vez|cabron\w*|pendej\w*|pinches?|put[oa]s?|gente|idiotas?|estafador\w*|ratas?|rater[oa]s?|la\s+madre|la\s+paciencia|a\s+la\s+gente|gracias|con\s+(?:sus|tus|estos|esos)\s+(?:mensajes|textos|mensajitos|llamadas|chingaderas|mamadas|pendejadas))(?:\s+|$))*$/;
+const ES_VOCATIVE_TAIL = /^(?:(?:mas|ya|nunca|jamas|por\s+favor|porfa|de\s+una\s+vez|cabron\w*|pendej\w*|pinches?|put[oa]s?|gente|idiotas?|estafador\w*|ratas?|rater[oa]s?|(?:la\s+)+madre|la\s+paciencia|a\s+la\s+gente|gracias|con\s+(?:sus|tus|estos|esos)\s+(?:mensajes|textos|mensajitos|llamadas|chingaderas|mamadas|pendejadas))(?:\s+|$))*$/;
 const clauseBefore = (view, idx) => { const b = view.slice(0, idx); return b.slice(Math.max(...[',', '.', ';', '!', '?', '\n', '¿', '¡'].map((c) => b.lastIndexOf(c))) + 1); };
 
-function esHostileMatch(view) {
+/**
+ * How these are really typed on a phone: g for j ("dega de"), z / x for s ("moleztar"), a gerund without its n ("deja de
+ * estar chingado": the seller of 2026-12-24 wrote "dega de estar chingado"). Only inside this class's own words, and the
+ * gerund only after "de estar / de andar", so nothing else changes meaning.
+ */
+const esPhoneSpelling = (view) => view
+  .replace(/\bdeg(?=(?:a|e|en|as|es|ate|ame|ense|enme)\s+(?:ya\s+)?(?:de|en)\b)/g, 'dej')
+  .replace(/\bmole[zx]t(?=[a-z])/g, 'molest')
+  .replace(/\b(de\s+(?:estar|andar)(?:me|nos)?\s+(?:ching|molest|freg|hostig|fastidi|acos|mand|llam)a)do\b/g, '$1ndo')
+  .replace(/\b(de\s+(?:estar|andar)(?:me|nos)?\s+(?:escrib|jod|insist)i)[ae]?do\b/g, '$1endo');
+
+function esHostileMatch(typed) {
+  const view = esPhoneSpelling(typed);
   for (const { re, kind } of ES_HOSTILE_RULES) {
     for (const m of view.matchAll(re)) {
       const said = m[0]; const end = (m.index ?? 0) + said.length;
@@ -306,7 +318,7 @@ function esHostileMatch(view) {
         // a call refusal that asks for a text instead is a channel preference, exactly as in the polite form
         // ("no me siga llamando, escríbame"); "no me ande llamando señora" is about a name
         if (ES_CALLISH.test(said) && !ES_TEXTISH.test(said) && (esTextOk(view) || ES_NAMING.test(r))) continue;
-        r = r.replace(/^(?:a\s+(?:la\s+gente|las\s+personas|uno)|la\s+(?:madre|paciencia))\b/, '').trim();
+        r = r.replace(/^(?:a\s+(?:la\s+gente|las\s+personas|uno)|(?:la\s+)+(?:madre|paciencia))\b/, '').trim();
         if (!ES_ABSOLUTE.test(r) && ES_CARVE.test(r.replace(ES_FILLERS, '').trim())) continue;
         // "no estés jodiendo, dame 80 mil" is haggling
         if (/^no\s+(?:sig|est|and)\w+\s+(?:chingando|jodiendo|fregando)$/.test(said) && ES_DEAL_TALK.test(view)) continue;
