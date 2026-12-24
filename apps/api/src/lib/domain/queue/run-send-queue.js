@@ -145,6 +145,9 @@ async function buildSupabaseCandidateSummary(limit = 50, now = nowIso(), deps = 
     preclaim_paused_max_retries_count: loaded.preclaim_paused_max_retries_count || 0,
     skipped_invalid_phone_count: loaded.skipped_invalid_phone_count || 0,
     skipped_missing_body_count: loaded.skipped_missing_body_count || 0,
+    preclaim_check_failed_count: loaded.preclaim_check_failed_count || 0,
+    preclaim_checked_count: loaded.preclaim_checked_count || 0,
+    preclaim_check_error: loaded.preclaim_check_error || null,
     eligible_claim_count: loaded.eligible_claim_count || 0,
     skipped,
   };
@@ -491,7 +494,7 @@ export async function runSendQueue(
   // this tick if the overdue rows cannot be read, and an overdue row the drain
   // did not clear (not read, not reached, not written) is not sent this tick.
   const drain_test_fake = !deps.applyResumeDrain && process.env.NODE_ENV === "test" && supabase !== defaultSupabase;
-  let drain_undecided_rows = 0;
+  let drain_undecided = { rows: 0, all: false, error: null };
   let drain_cleared_ids = null; // null = no drain ran, or an injected one that cleared everything
   if (!(await enterPhase("resume_drain"))) return lockLost();
   if (!dry_run && supabase && !drain_test_fake) {
@@ -508,7 +511,8 @@ export async function runSendQueue(
       };
     }
     if (Array.isArray(drain.cleared_ids)) drain_cleared_ids = new Set(drain.cleared_ids.map(String));
-    drain_undecided_rows = drain.undecided_rows || 0;
+    const undecided_rows = drain.undecided_rows || 0;
+    drain_undecided = { rows: undecided_rows, all: undecided_rows > 0 && undecided_rows === drain.scanned, error: drain.undecided_error || null };
   }
 
   // 2. Fetch candidates (no global lock skip)
@@ -519,6 +523,15 @@ export async function runSendQueue(
     return null;
   };
   const candidates = await buildQueueCandidates(limit, now, { ...deps, dry_run, supabaseClient: supabase, holdBackRow });
+  // Checks that throw for some rows cost only those rows. When they throw and not one due row passes, the
+  // checks are broken, not the rows: that run fails, so it is never recorded as a healthy one. (Rows that are
+  // not due yet, held back or paused prove nothing.) A single bad row with nothing else due fails it too:
+  // nothing could be sent, and somebody has to look at that row. When only the drain threw and it did plan
+  // other rows, the run stands and the stall check raises the alert from the recorded counts.
+  const unchecked_rows = drain_undecided.rows + candidates.preclaim_check_failed_count;
+  if (candidates.preclaim_checked_count === 0 && (candidates.preclaim_check_failed_count > 0 || drain_undecided.all)) {
+    throw new Error(`no_due_row_could_be_checked (${unchecked_rows}): ${candidates.preclaim_check_error?.message || drain_undecided.error || "unknown_error"}`);
+  }
   const candidateRows = normalizeRows(candidates.rows);
 
   // 2b. Campaign-gated dispatch. Rows belonging to a campaign only send while
@@ -650,8 +663,7 @@ export async function runSendQueue(
 
   run_outcome = "completed";
   // Rows left out because checking them threw: the run went on without them, and says so where it is looked for.
-  const unchecked_rows = drain_undecided_rows + (candidates.preclaim_check_failed_count || 0);
-  if (unchecked_rows) run_detail = { unchecked_rows };
+  if (unchecked_rows) run_detail = { unchecked_rows, checked_rows: candidates.preclaim_checked_count };
   log_info("queue_run_completed", {
       processing_run_id,
       claimed_count: rows.length,

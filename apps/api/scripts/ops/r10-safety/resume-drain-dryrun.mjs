@@ -14,13 +14,15 @@ const { rows } = await db.query(
 );
 const prepared = rows.map((r) => ({ ...r, timezone: r.timezone || r.metadata?.recipient_timezone || r.metadata?.timezone || "America/Chicago" }));
 const decisions = planResumeDrain(prepared, { now: Date.parse(now) });
+let undecided = 0;
 const by_action = {}, by_kind = {}, per_hour = {};
 for (const d of decisions) {
+  if (!d) { undecided += 1; continue; } // planning this row threw: the live drain leaves it unsent
   by_action[d.action] = (by_action[d.action] || 0) + 1;
   by_kind[`${d.kind}:${d.action}`] = (by_kind[`${d.kind}:${d.action}`] || 0) + 1;
   if (d.scheduled_for_utc) { const h = d.scheduled_for_utc.slice(0, 13) + ":00Z"; per_hour[h] = (per_hour[h] || 0) + 1; }
 }
-const summary = { now, overdue_rows: rows.length, by_action, by_kind, replanned_per_hour: per_hour };
+const summary = { now, overdue_rows: rows.length, undecided, by_action, by_kind, replanned_per_hour: per_hour };
 writeOut(OUT, "resume-drain-dryrun.json", JSON.stringify(summary, null, 1));
 console.log(JSON.stringify(summary, null, 1));
 await db.end?.();

@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import { runSendQueue } from "@/lib/domain/queue/run-send-queue.js";
 import { applyResumeDrain } from "@/lib/domain/queue/apply-resume-drain.js";
 import { planResumeDrain } from "@/lib/domain/queue/resume-drain-policy.js";
-import { loadRunnableSendQueueRows } from "@/lib/supabase/sms-engine.js";
+import { evaluateContactWindow, loadRunnableSendQueueRows } from "@/lib/supabase/sms-engine.js";
 import { __resetRunLockTestDeps } from "@/lib/domain/runs/run-locks.js";
 import { makeLiveQueueSystemValue } from "../helpers/queue-run-test-harness.js";
 import { makeWorld, queueRow, sleep, startClock } from "../helpers/queue-incident-world.mjs";
@@ -468,27 +468,65 @@ test("a run that throws records why, gives the lock back and still throws", asyn
   assert.equal(next.result?.sent_count, 1, "the lock was free for the next run");
 });
 
-test("a row the drain cannot plan is left out and counted; the other texts go out in the same run", async () => {
-  const world = makeWorld({ tables: { send_queue: [queueRow("bad", { now: NOW }), queueRow("r-1", { now: NOW }), queueRow("r-2", { now: NOW })] }, latency_ms: 10 });
-  const drain = (args) => applyResumeDrain({ ...args, plan: (rows, options) => planResumeDrain(rows.map((row) => (row.id === "bad" ? { ...row, get type() { throw new Error("unplannable"); } } : row)), options) });
+// Planning, or the loader's check, throws for the rows `bad` names.
+const drainFailing = (bad) => (args) => applyResumeDrain({ ...args, plan: (rows, options) => planResumeDrain(rows.map((row) => (bad(row) ? { ...row, get type() { throw new Error("unplannable"); } } : row)), options) });
+const loaderFailing = (bad) => (limit, d) => loadRunnableSendQueueRows(limit, { ...d, evaluateContactWindow: (row, ...rest) => { if (bad(row)) throw new Error("uncheckable"); return evaluateContactWindow(row, ...rest); } });
+const lastOutcome = (world) => JSON.parse(world.value("queue_runner_last_outcome"));
+const isBad = (row) => String(row.id).startsWith("bad");
+const FAULTS = {
+  drain: (bad) => ({ applyResumeDrain: drainFailing(bad) }),
+  loader: (bad) => ({ loadRunnableSendQueueRows: loaderFailing(bad) }),
+};
+async function oneRun(rows, overrides) {
+  const world = makeWorld({ tables: { send_queue: rows }, latency_ms: 10 });
   const runs = [];
-  startRun(world, runs, { applyResumeDrain: drain });
+  startRun(world, runs, overrides);
   await clock.run(MINUTE);
-  assert.equal(runs[0].result.threw, undefined, runs[0].result.threw?.stack);
-  assert.deepEqual(world.provider.map((send) => send.id).sort(), ["r-1", "r-2"]);
-  assert.equal(world.row("bad").queue_status, "queued", "untouched, and checked again next run");
-  const outcome = JSON.parse(world.value("queue_runner_last_outcome"));
-  assert.deepEqual([outcome.outcome, outcome.unchecked_rows], ["completed", 1]);
+  return { world, result: runs[0].result, sent: world.provider.map((send) => send.id).sort() };
+}
+
+for (const [where, fault] of Object.entries(FAULTS)) {
+  test(`${where}: a row whose check throws is left out and counted; the other texts go out in the same run`, async () => {
+    const { world, result, sent } = await oneRun([queueRow("bad", { now: NOW }), queueRow("r-1", { now: NOW }), queueRow("r-2", { now: NOW })], fault(isBad));
+    assert.equal(result.threw, undefined, result.threw?.stack);
+    assert.deepEqual(sent, ["r-1", "r-2"]);
+    assert.equal(world.row("bad").queue_status, "queued", "still waiting, and checked again next run");
+    assert.deepEqual([lastOutcome(world).outcome, lastOutcome(world).unchecked_rows, lastOutcome(world).checked_rows], ["completed", 1, 2]);
+  });
+
+  test(`${where}: when the check throws for every due row the run fails, whatever else is in the queue`, async () => {
+    const due = [queueRow("bad-1", { now: NOW }), queueRow("bad-2", { now: NOW }), queueRow("bad-3", { now: NOW })];
+    const not_due = [
+      queueRow("future", { now: NOW, overdue_minutes: -600 }),
+      { ...queueRow("retry", { now: NOW, overdue_minutes: 0 }), next_retry_at: "2026-12-23T23:00:00.000Z" },
+      { ...queueRow("blank", { now: NOW, overdue_minutes: 0 }), message_body: "", message_text: "" },
+    ];
+    // The drain plans every overdue row, so there only the future row is outside its reach.
+    for (const rows of [due, [...due, ...(where === "drain" ? not_due.slice(0, 1) : not_due)], due.slice(0, 1)]) {
+      const { world, result, sent } = await oneRun(rows.map((row) => structuredClone(row)), fault(isBad));
+      assert.match(result.threw?.message || "", /no_due_row_could_be_checked .*(unplannable|uncheckable)/);
+      assert.deepEqual(sent, []);
+      assert.equal(lastOutcome(world).outcome, "crashed");
+      assert.equal(world.value("queue_processor_heartbeat_at"), null, "not recorded as a healthy run, so the stall alarm sees it");
+      assert.equal(world.lock, null);
+    }
+  });
+}
+
+test("drain: when it plans only rows that cannot be sent, the run completes and records that nothing sendable was checked", async () => {
+  const { world, sent } = await oneRun([queueRow("bad-1", { now: NOW }), queueRow("bad-2", { now: NOW }), { ...queueRow("retry", { now: NOW }), next_retry_at: "2026-12-23T23:00:00.000Z" }], FAULTS.drain(isBad));
+  assert.deepEqual(sent, []);
+  assert.deepEqual([lastOutcome(world).outcome, lastOutcome(world).unchecked_rows, lastOutcome(world).checked_rows], ["completed", 2, 0]);
 });
 
-test("a row the loader cannot check is left out; when no row at all can be checked the load throws", async () => {
-  const world = makeWorld({ tables: { send_queue: [queueRow("bad", { now: NOW }), queueRow("r-1", { now: NOW }), queueRow("r-2", { now: NOW })] } });
-  const load = (holdBackRow) => loadRunnableSendQueueRows(50, { supabase: world.supabase, supabaseClient: world.supabase, now: NOW, dry_run: true, warn: () => {}, getSystemValue: makeLiveQueueSystemValue(), holdBackRow });
-  const settle = async (promise) => { let out; promise.then((value) => { out = { value }; }, (error) => { out = { error }; }); await clock.run(MINUTE); return out; };
-  const { value, error } = await settle(load((row) => { if (row.id === "bad") throw new Error("uncheckable"); return null; }));
-  assert.equal(error, undefined, error?.stack);
-  assert.deepEqual(value.rows.map((row) => row.id).sort(), ["r-1", "r-2"]);
-  assert.equal(value.preclaim_check_failed_count, 1);
-  assert.ok(value.skipped.some((entry) => entry.id === "bad" && entry.reason === "preclaim_check_failed"));
-  assert.match((await settle(load(() => { throw new Error("all broken"); }))).error?.message || "", /all broken/);
+test("a queue with nothing due is a healthy run", async () => {
+  const { world, result } = await oneRun([queueRow("future", { now: NOW, overdue_minutes: -600 })]);
+  assert.equal(result.threw, undefined);
+  assert.equal(lastOutcome(world).outcome, "completed");
+});
+
+test("a later text in the thread of a row that cannot be planned still goes out", async () => {
+  const same = { thread_key: "+13125550177", to_phone_number: "+13125550177" };
+  const { sent } = await oneRun([{ ...queueRow("bad", { now: NOW, overdue_minutes: 9 }), ...same }, { ...queueRow("r-1", { now: NOW, overdue_minutes: 3 }), ...same }], FAULTS.drain(isBad));
+  assert.deepEqual(sent, ["r-1"]);
 });

@@ -1192,6 +1192,7 @@ export async function loadRunnableSendQueueRows(limit = 50, deps = {}) {
   let preclaim_held_back_count = 0;
   let preclaim_check_failed_count = 0;
   let last_check_error = null;
+  let preclaim_checked_count = 0; // rows that got the full check, window verdict included
   let preclaim_outside_window_excluded_count = 0;
   let preclaim_retry_pending_excluded_count = 0;
   let preclaim_paused_name_missing_count = 0;
@@ -1296,6 +1297,7 @@ export async function loadRunnableSendQueueRows(limit = 50, deps = {}) {
         propertyGeography: property_geography.get(clean(decision.row?.property_id)) || null,
         mailingGeography: mailing_geography.get(clean(decision.row?.property_id)) || deps.mailingGeography || null,
       });
+      preclaim_checked_count += 1;
       const contact_window = dispatch_window.contact_window;
       const manual_inbox_send = isManualInboxSend(decision.row);
       // A reply to a seller who just texted us (IN SESSION: inbound-linked,
@@ -1356,8 +1358,6 @@ export async function loadRunnableSendQueueRows(limit = 50, deps = {}) {
       log_warn("queue.preclaim_check_failed", { queue_row_id: row?.id || null, message: clean(row_error?.message).slice(0, 200) || "unknown_error" });
     }
   }
-  // Not one row could be checked: that is a broken run, not a bad row, and it must say so.
-  if (preclaim_check_failed_count > 0 && preclaim_check_failed_count === preclaim_scanned_count) throw last_check_error;
 
   return {
     rows: runnable.slice(0, requested_limit),
@@ -1372,6 +1372,8 @@ export async function loadRunnableSendQueueRows(limit = 50, deps = {}) {
     preclaim_scanned_count,
     preclaim_held_back_count,
     preclaim_check_failed_count,
+    preclaim_checked_count,
+    preclaim_check_error: last_check_error,
     skipped_invalid_phone_count,
     skipped_missing_body_count,
     eligible_claim_count: Math.min(runnable.length, requested_limit),

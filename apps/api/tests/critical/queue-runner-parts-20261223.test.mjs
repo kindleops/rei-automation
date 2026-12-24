@@ -128,12 +128,13 @@ test("drain: a fresh seller reply behind a backlog too large to read is read any
 
 // ── stall alarm ──
 
-function stallCheck({ completed_minutes_ago, over = {}, evolved = false, record = null } = {}) {
+function stallCheck({ completed_minutes_ago, over = {}, evolved = false, record = null, last_outcome = null } = {}) {
   const at = (minutes) => new Date(Date.parse(NOW) - minutes * 60_000).toISOString();
   const world = makeWorld({ tables: { system_control: [
     ...(completed_minutes_ago === undefined ? [] : [{ key: "queue_processor_heartbeat_at", value: at(completed_minutes_ago), updated_at: at(completed_minutes_ago) }]),
     { key: "queue_execution_mode", value: "normal", updated_at: at(9999) },
     { key: "queue_runner_phase", value: "lifecycle_reconcile", updated_at: at(1) },
+    ...(last_outcome === null ? [] : [{ key: "queue_runner_last_outcome", value: last_outcome, updated_at: at(1) }]),
   ] } });
   const calls = { recorded: [], resolved: [], discord: [] };
   return { world, calls, run: () => finish(checkQueueRunnerStall({
@@ -172,6 +173,28 @@ test("stall alarm: quiet and resolved while runs complete, quiet when sending is
 
   const broken = stallCheck({ completed_minutes_ago: 25, record: async () => { throw new Error("alert store down"); } });
   assert.equal((await broken.run()).ok, false);
+});
+
+test("unchecked texts: a completed run that left texts out raises its own alert, critical when they outnumber the checked ones, and resolves after a clean run", async () => {
+  const outcome = (over) => JSON.stringify({ run_id: "run-1", outcome: "completed", at: NOW, ...over });
+  const unchecked = (list) => list.filter((alert) => alert.code === "queue_rows_unchecked");
+  for (const [counts, severity] of [[{ unchecked_rows: 1, checked_rows: 40 }, "warning"], [{ unchecked_rows: 30, checked_rows: 1 }, "critical"], [{ unchecked_rows: 2, checked_rows: 0 }, "critical"]]) {
+    const { calls, run } = stallCheck({ completed_minutes_ago: 1, last_outcome: outcome(counts) });
+    assert.equal((await run()).stalled, false);
+    assert.equal(unchecked(calls.recorded).length, 1);
+    assert.equal(calls.recorded[0].severity, severity);
+    assert.match(calls.recorded[0].summary, new RegExp(`^${counts.unchecked_rows} due text`));
+    assert.equal(unchecked(calls.resolved).length, 0);
+  }
+  const clean_run = stallCheck({ completed_minutes_ago: 1, last_outcome: outcome({}) });
+  await clean_run.run();
+  assert.equal(clean_run.calls.recorded.length, 0);
+  assert.equal(unchecked(clean_run.calls.resolved).length, 1);
+  for (const last_outcome of ["not json", outcome({ outcome: "lock_lost" })]) {
+    const other = stallCheck({ completed_minutes_ago: 1, last_outcome });
+    assert.equal((await other.run()).ok, true);
+    assert.equal(unchecked([...other.calls.recorded, ...other.calls.resolved]).length, 0, "says nothing about texts");
+  }
 });
 
 test("stall alarm: the 5-minute reconcile route runs the check, also when reconcile itself is switched off", async () => {

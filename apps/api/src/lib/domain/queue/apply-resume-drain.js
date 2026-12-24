@@ -18,6 +18,8 @@
 // ONLY overdue rows the runner may send this tick: rows this pass read AND
 // decided to send, in a thread whose other decisions were all written. A row it
 // did not read, did not reach or could not write waits for the next tick.
+// A row whose planning throws is left undecided: it alone waits. Later rows of its
+// thread still go, so one broken row cannot hold back a reply to a seller.
 import { info, warn } from "@/lib/logging/logger.js";
 import { planResumeDrain, RESUME_DRAIN_POLICY_VERSION } from "@/lib/domain/queue/resume-drain-policy.js";
 import { loadConversationalReplyWindowMinutes } from "@/lib/domain/queue/conversational-reply-window.js";
@@ -167,6 +169,7 @@ export async function applyResumeDrain({
     fully_read,
     unfinished_threads: unfinished.length,
     undecided_rows: undecided.length,
+    ...(undecided.length ? { undecided_error: undecided[0].error } : {}),
   };
   if (failure) warn("queue.resume_drain_update_failed", { ...result, error: clean(failure.message) || "unknown_error" });
   info("queue.resume_drain_applied", { ...result, version: RESUME_DRAIN_POLICY_VERSION });

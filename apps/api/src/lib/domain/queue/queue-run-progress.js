@@ -75,10 +75,31 @@ export function createRunProgress({ run_id, supabase, write = setSystemValues, e
 export const RUNNER_STALL_MINUTES = 10;
 const STALL_SWITCH_KEYS = ["queue_execution_mode", "queue_processor_mode", "queue_emergency_stop_at", "queue_runner_enabled", "outbound_sms_enabled", "auto_reply_live_enabled"];
 
+/** A completed run that left rows out because checking them threw: those texts wait until somebody fixes it. */
+async function reportUncheckedRows(last_outcome, { record, resolve }) {
+  let run = null;
+  try { run = JSON.parse(last_outcome || "null"); } catch { return; }
+  if (run?.outcome !== "completed") return;
+  const alert_ref = { code: LAUNCH_CRITICAL_ALERT_CODES.QUEUE_ROWS_UNCHECKED, subsystem: "queue" };
+  const unchecked = Number(run.unchecked_rows) || 0;
+  if (!unchecked) {
+    await resolve({ ...alert_ref, resolution_message: "Every due text can be checked again." });
+    return;
+  }
+  const checked = Number(run.checked_rows) || 0;
+  await record({
+    ...alert_ref,
+    severity: unchecked > checked ? "critical" : "warning",
+    summary: `${unchecked} due text${unchecked === 1 ? "" : "s"} not sent: checking ${unchecked === 1 ? "it" : "them"} fails (${checked} other${checked === 1 ? "" : "s"} checked)`,
+    metadata: { unchecked_rows: unchecked, checked_rows: checked, last_run_id: run.run_id, last_run_at: run.at },
+  });
+}
+
 /**
  * Is the queue runner stalled? Called by the 5-minute reconcile cron. When sending is switched on but
  * no run has completed for RUNNER_STALL_MINUTES, raises one launch-critical alert (notification centre
  * and push; Discord once when it is new), and resolves it when runs complete again.
+ * While runs complete, it also reports texts those runs had to leave out (reportUncheckedRows).
  * Never throws, never pauses or changes sending.
  */
 export async function checkQueueRunnerStall(deps = {}) {
@@ -116,6 +137,7 @@ export async function checkQueueRunnerStall(deps = {}) {
     if (minutes < RUNNER_STALL_MINUTES) {
       if (ms(last_completed_at) === since) {
         await resolve({ ...alert_ref, resolution_message: "Queue runs are completing again." });
+        await reportUncheckedRows(value(RUNNER_PROGRESS_KEYS.LAST_OUTCOME), { record, resolve });
       }
       return { ok: true, stalled: false, minutes_since_completed: minutes };
     }
