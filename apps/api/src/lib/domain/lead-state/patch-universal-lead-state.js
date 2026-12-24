@@ -128,7 +128,12 @@ async function writeAuditEvents(supabase, {
     if (!(field in patch)) continue;
     const previousValue = previous?.[field] ?? null;
     const newValue = patch[field];
-    if (String(previousValue ?? '') === String(newValue ?? '')) continue;
+    // A person confirming the status software already set is a decision of theirs:
+    // it is recorded even though the value is the same (the final dispatch gate
+    // reads the person's last status here, and software re-stamps status_source).
+    const confirms = field === 'operational_status'
+      && (meta.change_source || STATE_SOURCE_CODES.MANUAL) === STATE_SOURCE_CODES.MANUAL;
+    if (!confirms && String(previousValue ?? '') === String(newValue ?? '')) continue;
     events.push({
       thread_key: threadKey,
       property_id: propertyId || previous?.property_id || null,
@@ -145,7 +150,9 @@ async function writeAuditEvents(supabase, {
     });
   }
   if (!events.length) return [];
-  const { data, error } = await supabase.from(AUDIT_TABLE).insert(events).select('id');
+  const insert = () => supabase.from(AUDIT_TABLE).insert(events).select('id');
+  let { data, error } = await insert();
+  if (error) ({ data, error } = await insert());
   if (error) {
     console.warn('[UNIVERSAL_LEAD_STATE_AUDIT_FAILED]', error?.message || error);
     return [];

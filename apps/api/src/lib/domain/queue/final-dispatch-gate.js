@@ -406,13 +406,31 @@ export function isAutomaticReviewLabel(thread = null) {
     && AUTOMATIC_STATUS_SOURCES.has(lower(thread?.status_source))
     && !lower(thread?.paused_reason)
     && !["paused", "snoozed"].includes(lower(thread?.automation_state))
-    && !["paused", "snoozed"].includes(lower(thread?.operational_status));
+    && !["paused", "snoozed"].includes(lower(thread?.operational_status))
+    && !(Date.parse(clean(thread?.snoozed_until)) > Date.now());
+}
+
+/** How far back the audit trail is read for a person's last real status. */
+const MANUAL_STATUS_PAGE = 50;
+
+/**
+ * Pure: the last status a person really chose, from their status events, newest
+ * first. A snooze or its end is a timer over the status, not a decision that
+ * replaces it. A full page of nothing but snoozes tells us nothing: unread.
+ */
+export function lastRealManualStatus(events = []) {
+  const real = events.find((e) => !["", "null", "snoozed"].includes(lower(e?.new_value)));
+  if (!real && events.length >= MANUAL_STATUS_PAGE) return { value: null, error: "manual_status_history_too_long" };
+  return { value: real?.new_value ?? null };
 }
 
 /**
  * Does a person's own decision stand behind the review? status_source alone cannot
  * say: action_gateway_dw_record_change stamps 'ai' on it without looking at who set
  * the label. The audit trail can: the last status a PERSON chose for the thread.
+ * (A person's status set through the action gateway is not in this trail. It is kept
+ * in operational_status with source 'manual', which already fails the label test, and
+ * record sync lets an agent replace it only on seller evidence newer than the edit.)
  * last_manual_status = { value, error } from readLastManualStatus; unread = held.
  */
 export function personHoldsReview(last_manual_status = null) {
@@ -783,10 +801,10 @@ export async function loadFinalDispatchFacts({ to = null, thread_key = null, row
       if (typeof deps.readLastManualStatus === "function") return deps.readLastManualStatus(key);
       const r = await supabase.from("universal_lead_state_events").select("new_value,created_at")
         .eq("thread_key", key).eq("field_name", "operational_status").eq("change_source", "manual")
-        .order("created_at", { ascending: false }).limit(1);
+        .order("created_at", { ascending: false }).limit(MANUAL_STATUS_PAGE);
       if (r?.error) throw r.error;
       if (!Array.isArray(r?.data)) throw new Error("manual_status_history_unreadable");
-      return { value: r.data[0]?.new_value ?? null };
+      return lastRealManualStatus(r.data);
     });
     last_manual_status = read.error ? { value: null, error: clean(read.error?.message) || "manual_status_history_read_failed" } : read.value;
   }
