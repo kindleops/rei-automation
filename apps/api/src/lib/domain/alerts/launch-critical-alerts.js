@@ -35,6 +35,8 @@ export const LAUNCH_CRITICAL_ALERT_CODES = Object.freeze({
   DELIVERY_WEBHOOK_FAILURE: "delivery_webhook_failure",
   BURST_FLUSH_FAILURE: "burst_flush_failure",
   QUEUE_RUN_FAILURE: "queue_run_failure",
+  // No queue run has completed for minutes while sending is switched on.
+  QUEUE_RUNNER_STALLED: "queue_runner_stalled",
   SUPPRESSION_INVARIANT_FAILURE: "suppression_invariant_failure",
   CANARY_SCOPE_VIOLATION: "canary_scope_violation",
   UNEXPECTED_OUTBOUND_WHILE_STOPPED: "unexpected_outbound_while_stopped",

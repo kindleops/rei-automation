@@ -2754,6 +2754,8 @@ async function processSupabaseQueueItem(resolved_queue_row, deps = {}) {
         ...(typeof deps.loadDispatchBlockedSenders === "function" ? { loadDispatchBlockedSenders: deps.loadDispatchBlockedSenders } : {}),
         ...(typeof deps.loadEstablishedSender === "function" ? { loadEstablishedSender: deps.loadEstablishedSender } : {}),
         ...(typeof deps.finalSenderContinuityCheck === "function" ? { finalSenderContinuityCheck: deps.finalSenderContinuityCheck } : {}),
+        // the queue run's own check that it still holds the global run lock (run-send-queue.js)
+        ...(typeof deps.runLockStillHeld === "function" ? { runLockStillHeld: deps.runLockStillHeld } : {}),
       }
     );
 

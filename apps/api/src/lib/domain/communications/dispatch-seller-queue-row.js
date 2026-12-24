@@ -300,6 +300,13 @@ export async function dispatchSellerQueueRow(queue_row = {}, message_fields = {}
           logger.warn('queue_dispatch.contact_restriction_refused', { queue_row_id, reason: restriction.reason });
           return { ok: false, reason: restriction.reason || 'final_contact_restriction_refused' };
         }
+        // The queue run that claimed this row must still hold the global run lock (a local check, last
+        // so nothing slow follows it). Refused like any other pre-wire refusal: the row goes back to
+        // the queue and no attempt is allocated.
+        if (typeof deps.runLockStillHeld === 'function' && !deps.runLockStillHeld()) {
+          logger.warn('queue_dispatch.run_lock_lost', { queue_row_id });
+          return { ok: false, reason: 'queue_run_lock_lost' };
+        }
         return { ok: true };
       },
       assertOutboundContent: async (message) => {

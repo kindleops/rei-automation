@@ -4,6 +4,7 @@ import { getQueueRouteDeploymentMeta } from "@/lib/domain/queue/queue-route-depl
 import { buildDisabledResponse, getSystemFlag, setSystemValues } from "@/lib/system-control.js";
 import { reconcileCampaignExecutionHealth } from "@/lib/domain/queue/campaign-universal-reconciliation.js";
 import { reconcileCanonicalQueueLifecycle } from "@/lib/supabase/sms-engine.js";
+import { checkQueueRunnerStall } from "@/lib/domain/queue/queue-run-progress.js";
 import { getPodioAvailability } from "@/lib/providers/podio.js";
 
 function asNumber(value, fallback = null) {
@@ -63,6 +64,10 @@ export async function handleQueueReconcileRequest(request, method = "GET", deps 
   const started_at = Date.now();
   const auth = await requireCronOrEngineAuth(request, logger);
   if (!auth.authorized) return auth.response;
+
+  // Before everything else, and even when reconcile itself is switched off: is the queue runner
+  // stalled? Alerts only; never changes sending and never throws.
+  const runner_stall = await (deps.checkQueueRunnerStall || checkQueueRunnerStall)();
 
   const reconcile_enabled = await getSystemFlagFn("reconcile_enabled");
   if (!reconcile_enabled) {
@@ -232,6 +237,7 @@ export async function handleQueueReconcileRequest(request, method = "GET", deps 
       deployment: deployment_meta,
       heartbeat_at,
       duration_ms,
+      runner_stall,
       canonical_lifecycle_reconcile: canonical_lifecycle_result,
       universal_campaign_reconcile: universal_reconcile_result,
       supabase_delivery_reconcile: supabase_delivery_result,

@@ -19,7 +19,7 @@ import { loadRunnableSendQueueRows } from "@/lib/supabase/sms-engine.js";
 import { reconcileCanonicalQueueLifecycle } from "@/lib/supabase/sms-engine.js";
 import { isLiveCampaignStatus, LIVE_CAMPAIGN_STATES } from "@/lib/domain/campaigns/campaign-state-machine.js";
 import { filterRowsByLiveCampaigns } from "@/lib/domain/queue/queue-send-brake-state.js";
-import { applyResumeDrain } from "@/lib/domain/queue/apply-resume-drain.js";
+import { applyResumeDrain, isResumeDrainRow } from "@/lib/domain/queue/apply-resume-drain.js";
 import {
   blockedExecutionModeResult,
   evaluateUnrestrictedDispatchGate,
@@ -27,11 +27,20 @@ import {
 } from "@/lib/domain/queue/queue-execution-mode.js";
 import {
   acquireGlobalExecutionLock,
+  createGlobalLockGuard,
   GLOBAL_LOCK_OWNER,
+  newGlobalLockToken,
   releaseGlobalExecutionLock,
 } from "@/lib/domain/queue/queue-global-execution-lock.js";
+import { createRunProgress } from "@/lib/domain/queue/queue-run-progress.js";
+import { runQueueFollowOnWork } from "@/lib/domain/queue/queue-follow-on-work.js";
 
 export { filterRowsByLiveCampaigns };
+
+// Overdue-row clean-up may use this much of a run before sending starts. Rows it did not reach wait
+// for the next run; nothing is capped.
+const RECONCILE_BUDGET_MS = 45_000;
+
 function normalizeRows(data) {
   return Array.isArray(data) ? data : [];
 }
@@ -216,43 +225,20 @@ export async function runSendQueue(
     };
   }
 
-  // FIRST-TOUCH SILENCE PLANNER (founder 2026-12-23): one page of the planner pass (sellers who never answered
-  // touch 1 → a lifecycle intent each, or a counted reason). Only while system_control.followup_first_touch_mode
-  // is dry_run (counts only) or live (absent = off). Runs before the materialization so a due intent it plans is
-  // materialized in this same run. Never blocks or fails the run.
-  if (!dry_run && deps.firstTouchPlanner !== false) {
-    try {
-      const planner = deps.runFirstTouchSilencePass || (await import("@/lib/domain/followups/first-touch-silence.js")).runFirstTouchSilencePass;
-      const pass = await planner({ supabase });
-      if (pass?.code && pass.code !== "FIRST_TOUCH_OFF") log_info("first_touch_silence.planner_page", { code: pass.code, mode: pass.mode || null, ...(pass.page || {}) });
-    } catch (planner_error) {
-      log_warn("first_touch_silence.planner_page_failed", { message: planner_error?.message || "unknown" });
-    }
+  // SINGLE FLIGHT (incident 2026-12-23): the lock comes before any other work, so a run arriving while
+  // another is in progress returns here at once. Planning and materialization used to run above this
+  // line, unlocked; they now follow the send phase (queue-follow-on-work.js).
+  const lock_token = newGlobalLockToken();
+  const acquired_at_ms = Date.now();
+  let lock;
+  try {
+    lock = await acquireGlobalExecutionLock(supabase, { owner_type: GLOBAL_LOCK_OWNER.UNRESTRICTED, token: lock_token });
+  } catch (lock_error) {
+    lock = { acquired: false, enforced: true, reason: lock_error?.message || "acquire_failed" };
   }
-
-  // FOLLOW-UP LIFECYCLE (owner P0 2026-10-17): materialize due follow-ups (rendered from the approved
-  // template, validated, eligibility re-checked) into NONEMPTY send-ready rows BEFORE this run selects
-  // claimable rows. Only while system_control.followup_execution_mode = live (absent = off); bounded
-  // (one pass, ≤ 25 intents); every intent is claimed under its own lease, so a concurrent runtime pass is
-  // exactly-once too (no global lock needed: materialization never sends). Never blocks or fails the run.
-  if (!dry_run && deps.followUpMaterialization !== false) {
-    try {
-      const lifecycle = await import("@/lib/domain/followups/followup-lifecycle.js");
-      if (await lifecycle.lifecycleLive({ readSwitch: deps.readFollowUpLifecycleSwitch || null, supabase })) {
-        const pass = await (deps.runFollowUpMaterialization || lifecycle.runFollowUpMaterialization)(
-          await lifecycle.withLifecycleHelpers(lifecycle.createFollowUpLifecycleDeps({ supabase, worker: `queue_runner:${processing_run_id}` }))
-        );
-        log_info("followup_lifecycle.materialization_pass", { code: pass?.code || null, ...(pass?.counts || {}) });
-      }
-    } catch (materialize_error) {
-      log_warn("followup_lifecycle.materialization_pass_failed", { message: materialize_error?.message || "unknown" });
-    }
-  }
-
-  const lock = await acquireGlobalExecutionLock(supabase, {
-    owner_type: GLOBAL_LOCK_OWNER.UNRESTRICTED,
-  });
   if (!lock.acquired) {
+    // A failed call may still have taken the lock (the answer was lost): give it back. Fenced on our token.
+    if (lock.enforced && lock.reason) await releaseGlobalExecutionLock(supabase, lock_token);
     log_info("queue_runner.blocked_global_lock", {
       reason: lock.reason || "global_execution_lock_held",
       enforced: lock.enforced,
@@ -269,7 +255,33 @@ export async function runSendQueue(
     };
   }
 
+  const lock_guard = createGlobalLockGuard(supabase, lock, { acquired_at_ms });
+  const progress = createRunProgress({ run_id: processing_run_id, supabase, enabled: !dry_run, log_warn });
+  // Every phase first renews the lock (false = lost: stop, send nothing more), then records itself.
+  const enterPhase = async (phase) => {
+    if (!(await lock_guard.renew())) return false;
+    await progress.enter(phase);
+    return true;
+  };
+  let run_outcome = "stopped_early";
+  const lockLost = (partial = {}) => {
+    run_outcome = "lock_lost";
+    log_error("queue_runner.global_lock_lost", { processing_run_id, phase: progress.current(), reason: lock_guard.lostReason() });
+    return {
+      ok: false,
+      status: 409,
+      skipped: true,
+      reason: "global_execution_lock_lost",
+      stopped_reason: "global_execution_lock_lost",
+      sent_count: 0,
+      results: [],
+      ...partial,
+    };
+  };
+  const hold_reviews = [];
+
   try {
+  await progress.enter("gates");
   if (!dry_run) {
     const runtime_brake = evaluateQueueSendRuntimeBrakes(
       await loadQueueSendBrakeSettings(get_system_value),
@@ -292,6 +304,8 @@ export async function runSendQueue(
 
   // Canonical lifecycle reconciliation before claiming rows so stale runnable
   // rows don't re-enter active processing unexpectedly.
+  if (!(await enterPhase("lifecycle_reconcile"))) return lockLost();
+  let reconcile_deferred_ids = new Set();
   try {
     const reconcile = await (deps.reconcileCanonicalQueueLifecycle || reconcileCanonicalQueueLifecycle)({
       now,
@@ -303,8 +317,10 @@ export async function runSendQueue(
       supabase,
       caller_route: deps.caller_route || "internal/queue/run",
       deploy_sha: deps.deploy_sha || null,
+      time_budget_ms: RECONCILE_BUDGET_MS,
     });
-    log_info("queue.lifecycle_reconcile", reconcile);
+    reconcile_deferred_ids = new Set((reconcile?.deferred_row_ids || []).map(String));
+    log_info("queue.lifecycle_reconcile", { ...reconcile, deferred_row_ids: undefined, deferred_count: reconcile_deferred_ids.size });
   } catch (reconcile_error) {
     log_warn("queue.lifecycle_reconcile_failed", {
       error: reconcile_error?.message || "unknown_error",
@@ -331,8 +347,10 @@ export async function runSendQueue(
   // to 'queued' (every gate re-applies when claimed); stale ones are held for
   // operator review. Never throws into the run. Runs against the production
   // client (no injected supabaseClient) or an injected releaser.
+  // Both hold reviews read a lot per row, so they run after this run's sends (queue-follow-on-work.js);
+  // a released row is sent by the next run, a minute later.
   if (!dry_run && (deps.releaseConversationalCapHolds || (!deps.supabaseClient && hasSupabaseConfig()))) {
-    try {
+    hold_reviews.push({ name: "queue.conversational_cap_release", run: async () => {
       const release = deps.releaseConversationalCapHolds
         || (await import("@/lib/domain/queue/release-conversational-cap-holds.js")).releaseConversationalCapHolds;
       const released = await release({ dry_run: false }, { supabase, now });
@@ -345,9 +363,7 @@ export async function runSendQueue(
           reason: released.reason || null,
         });
       }
-    } catch (release_error) {
-      log_warn("queue.conversational_cap_release_failed", { error: release_error?.message || "unknown_error" });
-    }
+    } });
   }
 
   // 0c. SENDER-CONTINUITY holds (owner P0, rc-8.5.21): a conversation row held because its thread's
@@ -356,7 +372,7 @@ export async function runSendQueue(
   // BORN OFF: system_control sender_continuity_release_mode must be 'live' to write; anything else
   // is a dry run (decisions logged, nothing changes). Never throws into the run.
   if (!dry_run && (deps.releaseSenderContinuityHolds || (!deps.supabaseClient && hasSupabaseConfig()))) {
-    try {
+    hold_reviews.push({ name: "queue.sender_continuity_release", run: async () => {
       const mode = String((await Promise.resolve().then(() => get_system_value(SENDER_CONTINUITY_RELEASE_MODE_KEY)).catch(() => null)) ?? "").trim().toLowerCase();
       const release = deps.releaseSenderContinuityHolds
         || (await import("@/lib/domain/queue/release-sender-continuity-holds.js")).releaseSenderContinuityHolds;
@@ -382,9 +398,7 @@ export async function runSendQueue(
           still_held: released.still_held,
         });
       }
-    } catch (release_error) {
-      log_warn("queue.sender_continuity_release_failed", { error: release_error?.message || "unknown_error" });
-    }
+    } });
   }
 
   // 1. Stale-lock recovery for stuck "processing" rows.
@@ -413,6 +427,7 @@ export async function runSendQueue(
   // on the row, a readable §11 attempt ledger with no attempt for it, never re-dispatched before) is
   // returned to `queued` EXACTLY ONCE instead (processing-lease-recovery.js); everything else is held
   // exactly as before. If the stuck rows cannot be read row by row, the old bulk hold runs unchanged.
+  if (!(await enterPhase("lease_recovery"))) return lockLost();
   const lease_cutoff = new Date(Date.now() - 10 * 60000).toISOString();
   let lease_rows = null;
   try {
@@ -464,8 +479,11 @@ export async function runSendQueue(
 
   // 1c. Resume drain (P0 2026-10-08): overdue rows are re-planned into the
   // recipient-local window instead of bursting. Fail closed: nothing is sent
-  // this tick if the drain cannot complete.
+  // this tick if the overdue rows cannot be read, and an overdue row the drain
+  // did not clear (not read, not reached, not written) is not sent this tick.
   const drain_test_fake = !deps.applyResumeDrain && process.env.NODE_ENV === "test" && supabase !== defaultSupabase;
+  let drain_cleared_ids = null; // null = no drain ran, or an injected one that cleared everything
+  if (!(await enterPhase("resume_drain"))) return lockLost();
   if (!dry_run && supabase && !drain_test_fake) {
     const drain = await (deps.applyResumeDrain || applyResumeDrain)({ supabase, now, getSystemValue: get_system_value });
     if (!drain?.ok) {
@@ -479,10 +497,17 @@ export async function runSendQueue(
         results: [],
       };
     }
+    if (Array.isArray(drain.cleared_ids)) drain_cleared_ids = new Set(drain.cleared_ids.map(String));
   }
 
   // 2. Fetch candidates (no global lock skip)
-  const candidates = await buildQueueCandidates(limit, now, { ...deps, dry_run, supabaseClient: supabase });
+  if (!(await enterPhase("load_candidates"))) return lockLost();
+  const holdBackRow = (row) => {
+    if (reconcile_deferred_ids.has(String(row.id))) return "lifecycle_reconcile_pending";
+    if (drain_cleared_ids && isResumeDrainRow(row, now) && !drain_cleared_ids.has(String(row.id))) return "resume_drain_pending";
+    return null;
+  };
+  const candidates = await buildQueueCandidates(limit, now, { ...deps, dry_run, supabaseClient: supabase, holdBackRow });
   const candidateRows = normalizeRows(candidates.rows);
 
   // 2b. Campaign-gated dispatch. Rows belonging to a campaign only send while
@@ -510,8 +535,16 @@ export async function runSendQueue(
 
   // 3. Process rows with canonical row-level atomic claims in processSendQueueItem.
   // Do not pre-claim here; the processor owns claim->send->finalize.
+  if (!(await enterPhase("send"))) return lockLost();
+  let lock_lost = false;
   for (const row of rows) {
     const queue_item_id = row.id;
+
+    // Renewed before every row; the send path checks it once more right before the provider call.
+    if (!dry_run && !(await lock_guard.renew())) {
+      lock_lost = true;
+      break;
+    }
     
     if (dry_run) {
         processed_count += 1;
@@ -536,6 +569,7 @@ export async function runSendQueue(
           supabaseClient: supabase,
           processing_run_id,
           run_started_at,
+          runLockStillHeld: lock_guard.held,
         });
         processed_count += 1;
         
@@ -588,6 +622,11 @@ export async function runSendQueue(
     }
   }
 
+  if (lock_lost) {
+    return lockLost({ skipped: false, sent_count, failed_count, skipped_count, claimed_count: rows.length, processed_count, attempted_count: processed_count, results, queue_execution_mode: execution_mode });
+  }
+
+  run_outcome = "completed";
   log_info("queue_run_completed", {
       processing_run_id,
       claimed_count: rows.length,
@@ -651,6 +690,13 @@ export async function runSendQueue(
     queue_execution_mode: execution_mode,
   };
   } finally {
-    await releaseGlobalExecutionLock(supabase, lock.token);
+    const released = await releaseGlobalExecutionLock(supabase, lock.token);
+    if (!released && !lock_guard.lostReason()) log_warn("queue_runner.global_lock_release_failed", { processing_run_id });
+    await progress.finish(run_outcome);
+    // The lock is free and the texts are out: only now the work that prepares later sends.
+    if (!dry_run && !lock_guard.lostReason()) {
+      const follow_on = await runQueueFollowOnWork({ supabase, run_id: processing_run_id, holdReviews: hold_reviews, deps });
+      log_info("queue.follow_on_work", { skipped: follow_on?.skipped === true, reason: follow_on?.reason || null, durations_ms: follow_on?.durations_ms || null });
+    }
   }
 }
