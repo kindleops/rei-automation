@@ -9,7 +9,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { conditionGroundingReasons, conditionEvidenceOf } from '../../src/lib/domain/conversation-ai/condition-grounding.js'
-import { validateAgentText } from '../../src/lib/domain/conversation-ai/agent-text-validator.js'
+import { validateAgentText } from '../helpers/agent-text-readings.mjs'
 import { buildCanonicalLedger } from '../../src/lib/domain/conversation-ai/fact-ledger.js'
 import { normalizeCompanyIdentity } from '../../src/lib/domain/conversation-ai/company-identity.js'
 import { DEFAULT_AGENT_TEXT_POLICY } from '../../src/lib/domain/outreach/agent-text.js'

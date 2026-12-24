@@ -27,9 +27,8 @@
 import { UUID, obj, str, enumOf } from '../../../../agent/capabilities/defs/_schema.js'
 import { normalizeSendPolicy, AI_SEND_POLICY_KEY } from '../../../conversation-ai/send-policy.js'
 import { normalizeCompanyIdentity, COMPANY_IDENTITY_KEY } from '../../../conversation-ai/company-identity.js'
-import { validateAgentText } from '../../../conversation-ai/agent-text-validator.js'
+import { validateAgentText, statedPrice } from '../../../conversation-ai/agent-text-validator.js'
 import { resolveThreadContinuity } from '../../../conversation-ai/persona-continuity.js'
-import { moneyMentions } from '../../../conversation-ai/validator.js'
 import { loadThreadHistory } from '../../../outreach/agent-message.js'
 import {
   AGENT_TEXT_PURPOSES, AGENT_TEXT_HOLD_CAPABILITIES, agentTextPurposeVerdict, agentTextScopeVerdict, evaluateAgentTextContactGuards, agentTextCapVerdict, DEFAULT_AGENT_TEXT_POLICY, scopeHeldByRequester, answerMayWaiveScope, answerWaivesScope,
@@ -120,6 +119,19 @@ export function moneyAuthorityOf(state, sendPermitId, nowMs) {
 
 const deny = (code, evidence = {}) => ({ decision: 'deny', code, evidence })
 
+/** What tells an address or the seller's own figure from our price: the lead's property and thread (no lead: policy() refuses). */
+async function figureContext(input, reads) {
+  const unreadable = () => { throw gwErr('unavailable', 'AGENT_TEXT_STATE_UNREADABLE', 'the conversation could not be read; retry with the same client_request_id') }
+  const lead = await agentTextState(reads, leadParams(input)).then((st) => st?.lead, unreadable)
+  if (!lead || lead.mismatch) return {}
+  // without the thread the seller's own figure would be read as our price; without the property only an address could be
+  const [messages, property] = await Promise.all([
+    loadThreadHistory(reads.client, lead.phone).catch(unreadable),
+    lead.property_id ? Promise.resolve(reads.property(lead.property_id)).catch(() => null) : null,
+  ])
+  return { messages, property }
+}
+
 export const QUEUE_AGENT_TEXT_LOGIC = Object.freeze({
   async available({ reads }) {
     const st = await agentTextState(reads, {})
@@ -132,13 +144,13 @@ export const QUEUE_AGENT_TEXT_LOGIC = Object.freeze({
     try { sub = await definerRead(reads, 'action_gateway_agent_text_submit', { p_body: input.body, p_attribution: input.attribution || {} }) } catch { sub = null }
     if (!sub) throw gwErr('unavailable', 'AGENT_TEXT_SUBMISSION_UNAVAILABLE', 'the text could not be recorded; retry with the same client_request_id')
     if (sub.ok !== true) throw gwErr('invalid_input', sub.reason === 'ATTRIBUTION_EMPLOYEE_AND_ROUTE_REQUIRED' ? 'ATTRIBUTION_INVALID' : `BODY_INVALID`, `the text or its attribution was refused (${sub.reason})`, { reason: sub.reason })
-    const amounts = [...new Set(moneyMentions(input.body).map((m) => Math.round(Number(m.amount) || 0)).filter((n) => n > 0))]
+    const price = input.send_permit_id ? statedPrice(input.body, await figureContext(input, reads)) : null
     return { ...leadParams(input), purpose: input.purpose, text_hash: sub.text_hash, attribution_hash: sub.attribution_hash, author_employee: String(input.attribution?.employee || '').trim().slice(0, 80),
       ...(input.in_reply_to_message_id ? { in_reply_to_message_id: input.in_reply_to_message_id } : {}),
       ...(input.use_case ? { use_case: input.use_case } : {}),
       // the PRICE the text states (a minted permit may also let it name the authorized earnest money, always smaller):
-      // the largest amount; the validator requires it to be exactly the authorized one
-      ...(amounts.length >= 1 && input.send_permit_id ? { money_amount: Math.max(...amounts), send_permit_id: input.send_permit_id } : {}), runtime_kind: 'action_gateway.execute' }
+      // read as the validator reads it; the validator requires it to be exactly the authorized one
+      ...(price != null ? { money_amount: price, send_permit_id: input.send_permit_id } : {}), runtime_kind: 'action_gateway.execute' }
   },
   // idempotency is over WHAT is sent and to whom: the same client_request_id with the same text is the same intent
   // whatever its attribution says (the first attribution recorded stays the intent's); another text is a conflict

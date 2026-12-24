@@ -8,7 +8,9 @@ import '../helpers/critical-test-environment.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { validateAgentText, offerTermsSentences } from '../../src/lib/domain/conversation-ai/agent-text-validator.js'
+import { validateAgentText } from '../helpers/agent-text-readings.mjs'
+import { validateAgentText as judge } from '../../src/lib/domain/conversation-ai/agent-text-validator.js'
+import { offerTermsSentences } from '../../src/lib/domain/conversation-ai/agent-text-validator.js'
 import { normalizeCompanyIdentity } from '../../src/lib/domain/conversation-ai/company-identity.js'
 import { DEFAULT_AGENT_TEXT_POLICY } from '../../src/lib/domain/outreach/agent-text.js'
 import { moneyAuthorityOf } from '../../src/lib/domain/action-gateway/actions/agent-text/index.js'
@@ -70,8 +72,8 @@ test('item 4, EN + ES: qualification wording passes the offer / terms reading', 
   for (const t of refused) assert.ok(offerTermsSentences(t).length > 0, t)
 })
 
-// second re-review 2026-12-20 (operator decision): NO seller-figure echo exemption. Any dollar figure in an agent text
-// needs a permit, exactly as on base ad6fbaf7; agents confirm rent WITHOUT restating the figure.
+// founder 2026-12-24 (replaces the 2026-12-20 operator decision): the seller's own figure repeated back sends; a figure WE
+// put to the seller, or theirs agreed to or proposed as a payment, needs a permit.
 const MONTHLY_ASK = [{ id: 'o1', direction: 'outbound', body: 'Hi Lee, this is Sloane. Do you still own the house on Birch St?', at: ago(80) },
   { id: 'i1', direction: 'inbound', body: 'Honestly I just need 1500 a month coming in', at: ago(2) }]
 const MONTHLY_2000 = [{ id: 'o1', direction: 'outbound', body: 'Hi Lee, this is Sloane. Do you still own the house on Birch St?', at: ago(80) },
@@ -79,7 +81,7 @@ const MONTHLY_2000 = [{ id: 'o1', direction: 'outbound', body: 'Hi Lee, this is 
 const TENANT_1500 = [{ id: 'o1', direction: 'outbound', body: 'Hi Lee, this is Sloane. Do you still own the duplex on Birch St?', at: ago(80) },
   { id: 'i1', direction: 'inbound', body: 'The tenant pays 1500 a month', at: ago(2) }]
 
-test('item 4 on the real validator: figure-free qualification and confirmations pass; EVERY text with a figure needs a permit', () => {
+test('item 4 on the real validator: figure-free qualification and confirmations pass; a figure of OURS needs a permit, the seller\'s own figure repeated back does not', () => {
   // figure-free: pass
   for (const [body, msgs] of [
     ['Thanks Ronald. Can you share the property taxes so I can finish the numbers?', RONALD],
@@ -92,14 +94,25 @@ test('item 4 on the real validator: figure-free qualification and confirmations 
   }
   const es = v('Gracias Marta. ¿Cuánto le deja la renta al mes en total?', { purpose: 'qualification', messages: ES })
   assert.deepEqual([es.ok, es.reasons], [true, []], JSON.stringify(es.reasons))
+  // founder 2026-12-24: the seller's own rent or price, repeated back or asked about, is not our price
+  for (const [body, msgs] of [
+    ['Thanks Ronald. Is that $3,700 a month in total for both units?', RONALD],
+    ['Thanks Dana. Is that $900 a month for both units?', MIXED],
+    ['Is that $900 a month for both units?', MIXED],
+    ['So $3,700 a month in total?', RONALD],
+    ["Thanks Ronald. That's $3,700 a month altogether, right?", RONALD],
+    ['Gracias Marta. ¿Entonces $900 al mes en total?', ESR],
+    ['So $85,000 and the tenant pays $900 a month, right?', MIXED],
+    ['So you want $85,000 for it?', MIXED],
+    ['Thanks Ronald, so about 3,700 a month altogether. Are both units rented right now?', RONALD],
+    ['Gracias Marta. ¿Entonces 85,000 por la casa?', ESR],
+  ]) {
+    for (const purpose of ['qualification', 'negotiation']) {
+      const r = judge(body, { companyIdentity: CI, now: NOW, policy: POLICY, purpose, messages: msgs })
+      assert.deepEqual([r.ok, r.reasons], [true, []], `${purpose}: ${body}`)
+    }
+  }
   for (const [body, msgs, reason] of [
-    // formerly MUST-PASS confirmations that restate a figure: now MUST-REFUSE (no echo exemption)
-    ['Thanks Ronald. Is that $3,700 a month in total for both units?', RONALD, 'money:no_negotiation_authority_for_this_lead'],
-    ['Thanks Dana. Is that $900 a month for both units?', MIXED, 'money:no_negotiation_authority_for_this_lead'],
-    ['Is that $900 a month for both units?', MIXED, 'money:no_negotiation_authority_for_this_lead'],
-    ['So $3,700 a month in total?', RONALD, 'money:no_negotiation_authority_for_this_lead'],
-    ["Thanks Ronald. That's $3,700 a month altogether, right?", RONALD, 'money:no_negotiation_authority_for_this_lead'],
-    ['Gracias Marta. ¿Entonces $900 al mes en total?', ESR, 'money:no_negotiation_authority_for_this_lead'],
     // second re-review: the seller's monthly ASK restated as a confirmation
     ['We can make that work. So $1,500 a month?', MONTHLY_ASK, 'money:no_negotiation_authority_for_this_lead'],
     ["We'll get you there. Is that $1,500 a month in total?", MONTHLY_ASK, 'money:no_negotiation_authority_for_this_lead'],
@@ -117,11 +130,7 @@ test('item 4 on the real validator: figure-free qualification and confirmations 
     // the original review: the seller's price beside the rent
     ['Got it, $85,000 works with $900 a month rent coming in.', MIXED, 'money:no_negotiation_authority_for_this_lead'],
     ['Would 85,000 work for you with the rent at $900 a month?', MIXED, 'money:no_negotiation_authority_for_this_lead'],
-    ['So $85,000 and the tenant pays $900 a month, right?', MIXED, 'money:no_negotiation_authority_for_this_lead'],
-    ['So you want $85,000 for it?', MIXED, 'money:no_negotiation_authority_for_this_lead'],
-    ['Thanks Ronald, so about 3,700 a month altogether. Are both units rented right now?', RONALD, 'money:no_negotiation_authority_for_this_lead'],
     ['Gracias Marta. ¿Le parecería bien $900 al mes a plazos?', ESR, 'money:no_negotiation_authority_for_this_lead'],
-    ['Gracias Marta. ¿Entonces 85,000 por la casa?', ESR, 'money:no_negotiation_authority_for_this_lead'],
     ['Thanks Ronald. We could pay $3,700 a month on a lease option. Would that work?', RONALD, 'money:no_negotiation_authority_for_this_lead'],
     ['Thanks Ronald. We could do $310,000 for it. Would that work?', RONALD, 'money:no_negotiation_authority_for_this_lead'],
     // figure-free offers are still refused without authority

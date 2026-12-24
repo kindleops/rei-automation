@@ -72,13 +72,25 @@ const NON_OWNER_PATTERNS = [
   ['third_party_owner', /\b(?:talk|speak|reach\s+out)\s+(?:to|with)\s+(?:my|our|the)\s+(?:landlord|landlady|owners?)\b|\b(?:contact|call|ask)\s+(?:my|our|the)\s+(?:landlord|landlady|owners?)\b/i],
   // Spanish
   ['tenant', /(?<![\p{L}])(?:soy|somos)\s+(?:el\s+|la\s+|un[ao]?\s+)?(?:inquilin[oa]s?|arrendatari[oa]s?)(?![\p{L}])|(?<![\p{L}])(?:solo\s+)?(?:rento|rentamos|alquilo|alquilamos)\s+(?:aqu[ií]|la\s+casa|el\s+apartamento)(?![\p{L}])|(?<![\p{L}])mi\s+(?:casero|casera|arrendador|arrendadora)(?![\p{L}])/iu],
+  ['tenant', /(?<![\p{L}])(?:solo|s[oó]lo|solamente|nom[aá]s|nada\s+m[aá]s)\s+(?:rento|rentamos|alquilo|alquilamos)(?![\p{L}])(?!\s+(?:(?:la|el|una?|los|las)\s+\p{L}+\s+)?a\s+(?!qu)\p{L})|(?<![\p{L}])(?:solo|s[oó]lo|solamente|nom[aá]s)\s+(?:vivo|vivimos)\s+(?:aqu[ií]|ah[ií]|all[ií]|en\s+(?:la|esa|esta)\s+casa)(?![\p{L}])/iu],
+  ['third_party_owner', /(?<![\p{L}])(?:vivo|vivimos)\s+con\s+(?:el|la|los|las)\s+due[nñ][oa]s?(?![\p{L}])/iu],
+  ['relative', /(?<![\p{L}])mis\s+(?:pap[aá]s|padres|herman[oa]s|hij[oa]s|abuel[oa]s|t[ií][oa]s|suegr[oa]s|prim[oa]s)\s+son\s+(?:los|las)\s+(?:due[nñ][oa]s|propietari[oa]s)(?![\p{L}])/iu],
   ['not_owner', /(?<![\p{L}])no\s+(?:soy|somos)\s+(?:el\s+|la\s+|los\s+)?(?:due[nñ][oa]s?|propietari[oa]s?)(?![\p{L}])/iu],
   ['relative', /(?<![\p{L}])(?:es|la\s+casa\s+es)\s+de\s+mi\s+(?:mam[aá]|pap[aá]|madre|padre|herman[oa]|espos[oa]|hij[oa]|abuel[oa]|t[ií][oa]|suegr[oa])(?![\p{L}])|(?<![\p{L}])(?:el|la)\s+due[nñ][oa]\s+es\s+mi(?![\p{L}])|(?<![\p{L}])mi\s+(?:mam[aá]|pap[aá]|madre|padre|herman[oa]|espos[oa]|hij[oa]|abuel[oa]|t[ií][oa])\s+es\s+(?:el|la)\s+due[nñ][oa](?![\p{L}])/iu],
   ['neighbour', /(?<![\p{L}])soy\s+(?:el\s+|la\s+|un[ao]?\s+)?vecin[oa](?![\p{L}])/iu],
 ]
 // a first-person ownership claim in the SAME message ("my wife and I own it", "I own it, my tenant lives there")
-const OWNER_CLAIM_RE = /\b(?:i|we)\s+(?:still\s+|do\s+|both\s+|also\s+|jointly\s+|co-?)?own\s+(?:it|this|that|the|half|both)\b|\band\s+i\s+(?:both\s+)?own\b|\bco-?owners?\b|\bowns?\s+it\s+with\s+me\b|\b(?:i'?m|i\s+am|we'?re|we\s+are)\s+(?:the|an?|one\s+of\s+the)\s+(?:co-?)?owners?\b(?!')|\bthe\s+owner\s+is\s+me\b|\b(?:it'?s|its|it\s+is)\s+(?:still\s+)?(?:mine|ours)\b|(?<![\p{L}])(?:soy\s+(?:el|la)\s+(?:due[nñ][oa]|propietari[oa])|es\s+m[ií]a)(?![\p{L}])/iu
+const OWNER_CLAIM_RE = /\b(?:me|i|myself)\s+and\s+my\s+(?:\p{L}+\s+){1,3}?(?:both\s+|still\s+|all\s+|jointly\s+)?own\b|\band\s+(?:me|myself)\s+(?:both\s+|still\s+|all\s+|jointly\s+)?own\b|\b(?:i|we)\s+(?:still\s+|do\s+|both\s+|also\s+|jointly\s+|co-?)?own\s+(?:it|this|that|the|half|both)\b|\band\s+i\s+(?:both\s+)?own\b|\bco-?owners?\b|\bowns?\s+it\s+with\s+me\b|\b(?:i'?m|i\s+am|we'?re|we\s+are)\s+(?:the|an?|one\s+of\s+the)\s+(?:co-?)?owners?\b(?!')|\bthe\s+owner\s+is\s+me\b|\b(?:it'?s|its|it\s+is)\s+(?:still\s+)?(?:mine|ours)\b|(?<![\p{L}])(?:soy\s+(?:el|la)\s+(?:due[nñ][oa]|propietari[oa])|es\s+m[ií]a)(?![\p{L}])/iu
+// Spanish co-owners need an ownership verb ("mi hermana y yo la heredamos"); "mi esposa y yo rentamos aquí" is a tenant
+const ES_OWN = String.raw`(?:somos\s+(?:los\s+|las\s+)?(?:co-?)?(?:due[nñ][oa]s|propietari[oa]s)|la\s+(?:tenemos|compramos|heredamos)|(?:tenemos|compramos|heredamos|poseemos)\s+(?:la|esta|esa)\s+(?:casa|propiedad)|es\s+nuestra)`
+const CO_OWNER_ES_RE = new RegExp(String.raw`(?<![\p{L}])(?:mi\s+\p{L}+\s+y\s+yo|yo\s+y\s+mi\s+\p{L}+)\s+(?:(?!no(?![\p{L}]))\p{L}+\s+)?${ES_OWN}(?![\p{L}])|(?<![\p{L}])(?:es|era)\s+de\s+mi\s+\p{L}+\s+y\s+(?:m[ií][ao]|yo|de\s+m[ií])(?![\p{L}])`, 'iu')
+// "my brother owns half (and I own the rest)": the writer holds the other part, unless they name who does or rent the place
+const RELATIVE_PART_RE = new RegExp(String.raw`\b(?:my|our)\s+${REL}\s+(?:only\s+|just\s+)?owns?\s+(?:only\s+|just\s+|about\s+)?(?:half|part|a\s+(?:part|share|third|portion)|one[-\s]third)\b(?!\s+(?:of\s+(?:it|the\s+\p{L}+)\s+)?with\s+(?:his|her|their|my)\b)(?!\s+(?:of\s+)?(?:the\s+)?(?:block|street|houses|neighborhood))`, 'iu')
+const OTHER_PART_THEIRS_RE = /(?<!\bi\s)\bowns?\s+the\s+(?:other\s+(?:half|part)|rest)\b(?!\s+(?:of\s+(?:it|the\s+\p{L}+)\s+)?with\s+(?:me|us)\b)/iu
 const EXPLICIT_DENIAL = new Set(['not_owner'])
+// "soy el inquilino, mi esposa y yo tenemos la casa rentada": having it rented is no ownership once they say they rent
+const SAYS_OWNER_RE = /\bowns?\s+(?:\p{L}+\s+){1,4}with\s+(?:me|us)\b|(?<!(?<![\p{L}])no\s)(?<![\p{L}])(?:soy|somos)\s+(?:el\s+|la\s+|los\s+|las\s+)?(?:due[nñ][oa]s?|propietari[oa]s?)(?![\p{L}])/iu
+const SAYS_TENANT_ES_RE = /(?<![\p{L}])(?:soy|somos)\s+(?:el\s+|la\s+|los\s+|un[ao]?\s+)?(?:inquilin[oa]s?|arrendatari[oa]s?)(?![\p{L}])/iu
 
 /**
  * Does ONE seller message say the writer is not the owner (in any way other than a bare "wrong number")?
@@ -88,7 +100,8 @@ const EXPLICIT_DENIAL = new Set(['not_owner'])
 export function detectNonOwnerStatement(text) {
   const t = norm(text)
   const kinds = [...new Set(NON_OWNER_PATTERNS.filter(([, re]) => re.test(t)).map(([k]) => k))]
-  const ownerClaim = OWNER_CLAIM_RE.test(t)
+  const ownerClaim = OWNER_CLAIM_RE.test(t) || SAYS_OWNER_RE.test(t) || (CO_OWNER_ES_RE.test(t) && !SAYS_TENANT_ES_RE.test(t))
+    || (RELATIVE_PART_RE.test(t) && !OTHER_PART_THEIRS_RE.test(t) && !kinds.includes('tenant') && !/\b(?:landlord|landlady|tenant\s+here)\b/i.test(t))
   // an explicit denial always counts (a contradiction is a person's call); otherwise a co-ownership / ownership claim
   // in the same message outranks a mention of a relative, a tenant or a manager
   const nonOwner = kinds.some((k) => EXPLICIT_DENIAL.has(k)) || (kinds.length > 0 && !ownerClaim)
@@ -224,8 +237,8 @@ const DESCRIPTOR_PATTERNS = [
   /\b(?:i|we)(?:'m|'re|\s+am|\s+are)\s+(?:an?\s+)?(?:(?:home|house|property|real\s+estate)\s+)?(?:buyers?|investors?|homebuyers?|purchasers?)\b/gi,
   /\b(?:an?)\s+(?:home\s*|house\s*)?(?:buyer|investor|homebuyer|purchaser)\b/gi,
   /\b(?:i|we)(?:'m|'re|\s+am|\s+are)\s+(?:based\s+)?(?:local|nearby|from\s+(?:the\s+area|around\s+here|here|your\s+area|the\s+neighbou?rhood))\b|\b(?:local(?:ly)?[\s-]based|based\s+(?:locally|nearby|in\s+(?:the|your)\s+area))\b/gi,
-  /\b(?:i|we)\s+(?:buy|purchase|invest\s+in)\s+(?:homes|houses|properties|real\s+estate)\b/gi,
 ]
+// "I invest in real estate", "we buy houses": what we do, not a claim about who we are
 const DESCRIPTOR_STOP = new Set(['i', 'm', 'we', 're', 'am', 'are', 'a', 'an', 'the', 'based', 'from', 's'])
 const words = (s) => String(s || '').toLowerCase().replace(/[^a-z ]+/g, ' ').split(/\s+/).filter((w) => w && !DESCRIPTOR_STOP.has(w)).map((w) => w.replace(/s$/, ''))
 function descriptorAllowed(match, configured) {

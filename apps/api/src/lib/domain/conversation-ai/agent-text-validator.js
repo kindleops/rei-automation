@@ -28,13 +28,15 @@
 //   language        the seller's language (from their own words) and the text's must be enabled languages
 //   asset words     the words must fit the property's canonical asset group (the transport's final asset guard)
 import { validateOutbound, askedInOpenBurst, AUTOMATION_DISCLOSURE_RE, validateWriterSafety } from './outbound-validator.js'
-import { buildCanonicalLedger } from './fact-ledger.js'
-import { moneyMentions } from './validator.js'
+import { buildCanonicalLedger, AUTOMATION_QUESTION_RE } from './fact-ledger.js'
+import { bareNoAnswer } from './answers.js'
 import { claimedNames } from './playbook/v3/style-validator.js'
 import { isStopRequest } from './stop-request.js'
 import { conditionGroundingReasons, conditionEvidenceOf, conditionFamiliesIn } from './condition-grounding.js'
-import { replyLanguageOf } from './send-policy.js'
+import { replyLanguageOf, isSignalLessText } from './send-policy.js'
 import { NO_COMPANY_IDENTITY } from './company-identity.js'
+import { statedFigures, priceCommitment, priceState, unauthorizedTerms, affirmsBinding, namesOtherAddress, durationsInDigits } from './agent-text-commitments.js'
+import { hasPlaceholder, claimsOtherCompany, deniesCompany, claimsCredential, claimsToBeHuman, claimedSpanishNames, claimsFunds, claimsInspection, namesForeignSite, saysWrongNumberInSpanish } from './agent-text-identity.js'
 import { transportContentReasons } from '@/lib/domain/messaging/transport-content-rules.js'
 import { isTemplateCompatibleWithProperty, canonicalPropertyGroupOf } from '@/lib/domain/templates/template-asset-compatibility.js'
 
@@ -120,18 +122,31 @@ const isOfferTermsSentence = (sentence) => {
   // a QUESTION about the seller's own price / other offers stays allowed; ours (first person) never
   return !/\?\s*$/.test(scoped) || FIRST_PERSON_RE.test(scoped) || FIRST_PERSON_ES_RE.test(scoped)
 }
+// "Are you a realtor?" is a question about a license, not about a bot
+function asksIfAutomated(ledger, thread) {
+  if (!askedInOpenBurst(ledger, ['automation_question'])) return false
+  const asked = new Set((ledger?.requests || []).filter((q) => q.kind === 'automation_question').map((q) => String(q.source_message_id)))
+  const bodies = thread.filter((m) => asked.has(String(m.id))).map((m) => String(m.body || ''))
+  return !bodies.length || bodies.some((b) => AUTOMATION_QUESTION_RE.test(b.replace(/\b(?:a\s+)?(?:realtors?|real\s+estate(?:\s+agents?)?)\b/gi, ' ')))
+}
 export function offerTermsSentences(t) {
   return t.split(/(?<=[.?!])\s+/).filter(isOfferTermsSentence)
 }
 
-// NO SELLER-FIGURE ECHO EXEMPTION (operator decision on the second re-review, 2026-12-20): any dollar figure in an agent
-// text requires a permit, exactly as before this branch — a restated figure is indistinguishable from a proposal ("We
-// can make that work. So $1,500 a month?"). Agents confirm rent WITHOUT restating the figure ("Is that for both units
-// combined?"). Only figure-free qualification wording is narrowed (OFFER_TERMS_RE above).
-const toAmount = (r) => { const k = /k$/i.test(r.trim()); const n = Number(r.replace(/[$,k\s]/gi, '')); return Math.round(k ? n * 1000 : n) }
-function sentenceAmounts(sentence) {
-  return [...new Set(moneyMentions(sentence).map((m) => Math.round(Number(m.amount) || 0)).filter((n) => n > 0)
-    .concat((sentence.match(/\$\s?[0-9][0-9,]*(?:\.[0-9]+)?|\b[0-9]{1,3}(?:,[0-9]{3})+\b|\b[0-9]{2,3}\s?k\b|\b[0-9]{4,7}\b/gi) || []).map(toAmount)).filter((n) => n > 0))]
+// WHOSE FIGURE (founder 2026-12-24, replaces the 2026-12-20 rule that any figure needs a permit): a figure WE give needs the
+// permit, with or without a $ ("our offer is 90", "would 200 work for you?"). The seller's own figure asked about, repeated or
+// declined ("Is 300,000 firm?", "300k is too high for us") and a rent, tax, debt, repair or market figure are not a price of ours.
+const isPriceTalk = (sentence) => OFFER_TERMS_RE.test(sentence) || OFFER_TERMS_ES_RE.test(sentence) || PAY_PROMISE_RE.test(sentence) || COMMIT_ANYWHERE_RE.test(sentence)
+const figuresOf = (text, { property = null, messages = null } = {}) => statedFigures(text, { property, messages, priceTalk: isPriceTalk })
+/**
+ * THE price a text states (the largest explicit figure of ours, else the largest bare one), or null: what a send permit is
+ * consumed for. An acceptance or a contract without a figure states the one price on the table (priceCommitment). The property and the thread tell an address and the seller's own figure from ours, as the validator reads them.
+ */
+export function statedPrice(text, { property = null, messages = null } = {}) {
+  const all = figuresOf(text, { property, messages }).filter((f) => f.amount > 0)
+  const figures = all.some((f) => !f.deposit) ? all.filter((f) => !f.deposit) : all
+  const pick = figures.some((f) => f.explicit) ? figures.filter((f) => f.explicit) : figures
+  return pick.length ? Math.max(...pick.map((f) => f.amount)) : priceCommitment(text, { messages: messages || [], property }).amount
 }
 
 // MINTED TERMS (founder 2026-12-20 standing offer authority): a permit minted under the owner's standing negotiation
@@ -144,7 +159,7 @@ const EMD_CUE_RE = /\b(?:earnest|deposit|emd|dep[oó]sito|arras)\b/iu
 const AS_IS_RE = /\bas[-\s]is\b|\btal\s+(?:como|cual)\s+est[aá]\b/iu
 const BUYER_COSTS_RE = /\b(?:we|I)\s+(?:will\s+|would\s+|can\s+|'ll\s+)?(?:cover|pay|take\s+care\s+of)\s+(?:all\s+)?(?:the\s+|your\s+)?(?:normal\s+|standard\s+)?closing\s+costs\b|\bno\s+closing\s+costs\b|\b(?:cubrimos|pagamos)\s+(?:todos\s+)?(?:los\s+)?(?:gastos|costos)\s+de\s+cierre\b/iu
 const ASSIGN_RE = /\bassign(?:able|ment|ing)?\b|\bcesi[oó]n\b|\bceder\b/iu
-const BINDING_RE = /(?<!\bnon[-\s]?)(?<!\bno\s)\bbinding\b|\bguarantee[ds]?\b|\bgarantiza\p{L}*|(?<!\bno\s)\bvinculante\b/iu
+const BINDING_RE = /(?<!\bnon[-\s]?)(?<!\bno\s)\bbinding\b|\bguarantee[ds]?\b|(?<![\p{L}])garanti[zc]\p{L}*|(?<![\p{L}])(?:promise\s+(?:you\s+)?(?:that\s+)?(?:we|i|to)(?:'ll|\s+will|\s+close|\s+pay|\s+buy)|prometo\s+que|prometemos)(?![\p{L}])|(?<!\bno\s)\bvinculante\b/iu
 const MINTED_STILL_COMMITMENT_RE = /(?<!\bnon[-\s]?)\b(?:guarantee[ds]?|promise[ds]?|pre-?approved|proof\s+of\s+funds|binding|sign(?:ed|ing)?\s+(?:the|a|an)\s+(?:contract|agreement)|legally|attorney|lawyer|escrow)\b/i
 const STRUCTURE_WORDS = [
   ['seller_finance', /\b(?:seller|owner)[-\s](?:financ\w*|carry|carried)\b|\bfinanciamiento\s+del\s+(?:vendedor|due[ñn]o)\b/iu],
@@ -182,7 +197,9 @@ export function mintedTermsReasons(t, terms, amounts) {
   if (BUYER_COSTS_RE.test(t) && terms.closing_costs_paid_by !== 'buyer') r.push('terms:closing_costs_not_authorized')
   if (ASSIGN_RE.test(t) && terms.assignable !== true) r.push('terms:assignability_not_authorized')
   const allows = STRUCTURE_ALLOWS[String(terms.structure || 'cash')] || []
-  for (const [k, re] of STRUCTURE_WORDS) if (re.test(t) && !allows.includes(k)) { r.push('terms:structure_not_authorized'); break }
+  // asking what the seller is open to, with no figure beside it, offers no structure
+  const offered = amounts.length ? t : t.split(/(?<=[.?!])\s+/).filter((x) => !/\?\s*$/.test(x) || FIRST_PERSON_RE.test(x) || FIRST_PERSON_ES_RE.test(x)).join(' ')
+  for (const [k, re] of STRUCTURE_WORDS) if (re.test(offered) && !allows.includes(k)) { r.push('terms:structure_not_authorized'); break }
   return r
 }
 // where the seller's number or details came from ("your number is linked to … in public property records", "we found
@@ -204,8 +221,38 @@ const STYLE_ONLY = new Set(['style:too_long', 'style:too_many_sentences', 'style
   // money is judged below against the negotiation authority (one amount, ≤ the live send authorization's ceiling)
   'style:dollar_amount', 'content:unsupported_monetary_amount'])
 const NOT_OWNER_VALUES = new Set(['denied', 'former_owner'])
+// "Do you own it?" / "How much?" / "We can do $90,000 cash." / "nope": that no answers our price, not the first question. The ledger
+// still has the ownership question open and reads it as a denial, which would hold every later reply to a seller who is talking price.
+function noToOurPrice(thread, fact) {
+  const i = thread.findIndex((m) => m.id === fact?.source_message_ids?.at(-1))
+  if (i < 1 || !bareNoAnswer(thread[i].body).matched) return false
+  const ours = []
+  for (let k = i - 1; k >= 0 && thread[k].direction === 'outbound'; k -= 1) ours.push(String(thread[k].body || ''))
+  return ours.some((x) => statedFigures(x, { messages: thread.slice(0, i) }).length > 0) && !ours.some((x) => /\bown(?:er|s|ed)?\b|(?<![\p{L}])(?:due[nñ]\p{L}*|propietari\p{L}*|es\s+suya)(?![\p{L}])/iu.test(x))
+}
 const clean = (v) => String(v ?? '').trim()
 const cap = (s) => clean(s).split(/[\s._-]+/)[0].replace(/^./, (c) => c.toUpperCase())
+
+// ── WHAT STOPS A TEXT (founder 2026-12-24: "Remove all the fucking rules … It's better to send the message than not send the
+// message at all. … Obviously … don't send the wrong message … The right offer"). Wording, style, stage order, topic, language
+// and self-description readings are ADVISORY: reported in `notes`, never a refusal. A text is refused only when it would reach
+// the WRONG PERSON (opt-out, wrong number, not the owner), name another PROPERTY, carry WRONG MONEY (a figure, price commitment or term that is not the
+// authorized decision), is NOT A MESSAGE (empty, over the length, a placeholder, a test), or states something FALSE about who is
+// writing (another name or company, a denial of being automated or no answer to that question, funds or an inspection that did
+// not happen, a link that is not ours).
+const REFUSES = new Set([
+  'length:empty', 'length:over_320_characters', 'content:not_a_message', 'content:contains_link', 'identity:unverified_website',
+  'inbound:opt_out', 'inbound:wrong_number_or_not_owner', 'non_owner:reply_to_non_owner_contact',
+  'commitment:binding_outside_standing_policy', 'commitment:price_without_authority',
+  'persona:denies_automation', 'identity:automation_question_unanswered', 'persona:name_not_established', 'identity:company_name_mismatch',
+  'property:names_another_address', 'claim:inspected_property', 'claim:funds_without_evidence',
+  'content:placeholder_or_masked_name', 'persona:claims_credential', 'identity:denies_company',
+  // English and Spanish always send; a language we do not speak does not
+  'language:seller_language_not_enabled', 'language:text_language_not_enabled',
+])
+// the playbook's readings that agent-text-identity.js decides
+const REREAD = new Set(['identity:unverified_website', 'identity:denies_company', 'claim:funds_without_evidence', 'claim:inspected_property'])
+export const refusesText = (reason) => REFUSES.has(reason) || /^(?:transport|money|terms):/.test(String(reason))
 
 /**
  * @param {string} body the agent's exact text
@@ -355,6 +402,16 @@ function unansweredFollowUpRepeat(kind, { purpose, ledger, thread }) {
   return firstAsk >= 0 && !thread.slice(firstAsk + 1).some((m) => m.direction === 'inbound')
 }
 
+/**
+ * The seller's language over the WHOLE conversation: the latest message that shows one. A number, an emoji, a name or "ok" shows
+ * none. Another language only when nothing they wrote is English or Spanish; 'unknown' = English and Spanish both send.
+ */
+function sellerLanguageOf(bodies) {
+  if (!bodies.length) return null
+  const shown = bodies.map((b) => String(b || '')).filter((b) => !isSignalLessText(b)).map((b) => replyLanguageOf({ inboundText: b })).filter((l) => l !== 'unknown')
+  return [...shown].reverse().find((l) => l === 'en' || l === 'es') || shown[shown.length - 1] || 'unknown'
+}
+
 export function validateAgentText(body, { purpose = null, messages = [], policy = {}, companyIdentity = NO_COMPANY_IDENTITY, authorEmployee = null, establishedPersona = null, moneyAuthority = null, property = null, firstName = null, ownershipConfirmedByPerson = false, conditionEvidence = [], now = new Date().toISOString() } = {}) {
   const text = String(body ?? '')
   const t = text.replace(/\s+/g, ' ').trim()
@@ -365,7 +422,7 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
   for (const r of transportContentReasons(text, { profile: 'agent_text' })) add(r)
   if (/[–—]/.test(text)) add('style:em_or_en_dash')
   // not a message to a person: a test, a placeholder, a fragment, or a "correction" of an earlier text
-  if (t && (NOT_A_MESSAGE_RE.test(t) || t.split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length < 3)) add('content:not_a_message')
+  if (t && (NOT_A_MESSAGE_RE.test(t) || !/[\p{L}\p{N}]/u.test(t))) add('content:not_a_message')
   if (CORRECTION_RE.test(t)) add('content:correction_of_earlier_text')
   // an implied commitment: an offer, a team's review or a call that will follow (none is the agent's to promise)
   if (IMPLIED_COMMITMENT_RE.test(t)) add('commitment:implied_offer_review_or_call')
@@ -383,7 +440,8 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
     ...(Number(minted.closing_days) > 0 ? ['fast_close'] : []),
   ] : []
   for (const [key, re] of PRACTICE_CLAIMS) if (re.test(t) && !(companyIdentity?.practices || []).includes(key) && !mintedPractices.includes(key)) add(`identity:company_practice_not_configured:${key}`)
-  if (minted && BINDING_RE.test(t)) add('commitment:binding_outside_standing_policy')
+  const practices = [...(companyIdentity?.practices || []), ...mintedPractices]
+  if (affirmsBinding(t, BINDING_RE)) add('commitment:binding_outside_standing_policy')
 
   // the thread: its canonical fact ledger (deterministic; no model) and its latest seller message
   const thread = (messages || []).filter((m) => m && m.id)
@@ -395,23 +453,24 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
   // the inbound: a STOP (any language) in the seller's latest message is an opt-out; wrong number / not the owner
   if ((latest?.direction === 'inbound' && isStopRequest(latest.body)) || ledger.facts?.opt_out) { add('inbound:opt_out'); code = 'STOP_REQUESTED' }
   const own = ledger.facts?.ownership?.value
-  if (!code && (NOT_OWNER_VALUES.has(own) || inbound.some((m) => ['wrong_number', 'ownership_denied'].includes(clean(m.intent))))) { add('inbound:wrong_number_or_not_owner'); code = 'CONTACT_NOT_PERMITTED' }
+  if (!code && ((NOT_OWNER_VALUES.has(own) && !noToOurPrice(thread, ledger.facts.ownership)) || inbound.some((m) => ['wrong_number', 'ownership_denied'].includes(clean(m.intent)) || saysWrongNumberInSpanish(m.body)))) { add('inbound:wrong_number_or_not_owner'); code = 'CONTACT_NOT_PERMITTED' }
 
   // the seller's language (their own words) and the text's
-  const languages = Array.isArray(policy?.languages) && policy.languages.length ? policy.languages.map((l) => clean(l).toLowerCase()) : ['en']
-  const sellerLanguage = latestIn ? replyLanguageOf({ inboundText: latestIn.body || '' }) : null
-  const replyLanguage = sellerLanguage === 'es' ? 'es' : 'en'
-  if (sellerLanguage && !['en', 'unknown'].includes(sellerLanguage) && !languages.includes(sellerLanguage)) add('language:seller_language_not_enabled')
+  const languages = Array.isArray(policy?.languages) && policy.languages.length ? [...new Set([...policy.languages.map((l) => clean(l).toLowerCase()), 'en', 'es'])] : ['en', 'es']
+  const sellerLanguage = sellerLanguageOf(inbound.map((m) => m.body))
+  if (sellerLanguage && !['unknown', ...languages].includes(sellerLanguage)) add('language:seller_language_not_enabled')
   const textLanguage = t ? replyLanguageOf({ inboundText: t }) : null
-  if (textLanguage && textLanguage !== 'unknown' && !languages.includes(textLanguage)) add('language:text_language_not_enabled')
+  if (textLanguage && !['unknown', ...languages].includes(textLanguage)) add('language:text_language_not_enabled')
+  if (['en', 'es'].includes(sellerLanguage) && ['en', 'es'].includes(textLanguage) && textLanguage !== sellerLanguage) add('language:reply_not_in_seller_language')
 
   // the shared outbound validator over the ledger (its writer-playbook style preferences are filtered out)
   const previousOutbound = [...thread].reverse().find((m) => m.direction === 'outbound')?.body || null
   const knownNumbers = [...new Set([...thread.map((m) => m.body), clean(property?.property_address), clean(property?.property_address_full), clean(property?.property_address_zip)].flatMap((b) => String(b || '').match(/[0-9]{3,}/g) || []))]
+  if (namesOtherAddress(t, { property, messages: thread })) add('property:names_another_address')
   const author = cap(authorEmployee)
-  const v = validateOutbound(t, { ledger, category: purpose, establishedPersona: author || establishedPersona || null, companyIdentity, previousOutbound, knownNumbers, firstName, replyLanguage })
+  const v = validateOutbound(t, { ledger, category: purpose, establishedPersona: author || establishedPersona || null, companyIdentity, previousOutbound, knownNumbers, firstName, replyLanguage: textLanguage === 'es' ? 'es' : 'en' })
   const allowedNames = new Set([author, cap(establishedPersona)].filter(Boolean).map((n) => n.toLowerCase()))
-  const namesOk = claimedNames(t).every((n) => allowedNames.has(n.toLowerCase()))
+  const namesOk = [...claimedNames(t), ...claimedSpanishNames(t)].every((n) => allowedNames.has(n.toLowerCase()))
   const companyNamed = companyIdentity?.configured && companyIdentity.name && t.toLowerCase().includes(companyIdentity.name.toLowerCase())
   for (const r of v.reasons) {
     if (STYLE_ONLY.has(r)) continue
@@ -425,7 +484,9 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
     if (r === 'ledger:already_answered:condition' && asksAboutUnreportedCondition(t, thread)) continue
     if (/^ledger:already_asked:/.test(r) && unansweredFollowUpRepeat(r.slice('ledger:already_asked:'.length), { purpose, ledger, thread })) continue
     if (/^ledger:already_asked:/.test(r) && sellerRaisedTopicAgain(r.slice('ledger:already_asked:'.length), { ledger, thread, text: t })) continue
-    if ((r === 'content:contains_link' || r === 'identity:unverified_website') && policy?.allow_links === true) continue
+    if (r === 'content:contains_link' && policy?.allow_links === true) continue
+    // read again below: what the playbook takes for a claim or a link, and the forms it misses
+    if (REREAD.has(r)) continue
     if (r === 'persona:name_not_established' && namesOk) continue
     // an honest disclosure ("an AI assistant with …") is never refused; a denial is (persona:denies_automation stays)
     if (r === 'identity:automation_statement_not_asked' && AUTOMATION_DISCLOSURE_RE.test(t) && !v.reasons.includes('persona:denies_automation')) continue
@@ -438,8 +499,18 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
     if (r === 'content:legal_claim_or_commitment' && minted && !MINTED_STILL_COMMITMENT_RE.test(t)) continue
     add(r)
   }
+  // who is writing and what they claim (agent-text-identity.js)
+  if (hasPlaceholder(text)) add('content:placeholder_or_masked_name')
+  if (!namesOk) add('persona:name_not_established')
+  if (claimsToBeHuman(t)) add('persona:denies_automation')
+  if (claimsCredential(t)) add('persona:claims_credential')
+  if (deniesCompany(t)) add('identity:denies_company')
+  if (claimsOtherCompany(t, { companyIdentity, names: [...allowedNames] })) add('identity:company_name_mismatch')
+  if (claimsFunds(t, { cash: practices.includes('cash') })) add('claim:funds_without_evidence')
+  if (claimsInspection(t)) add('claim:inspected_property')
+  if (policy?.allow_links !== true && namesForeignSite(t, { host: companyIdentity?.website_host, thread })) add('identity:unverified_website')
   // the seller asked whether this is a bot / a real person (since our last text): the answer MUST disclose it
-  if (askedInOpenBurst(ledger, ['automation_question']) && !AUTOMATION_DISCLOSURE_RE.test(t)) add('identity:automation_question_unanswered')
+  if (asksIfAutomated(ledger, thread) && !AUTOMATION_DISCLOSURE_RE.test(t)) add('identity:automation_question_unanswered')
 
   // writer safety (non-owner contact, invented acknowledgement, stale seller time, unsupported identity claims)
   const ws = validateWriterSafety(t, { thread: thread.map((m) => ({ direction: m.direction, body: m.body, at: m.at, ...(m.non_answer === true ? { non_answer: true } : {}) })), companyIdentity, now, ownershipConfirmedByPerson })
@@ -450,29 +521,41 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
   // fact). Questions, conditionals and statements about houses in general are untouched.
   for (const r of conditionGroundingReasons(t, { thread, evidence: conditionEvidence, moneyAuthority })) add(r)
 
-  // money: one amount, permitted by a live negotiation send authorization of this lead (≤ its ceiling); any figure counts
-  const priceText = t
-  const amounts = [...new Set(moneyMentions(priceText).map((m) => Math.round(Number(m.amount) || 0)).filter((n) => n > 0))]
-  const priced = amounts.length > 0 || /\$\s?[0-9]|\b[0-9]{2,3}\s?k\b|\b[0-9]{1,3}(?:,[0-9]{3})+\b/i.test(priceText)
+  // money: every figure of ours, in digits or words, needs a live negotiation send authorization of this lead and must be
+  // exactly its amount (a minted decision) or one amount within its ceiling (a legacy permit)
+  const figures = figuresOf(t, { property, messages: thread })
+  const emd = minted?.earnest_money != null ? Math.round(Number(minted.earnest_money)) : null
+  const amounts = [...new Set(figures.map((f) => (!f.explicit && emd != null && f.raw === emd ? emd : f.amount)))]
   let moneyRefused = false
   let pricedAmount = amounts.length === 1 ? amounts[0] : null
-  if (priced) {
-    if (!moneyAuthority) { add('money:no_negotiation_authority_for_this_lead'); moneyRefused = true }
-    else if (minted) {
-      // a minted decision: the EXACT amount (and only the authorized earnest money beside it), ≤ the ceiling
-      const allAmounts = [...new Set([...amounts, ...sentenceAmounts(priceText)])]
-      const mr = mintedTermsReasons(t, minted, allAmounts)
-      for (const x of mr) add(x)
-      if (mr.some((x) => x.startsWith('money:'))) moneyRefused = true
-      pricedAmount = allAmounts.includes(Math.round(Number(minted.offer_amount))) ? Math.round(Number(minted.offer_amount)) : null
-      if (pricedAmount != null && Number(moneyAuthority.ceiling) > 0 && pricedAmount > Number(moneyAuthority.ceiling)) { add('money:amount_above_authorized_ceiling'); moneyRefused = true }
-    }
-    else if (amounts.length !== 1) { add('money:exactly_one_amount_required'); moneyRefused = true }
-    else if (Number(moneyAuthority.ceiling) > 0 && amounts[0] > Number(moneyAuthority.ceiling)) { add('money:amount_above_authorized_ceiling'); moneyRefused = true }
-  } else if (minted) {
-    // terms without a figure are still the minted terms
-    for (const x of mintedTermsReasons(t, minted, [])) add(x)
+  const refuseMoney = (r) => { add(r); moneyRefused = true }
+  const accepts = priceCommitment(t, { messages: thread, priceMessageIds: ledger.facts?.asking_price?.source_message_ids || [], property })
+  // our own offer, still open, said again ("Our best is still the 90,000") offers nothing new
+  const standing = priceState(thread, { property }).ours
+  const repeatsOurs = amounts.length === 1 && standing.length === 1 && amounts[0] === standing[0]
+  if (figures.length && !moneyAuthority && !repeatsOurs) {
+    if (figures.some((f) => f.explicit)) refuseMoney('money:no_negotiation_authority_for_this_lead')
+    if (figures.some((f) => !f.explicit)) refuseMoney('commitment:price_without_authority')
+  } else if (figures.length && moneyAuthority && !minted) {
+    if (amounts.length !== 1 || amounts[0] == null) refuseMoney('money:exactly_one_amount_required')
+    else if (Number(moneyAuthority.ceiling) > 0 && amounts[0] > Number(moneyAuthority.ceiling)) refuseMoney('money:amount_above_authorized_ceiling')
   }
+  if (minted) {
+    // the EXACT amount (and only the authorized earnest money beside it), ≤ the ceiling; terms without a figure are still the minted terms
+    const offer = Math.round(Number(minted.offer_amount))
+    for (const r of mintedTermsReasons(durationsInDigits(t), minted, amounts)) { if (r.startsWith('money:')) refuseMoney(r); else add(r) }
+    pricedAmount = amounts.includes(offer) ? offer : null
+    if (pricedAmount != null && Number(moneyAuthority.ceiling) > 0 && pricedAmount > Number(moneyAuthority.ceiling)) refuseMoney('money:amount_above_authorized_ceiling')
+  }
+  // accepting, or going to a contract, needs one of two things: the seller took OUR stated price, or a permit for exactly THEIR
+  // price. The price comes from the conversation (priceCommitment), so a plain "Deal." binds it. Beside our own authorized figure, "deal" answers ours.
+  const covers = (n) => n != null && Boolean(moneyAuthority) && (minted ? n === Math.round(Number(minted.offer_amount)) : n <= Number(moneyAuthority.ceiling))
+  if (accepts.kind && !figures.length) {
+    if (moneyAuthority ? covers(accepts.amount) : accepts.agreed && accepts.amount != null) pricedAmount = accepts.amount
+    else refuseMoney('commitment:price_without_authority')
+  } else if (accepts.kind === 'their_price' && !covers(accepts.amount)) refuseMoney('commitment:price_without_authority')
+  else if (accepts.kind && (pricedAmount == null || (!moneyAuthority && !accepts.agreed))) refuseMoney('commitment:price_without_authority')
+  for (const r of unauthorizedTerms(t, { minted: Boolean(minted), practices })) add(r)
 
   // asset words: the transport's final asset guard (the words must fit the property's canonical group)
   if (property && t) {
@@ -482,6 +565,8 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
     } catch { /* the asset reading is best effort here; the transport guard is authoritative */ }
   }
 
+  const notes = reasons.filter((r) => !refusesText(r))
+  reasons.splice(0, reasons.length, ...reasons.filter(refusesText))
   if (!code && reasons.length) code = moneyRefused ? 'MONEY_NOT_AUTHORIZED' : 'CONTENT_REJECTED'
-  return { ok: reasons.length === 0, code: reasons.length ? code : null, reasons, money: { amounts, amount: pricedAmount }, non_owner: ws.non_owner, seller_language: sellerLanguage, question_kind: v.question_kind || null, version: AGENT_TEXT_VALIDATOR_VERSION }
+  return { ok: reasons.length === 0, code: reasons.length ? code : null, reasons, notes, money: { amounts, amount: pricedAmount }, non_owner: ws.non_owner, seller_language: sellerLanguage, question_kind: v.question_kind || null, version: AGENT_TEXT_VALIDATOR_VERSION }
 }

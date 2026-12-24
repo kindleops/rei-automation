@@ -11,7 +11,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { validateAgentText } from '../../src/lib/domain/conversation-ai/agent-text-validator.js'
+import { validateAgentText } from '../helpers/agent-text-readings.mjs'
 import { normalizeCompanyIdentity } from '../../src/lib/domain/conversation-ai/company-identity.js'
 import { agentTextPurposeVerdict, agentTextScopeVerdict, agentTextCapVerdict, DEFAULT_AGENT_TEXT_POLICY, AGENT_TEXT_PURPOSES } from '../../src/lib/domain/outreach/agent-text.js'
 import { transportContentReasons, TEXTGRID_BLANK_GREETING_RE, TEXTGRID_UNRESOLVED_PLACEHOLDER_RE, RUNNER_BLANK_GREETING_GUARD_RE, RUNNER_BLANK_GREETING_INLINE_RE } from '../../src/lib/domain/messaging/transport-content-rules.js'
