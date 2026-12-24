@@ -131,3 +131,8 @@ test('a call refusal that asks for a text instead stays a channel preference in 
   }
   for (const t of ['no me ande llamando', 'no me anden llamando ni escribiendo']) assert.equal(isStopRequest(t), true, t)
 })
+
+test('"do not press me" followed by a reason to wait is not a refusal of contact', () => {
+  for (const t of ['no me insistan, lo voy a pensar', 'No insista, déjeme pensarlo']) assert.equal(isStopRequest(t), false, t)
+  for (const t of ['Ya no insista, no vendo', 'no insistan más', 'No me insista']) assert.equal(isStopRequest(t), true, t)
+})

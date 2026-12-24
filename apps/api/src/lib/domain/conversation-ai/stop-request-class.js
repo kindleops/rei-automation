@@ -315,6 +315,8 @@ function esHostileMatch(view) {
       } else if (kind === 'bare' || kind === 'exclaim') {
         if (question || !ES_VOCATIVE_TAIL.test(r)) continue;
         if (kind === 'exclaim' && ES_DEAL_TALK.test(view)) continue;
+        // "no me insistan, lo voy a pensar" asks for time; "ya no insista", "no insistan más" or nothing else said is a stop
+        if (/insist\w+$/.test(said) && !/\bya\s*$/.test(before) && !ES_INTENSIFIER.test(r) && /[a-z0-9]/.test(view.slice(end + rest.length))) continue;
       } else if (kind === 'leave') {
         // the whole clause is the dismissal: "váyase preparando", "mi hijo ... lárguese" are something else
         // "váyase a la verga" is the insult "vete a la verga": never a stop on its own
