@@ -4,7 +4,8 @@
 import '../helpers/critical-test-environment.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { offerTermsSentences, validateAgentText } from '../../src/lib/domain/conversation-ai/agent-text-validator.js'
+import { validateAgentText } from '../helpers/agent-text-readings.mjs'
+import { offerTermsSentences } from '../../src/lib/domain/conversation-ai/agent-text-validator.js'
 import { normalizeCompanyIdentity } from '../../src/lib/domain/conversation-ai/company-identity.js'
 import { DEFAULT_AGENT_TEXT_POLICY } from '../../src/lib/domain/outreach/agent-text.js'
 

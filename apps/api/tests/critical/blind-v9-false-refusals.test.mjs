@@ -11,7 +11,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { buildCanonicalLedger, declinesSelling, LOWBALL_OBJECTION_RE } from '../../src/lib/domain/conversation-ai/fact-ledger.js'
-import { validateAgentText } from '../../src/lib/domain/conversation-ai/agent-text-validator.js'
+import { validateAgentText } from '../helpers/agent-text-readings.mjs'
 import { normalizeCompanyIdentity } from '../../src/lib/domain/conversation-ai/company-identity.js'
 import { DEFAULT_AGENT_TEXT_POLICY } from '../../src/lib/domain/outreach/agent-text.js'
 

@@ -2532,7 +2532,9 @@ async function processSupabaseQueueItem(resolved_queue_row, deps = {}) {
     // The final boundary: a template-backed body must describe the property's
     // asset type. A single-family owner never receives storage, retail or
     // "how many units" language, whichever path chose the template.
-    if (!manual_inbox_send) {
+    // An agent's own text is not a template: its author read the property (founder 2026-12-24, wording never holds an
+    // agent's reply), so only template-backed rows are judged here.
+    if (!manual_inbox_send && !agent_text_gate.applies) {
       const asset_guard = await evaluateTemplateAssetGuard({
         supabase: getSupabase(deps),
         queue_row,

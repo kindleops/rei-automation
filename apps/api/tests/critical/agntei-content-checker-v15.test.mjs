@@ -12,7 +12,7 @@ import assert from 'node:assert/strict'
 
 import { agentTextPurposeVerdict, pendingSellerMessage } from '../../src/lib/domain/outreach/agent-text.js'
 import { loadThreadHistory } from '../../src/lib/domain/outreach/agent-message.js'
-import { validateAgentText } from '../../src/lib/domain/conversation-ai/agent-text-validator.js'
+import { validateAgentText } from '../helpers/agent-text-readings.mjs'
 import { sellerWroteSinceOurLast, validateWriterSafety } from '../../src/lib/domain/conversation-ai/writer-safety.js'
 import { OWN_CONFIRM_RE } from '../../src/lib/domain/conversation-ai/fact-ledger.js'
 

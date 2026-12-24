@@ -207,6 +207,57 @@ const NOT_OWNER_VALUES = new Set(['denied', 'former_owner'])
 const clean = (v) => String(v ?? '').trim()
 const cap = (s) => clean(s).split(/[\s._-]+/)[0].replace(/^./, (c) => c.toUpperCase())
 
+// ── WHAT STOPS A TEXT (founder 2026-12-24: "Remove all the fucking rules … It's better to send the message than not send the
+// message at all. … Obviously … don't send the wrong message … The right offer"). Wording, style, stage order, topic, language
+// and self-description readings are ADVISORY: reported in `notes`, never a refusal. A text is refused only when it would reach
+// the WRONG PERSON (opt-out, wrong number, not the owner), name another PROPERTY, carry WRONG MONEY (a figure, price commitment or term that is not the
+// authorized decision), is NOT A MESSAGE (empty, over the length, a placeholder, a test), or states something FALSE about who is
+// writing (another name or company, a denial of being automated or no answer to that question, funds or an inspection that did
+// not happen, a link that is not ours).
+const REFUSES = new Set([
+  'length:empty', 'length:over_320_characters', 'content:not_a_message', 'content:contains_link', 'identity:unverified_website',
+  'inbound:opt_out', 'inbound:wrong_number_or_not_owner', 'non_owner:reply_to_non_owner_contact',
+  'commitment:binding_outside_standing_policy', 'commitment:price_without_authority',
+  'persona:denies_automation', 'identity:automation_question_unanswered', 'persona:name_not_established', 'identity:company_name_mismatch',
+  'property:names_another_address', 'claim:inspected_property', 'claim:funds_without_evidence',
+])
+export const refusesText = (reason) => REFUSES.has(reason) || /^(?:transport|money|terms):/.test(String(reason))
+
+// A PRICE COMMITMENT without authority. Talking about an offer, a price or the numbers is ordinary conversation; what needs the
+// authorized decision is (1) a figure of ours, in digits or words, (2) a promise to pay the seller's price, whatever it is, or
+// (3) agreeing to the price the seller just stated.
+const NUMBER_WORD = '(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|half\\s+a|a|un|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|quince|veinte|treinta|cuarenta|cincuenta|sesenta|setenta|ochenta|noventa|cien|ciento|doscientos|trescientos|cuatrocientos|quinientos)'
+const WORDED_FIGURE_RE = new RegExp(`\\b(?:${NUMBER_WORD}|[0-9]+)[\\s-]+(?:hundred|thousand|grand|mil|million|millon(?:es)?|mill[oó]n(?:es)?)(?![\\p{L}])`, 'iu')
+const PAY_THEIR_PRICE_RE = /\b(?:pay|buy|take|do|match|meet|give\s+you)\b[^.?!]{0,30}?\b(?:what(?:ever)?\s+(?:you(?:'re|\s+are)?|the\s+price)\s*(?:ask\w*|want\w*|need\w*|say\w*|is)?|(?:your|the\s+full|full|the\s+asking|your\s+asking)\s+(?:asking\s+)?price)\b|(?:pag(?:ar|o|amos|ar[eé]|aremos)|compr(?:ar|o|amos|ar[eé]|aremos))[^.?!]{0,30}?(?:lo\s+que\s+(?:pid\p{L}*|quier\p{L}*)|su\s+precio)/iu
+const AGREES_TO_PRICE_RE = /\b(?:that|it|this|price|number)(?:'s|\s+is)?\s+works\b|\bworks\s+for\s+(?:me|us)\b|\bwe\s+can\s+(?:do|work\s+with|make)\s+(?:that|it|this)\b|\b(?:it'?s\s+a\s+|you(?:'ve|\s+have)\s+(?:got\s+)?a\s+)deal\b|^\s*(?:deal|agreed)\b|\btrato\s+hecho\b|\bde\s+acuerdo\b|\bpodemos\s+hacer\s+eso\b/iu
+const STREET_RE = /\b([0-9]{1,6})(?:\s+(?:[NSEW]\.?|North|South|East|West))?(?:\s+(?:\p{Lu}[\p{L}'.-]*|[0-9]+(?:st|nd|rd|th)|MLK)){1,4}?\s+(?:St|Street|Ave|Avenue|Rd|Road|Dr|Drive|Ln|Lane|Blvd|Boulevard|Ct|Court|Pl|Place|Ter|Terrace|Way|Cir|Circle|Pkwy|Parkway|Hwy|Highway|Trl|Trail)\b\.?/gu
+const HOUSE_RE = /(?<!\b(?:at|for|is|offer|pay|do|of|to)\s)(?<![$\d.,])\b[0-9]{2,6}\s+(?:[NSEW]\.?\s+)?(?=\p{Lu}\p{Ll})/gu
+const COUNT_RE = /\b[0-9]{1,5}(?:[.,][0-9]+)?[\s-]*(?:%|percent|beds?|bedrooms?|br|baths?|bathrooms?|ba|units?|doors?|plex|acres?|sq\.?\s*(?:ft|feet)|square\s+feet|stor(?:y|ies)|cars?|months?|years?|yrs?|kids?|people|times?|recámaras?|cuartos?|baños?|unidades|meses|años?)(?![\p{L}])|\b(?:19|20)[0-9]{2}\b|\b[0-9]{1,3}(?:st|nd|rd|th)\b/giu
+// A text naming a street address that is neither this property nor anywhere in the conversation is about somebody else's house.
+export function namesOtherAddress(text, { property = null, knownNumbers = [] } = {}) {
+  if (!clean(property?.property_address)) return false
+  return [...String(text ?? '').matchAll(STREET_RE)].some((m) => !knownNumbers.includes(m[1]) && !clean(property.property_address).split(/\s+/).includes(m[1]))
+}
+export function priceCommitmentWithoutAuthority(text, { property = null } = {}) {
+  let t = String(text ?? '').replace(/[’]/g, "'")
+  const line = clean(property?.property_address).split(',')[0]
+  const house = /^\s*([0-9]{1,6})\b/.exec(line)?.[1]
+  t = t.replace(STREET_RE, ' ')
+  // this property's own address, however it is written ("3852 e lake")
+  const street = /^\s*[0-9]{1,6}\s+(\S+)/.exec(line)?.[1]
+  if (house && street) t = t.replace(new RegExp(`\\b${house}\\s+${street.replace(/[^\p{L}\p{N}]/gu, '.')}`, 'giu'), ' ')
+  // a house number with a street named without its suffix ("839 W Olive would sell"): never directly after a price preposition
+  t = t.replace(HOUSE_RE, ' ')
+  if (WORDED_FIGURE_RE.test(t)) return true
+  for (const sentence of t.split(/(?<=[.?!])\s+/)) {
+    if (PAY_THEIR_PRICE_RE.test(sentence) && !/\?\s*$/.test(sentence)) return true
+    // a bare number (no $) beside our offer / price / purchase words is a figure ("our offer is 90", "we could buy it at 250")
+    if ((OFFER_TERMS_RE.test(sentence) || OFFER_TERMS_ES_RE.test(sentence) || PAY_PROMISE_RE.test(sentence) || COMMIT_ANYWHERE_RE.test(sentence))
+      && figureAfterPreposition(sentence.replace(COUNT_RE, ' '))) return true
+  }
+  return false
+}
+
 /**
  * @param {string} body the agent's exact text
  * @param {object} o
@@ -365,13 +416,14 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
   for (const r of transportContentReasons(text, { profile: 'agent_text' })) add(r)
   if (/[–—]/.test(text)) add('style:em_or_en_dash')
   // not a message to a person: a test, a placeholder, a fragment, or a "correction" of an earlier text
-  if (t && (NOT_A_MESSAGE_RE.test(t) || t.split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length < 3)) add('content:not_a_message')
+  if (t && (NOT_A_MESSAGE_RE.test(t) || !/[\p{L}\p{N}]/u.test(t))) add('content:not_a_message')
   if (CORRECTION_RE.test(t)) add('content:correction_of_earlier_text')
   // an implied commitment: an offer, a team's review or a call that will follow (none is the agent's to promise)
   if (IMPLIED_COMMITMENT_RE.test(t)) add('commitment:implied_offer_review_or_call')
   if (HANDOFF_RE.test(t)) add('commitment:implied_handoff_to_person')
   if (FORTHCOMING_RE.test(t)) add('commitment:implied_forthcoming_offer_or_date')
   if (!moneyAuthority && offerTermsSentences(t).length) add('commitment:offer_price_or_terms_without_authority')
+  if (!moneyAuthority && priceCommitmentWithoutAuthority(t, { property })) add('commitment:price_without_authority')
   if (DATA_SOURCE_RE.test(t)) add('claim:data_source_not_backed')
   // the company's buying practices: stated only when the owner configured them as true
   // …or when the minted decision itself authorizes exactly that term (its own check below is exact)
@@ -383,7 +435,7 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
     ...(Number(minted.closing_days) > 0 ? ['fast_close'] : []),
   ] : []
   for (const [key, re] of PRACTICE_CLAIMS) if (re.test(t) && !(companyIdentity?.practices || []).includes(key) && !mintedPractices.includes(key)) add(`identity:company_practice_not_configured:${key}`)
-  if (minted && BINDING_RE.test(t)) add('commitment:binding_outside_standing_policy')
+  if (BINDING_RE.test(t)) add('commitment:binding_outside_standing_policy')
 
   // the thread: its canonical fact ledger (deterministic; no model) and its latest seller message
   const thread = (messages || []).filter((m) => m && m.id)
@@ -408,6 +460,7 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
   // the shared outbound validator over the ledger (its writer-playbook style preferences are filtered out)
   const previousOutbound = [...thread].reverse().find((m) => m.direction === 'outbound')?.body || null
   const knownNumbers = [...new Set([...thread.map((m) => m.body), clean(property?.property_address), clean(property?.property_address_full), clean(property?.property_address_zip)].flatMap((b) => String(b || '').match(/[0-9]{3,}/g) || []))]
+  if (namesOtherAddress(t, { property, knownNumbers })) add('property:names_another_address')
   const author = cap(authorEmployee)
   const v = validateOutbound(t, { ledger, category: purpose, establishedPersona: author || establishedPersona || null, companyIdentity, previousOutbound, knownNumbers, firstName, replyLanguage })
   const allowedNames = new Set([author, cap(establishedPersona)].filter(Boolean).map((n) => n.toLowerCase()))
@@ -482,6 +535,11 @@ export function validateAgentText(body, { purpose = null, messages = [], policy 
     } catch { /* the asset reading is best effort here; the transport guard is authoritative */ }
   }
 
+  // agreeing to the price the seller just stated is our price commitment too
+  if (!moneyAuthority && reasons.includes('content:implies_acceptance_of_stated_price') && AGREES_TO_PRICE_RE.test(t)) add('commitment:price_without_authority')
+
+  const notes = reasons.filter((r) => !refusesText(r))
+  reasons.splice(0, reasons.length, ...reasons.filter(refusesText))
   if (!code && reasons.length) code = moneyRefused ? 'MONEY_NOT_AUTHORIZED' : 'CONTENT_REJECTED'
-  return { ok: reasons.length === 0, code: reasons.length ? code : null, reasons, money: { amounts, amount: pricedAmount }, non_owner: ws.non_owner, seller_language: sellerLanguage, question_kind: v.question_kind || null, version: AGENT_TEXT_VALIDATOR_VERSION }
+  return { ok: reasons.length === 0, code: reasons.length ? code : null, reasons, notes, money: { amounts, amount: pricedAmount }, non_owner: ws.non_owner, seller_language: sellerLanguage, question_kind: v.question_kind || null, version: AGENT_TEXT_VALIDATOR_VERSION }
 }
