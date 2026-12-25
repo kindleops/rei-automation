@@ -15,6 +15,10 @@ const nextConfig = {
     // parent node_modules -- but the container copies the standalone directory
     // alone, where the same bundle would fail with MODULE_NOT_FOUND.
     outputFileTracingRoot: path.join(__dirname, "../../"),
+    // Server code ships as written. Next 14's SWC minifier corrupts a plain template literal that is folded
+    // into a join/concat (`\\b` becomes a backslash + backspace), so a RegExp built that way throws on load or
+    // silently never matches in production only. 2026-12-25: every agent text failed this way (HANDLER_ERROR).
+    serverMinification: false,
   },
   // CORS is handled by src/middleware.js which supports per-origin allowlisting,
   // proper OPTIONS preflight (204), and Authorization header.
