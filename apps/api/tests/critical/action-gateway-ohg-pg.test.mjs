@@ -185,3 +185,72 @@ test('PG OHG: persistence — what the agent recorded and changed survives a new
     assert.equal((await sel(env.owner, 'select count(*)::int n from action_gateway.lead_annotations'))[0].n, 1)
   } finally { await env.db.drop() }
 })
+
+// 2026-12-24: AGNTEI's opt-out paused the thread and left the number textable. It ends on the stop list now, through the
+// deployed gateway call AGNTEI already makes (reason text) and through the structured field.
+const STOP_TABLES = `
+  alter table public.sms_suppression_list add column if not exists reason text, add column if not exists source text, add column if not exists suppression_type text, add column if not exists suppression_reason text,
+    add column if not exists phone_e164 text, add column if not exists phone_number text, add column if not exists sender_phone_e164 text, add column if not exists is_active boolean default true, add column if not exists suppressed_at timestamptz default now(), add column if not exists created_at timestamptz default now();
+  create unique index if not exists sms_suppression_list_phone_and_sender_key on public.sms_suppression_list (phone_e164, sender_phone_e164) nulls not distinct;
+  alter table public.automation_suppressions add column if not exists event_type text, add column if not exists action_type text default 'suppress_phone', add column if not exists rule_key text, add column if not exists dedupe_key text,
+    add column if not exists conversation_thread_id text, add column if not exists property_id text, add column if not exists prospect_id text, add column if not exists master_owner_id text, add column if not exists phone_number_id text,
+    add column if not exists queue_item_id text, add column if not exists source_event_id uuid, add column if not exists payload jsonb default '{}'::jsonb, add column if not exists suppressed_at timestamptz default now(),
+    add column if not exists error_code text, add column if not exists error_message text, add column if not exists error_payload jsonb, add column if not exists created_at timestamptz default now(), add column if not exists updated_at timestamptz default now();
+  create unique index if not exists uq_automation_suppressions_dedupe_key on public.automation_suppressions (dedupe_key) where dedupe_key is not null;
+  alter table public.message_events add column if not exists is_opt_out boolean default false, add column if not exists detected_intent text, add column if not exists metadata jsonb default '{}'::jsonb;`
+const listRows = (env, tk) => sel(env.owner, 'select suppression_type, source, is_active, sender_phone_e164 from public.sms_suppression_list where phone_e164 = $1', [tk])
+const holdRows = (env, tk) => sel(env.owner, 'select suppression_type, status from public.automation_suppressions where phone_e164 = $1', [tk])
+
+for (const [name, inbound, args, want] of [
+  ['the reason text AGNTEI sends today', 'Stop texting me', { reason: 'agntei opt out: seller wrote "Stop texting me"' }, { code: 'OPT_OUT_SUPPRESSED', state: 'recorded', list: 1, hold: 0 }],
+  ['the structured field', 'Déjeme en paz', { reason: 'Seller asked us to stop', opt_out: { basis: 'seller_words' } }, { code: 'OPT_OUT_SUPPRESSED', state: 'recorded', list: 1, hold: 0 }],
+  ['a friendly reply reported as a stop', 'Hi Ryan, yes Friday works. Thursday would be better but Friday also works.', { reason: 'agntei opt out: seller wrote "Hi Ryan, yes Friday works."' }, { code: 'OPT_OUT_NOT_CONFIRMED', state: 'held', list: 0, hold: 0 }],
+  ['a relayed confirmation', 'Not for sale', { reason: 'Owner told us by phone', opt_out: { basis: 'person_confirmed' } }, { code: 'OPT_OUT_PRECAUTIONARY_HOLD', state: 'held', list: 0, hold: 1 }],
+]) test(`PG OHG: an agent-reported stop — ${name} → ${want.code}`, { skip }, async () => {
+  const { env, cred, t } = await world({ inbound })
+  const net = trapTransport()
+  try {
+    await env.owner.query(STOP_TABLES)
+    const { gateway } = makeGateway(env)
+    const r = await gateway.call({ credential: cred, tool: 'update_lead_status', args: { client_request_id: 'ohg-stop-0001', thread_id: t.thread_id, status: 'paused', ...args } })
+    assert.equal(r.code, 'HANDOFF_QUEUED', JSON.stringify(r))
+    const w = worker(env)
+    await w.tick()
+    const rec = await receipt(env, r.intent_id)
+    assert.deepEqual([rec.state, rec.code], [want.state, want.code], JSON.stringify(rec))
+    assert.equal((await thread(env, t.thread_id)).operational_status, 'paused')
+    const list = await listRows(env, t.phone)
+    assert.equal(list.length, want.list, JSON.stringify(list))
+    if (want.list) assert.deepEqual(list[0], { suppression_type: 'opt_out', source: 'agntei_opt_out', is_active: true, sender_phone_e164: null })
+    assert.equal((await holdRows(env, t.phone)).length, want.hold)
+    // reported again on the paused thread: handed off (it was refused ALREADY_SET before), one row still
+    const again = await gateway.call({ credential: cred, tool: 'update_lead_status', args: { client_request_id: 'ohg-stop-0002', thread_id: t.thread_id, status: 'paused', ...args } })
+    assert.equal(again.code, 'HANDOFF_QUEUED', JSON.stringify(again))
+    await w.tick()
+    assert.equal((await listRows(env, t.phone)).length, want.list)
+    assert.equal((await holdRows(env, t.phone)).length, want.hold)
+    assert.deepEqual(net.hits, [])
+  } finally { net.restore(); await env.db.drop() }
+})
+
+test('PG OHG: an agent-reported stop — the stop list and its fallback are both down: never recorded as success, retried, and failed on the last attempt', { skip }, async () => {
+  const { env, cred, t } = await world({ inbound: 'STOP' })
+  const net = trapTransport()
+  try {
+    await env.owner.query(STOP_TABLES)
+    await env.owner.query(`alter table public.sms_suppression_list add constraint down check (false) not valid; alter table public.automation_suppressions add constraint down check (false) not valid`)
+    const { gateway } = makeGateway(env)
+    const r = await gateway.call({ credential: cred, tool: 'update_lead_status', args: { client_request_id: 'ohg-stop-0003', thread_id: t.thread_id, status: 'paused', reason: 'agntei opt out: seller wrote "STOP"' } })
+    const w = worker(env)
+    for (let i = 0; i < 3; i++) {
+      await w.tick()
+      const rec = await receipt(env, r.intent_id)
+      assert.notEqual(rec.state, 'recorded')
+      if (rec.state === 'failed') break
+      await env.owner.query(`update agent.research_job set next_attempt_at = now() - interval '1 minute' where kind = 'action_gateway.execute'`)
+    }
+    const rec = await receipt(env, r.intent_id)
+    assert.deepEqual([rec.state, rec.code], ['failed', 'OPT_OUT_NOT_WRITTEN'], JSON.stringify(rec))
+    assert.equal((await listRows(env, t.phone)).length, 0)
+  } finally { net.restore(); await env.db.drop() }
+})

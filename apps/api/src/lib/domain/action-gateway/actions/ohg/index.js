@@ -24,6 +24,7 @@ import { TIERS } from '../../constants.js'
 import { client, CODE, TEXT } from '../t2/_schema.js'
 import { cleanText, holdVerdict, neverReviveCode, deny, allow, mustThread, threadResource, AGENT_TEMPERATURES, TEMPERATURE_BASES } from '../t2/shared.js'
 import { temperatureRuleVerdict } from '../t2/update-lead-temperature.js'
+import { parseAgentOptOut, AGENT_OPT_OUT_BASES } from '../../../compliance/agent-opt-out.js'
 
 export const OHG_DOMAIN_WRITE = 'action_gateway_dw_ohg'
 export const OHG_RUNTIME_KIND = 'action_gateway.execute'
@@ -45,8 +46,9 @@ export const SET_TEMPERATURE_SPEC = Object.freeze({
 })
 export const UPDATE_STATUS_SPEC = Object.freeze({
   ...base('update_lead_status'), name: 'update_lead_status', title: 'Update a lead\'s operational status',
-  description: 'Set a thread\'s operational status (active_communication, waiting_on_seller, follow_up_due, needs_review, snoozed, paused) through the canonical lead-state registry as an AI change. Reversible and autonomous under a standing grant; a held thread refuses; never a stage, a disposition or a contactability state.',
-  input: obj({ ...client, thread_id: UUID, status: enumOf(AGENT_STATUSES), reason: TEXT(240, 3) }, ['client_request_id', 'thread_id', 'status', 'reason']),
+  description: 'Set a thread\'s operational status (active_communication, waiting_on_seller, follow_up_due, needs_review, snoozed, paused) through the canonical lead-state registry as an AI change. Reversible and autonomous under a standing grant; a held thread refuses; never a stage, a disposition or a contactability state. Reporting that the seller asked us to stop: status paused with opt_out { basis, message_id of the seller\'s own message }; LeadCommand then reads the seller\'s messages itself and puts the number on the stop list, holds it for a person, or answers that nothing the seller wrote supports it (see the receipt).',
+  input: obj({ ...client, thread_id: UUID, status: enumOf(AGENT_STATUSES), reason: TEXT(240, 3),
+    opt_out: obj({ basis: enumOf(AGENT_OPT_OUT_BASES), message_id: UUID }, ['basis']) }, ['client_request_id', 'thread_id', 'status', 'reason']),
   limits: { per_min: 20 }, touches: ['agent_runtime_job'],
   wraps: wraps('handoff → action_gateway.execute → lead-state/patch-universal-lead-state#patchUniversalLeadState (operational_status, change_source ai)', 'apps/api/src/lib/ai/action-gateway-execution.js'),
 })
@@ -84,7 +86,7 @@ export const ANNOTATIONS_READ_SPEC = Object.freeze({
 
 const leadStateLogic = (field, pick) => ({
   async resolve(input, { reads }) { return threadResource(await mustThread(reads, input.thread_id)) },
-  async params(input, resource) { return { thread_id: resource.id, op: field === 'lead_temperature' ? 'set_lead_temperature' : 'update_lead_status', runtime_kind: OHG_RUNTIME_KIND, [field]: pick(input), ...(input.basis ? { basis: input.basis } : {}), reason: cleanText(input.reason, 240) } },
+  async params(input, resource) { return { thread_id: resource.id, op: field === 'lead_temperature' ? 'set_lead_temperature' : 'update_lead_status', runtime_kind: OHG_RUNTIME_KIND, [field]: pick(input), ...(input.basis ? { basis: input.basis } : {}), ...(input.opt_out ? { opt_out: { basis: input.opt_out.basis, ...(input.opt_out.message_id ? { message_id: String(input.opt_out.message_id).toLowerCase() } : {}) } } : {}), reason: cleanText(input.reason, 240) } },
   async policy({ input, resource, services }) {
     let row
     try { row = await services.t2.thread(resource.id) } catch { return deny('THREAD_UNREADABLE', {}) } // the lead-state row (temperature, status, locks), as update_lead_temperature reads it
@@ -95,8 +97,13 @@ const leadStateLogic = (field, pick) => ({
       if (v) return deny(v.code, v.evidence)
     } else {
       const from = String(row?.operational_status || '').trim().toLowerCase() || null
-      if (from === input.status) return deny('ALREADY_SET', { status: input.status })
-      if (row?.manual_stage_lock === true) return deny('STAGE_LOCKED', { rule: 'operator_manual_stage_lock' })
+      if (input.opt_out && input.status !== 'paused') return deny('OPT_OUT_REQUIRES_PAUSED', { status: input.status })
+      // a reported seller stop is about the stop list, not only the status: a thread that is already paused, or whose
+      // stage an operator locked, still hands it off (the worker leaves a locked status alone). Holds are unchanged.
+      // Needs the website worker of the same release live FIRST (DEPLOY ORDER in compliance/agent-opt-out.js).
+      const stop = parseAgentOptOut(input)?.kind === 'opt_out'
+      if (from === input.status && !stop) return deny('ALREADY_SET', { status: input.status })
+      if (row?.manual_stage_lock === true && !stop) return deny('STAGE_LOCKED', { rule: 'operator_manual_stage_lock' })
     }
     const h = await holdVerdict(services, { threadKey: resource.refs.thread_key, threadId: resource.id, propertyId: resource.refs.property_id }, ['ai_action'])
     if (h) return h

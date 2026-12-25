@@ -28,6 +28,7 @@
 import { runtimeGate } from '@/lib/agent/runtime/runtime-service.js'
 import { getSystemValueFresh } from '@/lib/system-control.js'
 import { isStopRequest } from '@/lib/domain/conversation-ai/stop-request.js'
+import { parseAgentOptOut, settleAgentOptOut } from '@/lib/domain/compliance/agent-opt-out.js'
 import { reconcileUncertainAgentText, sweepUncertainAgentTextRows, healStaleInboundAllowance, releaseUnsentAgentText, releaseStrandedAgentTextAllowances, publishAgentTextDelivery, supersededDraftHashes, recoveryTextVerdict } from '@/lib/domain/outreach/agent-text-delivery.js'
 
 export const ACTION_EXECUTION_VERSION = 'lc.action-gateway-execution.v1'
@@ -58,7 +59,7 @@ async function rows(q) { const r = await q; if (r?.error) throw Object.assign(ne
  * @param {{ supabase: object, env?: object, provider?: object, trackerFor?: Function, r3deps?: object, readSwitch?: Function,
  *           now?: () => number, offerSendDeps?: object }} o
  */
-export function createGatewayExecution({ supabase, env = process.env, textgridLookup = null, textgridList = null, provider = null, trackerFor = null, r3deps = {}, readSwitch = null, now = () => Date.now(), offerSendDeps = {}, agentMessageDeps = {},
+export function createGatewayExecution({ supabase, env = process.env, textgridLookup = null, textgridList = null, provider = null, trackerFor = null, r3deps = {}, readSwitch = null, now = () => Date.now(), offerSendDeps = {}, agentMessageDeps = {}, optOutDeps = {},
   // the certified reply composes with LeadCommand's writer: RETIRED for agents (AGENT_COMPOSES_TEXT). Only a test that
   // exercises the retained code (links #28 / #31 without #32) turns it on.
   legacyComposerForTests = false } = {}) {
@@ -204,7 +205,12 @@ export function createGatewayExecution({ supabase, env = process.env, textgridLo
   /**
    * OHG: set_lead_temperature / update_lead_status through the ONE lead-state registry (patchUniversalLeadState) as an
    * AI change: dry run first (the registry's own rules: lock, enums, stage/opportunity guards), then the write; the
-   * receipt records the field, the change and the registry's verdict. Never a stage, never contactability.
+   * receipt records the field, the change and the registry's verdict. Never a stage, never contactability on the
+   * agent's word.
+   *
+   * A status write that reports a seller STOP (compliance/agent-opt-out.js) settles the stop FIRST: the seller's own
+   * messages decide whether the number goes on the stop list, is held for a person, or neither. The receipt then says
+   * what happened to the STOP; the status is a detail of it, and a list write that failed is never "recorded".
    */
   async function leadState(job) {
     const action = clean(job?.input?.action_intent_id) ? (await rpc(supabase, 'lc_seller_action_load', { p_intent_id: clean(job.input.action_intent_id) }))?.intent?.action : null
@@ -214,22 +220,39 @@ export function createGatewayExecution({ supabase, env = process.env, textgridLo
     const field = intent.action === 'update_lead_status' ? 'operational_status' : 'lead_temperature'
     const to = clean(intent.params?.[field])
     if (!to) { await record(id, job_id, 'failed', 'PARAMS_INVALID'); return { code: 'PARAMS_INVALID' } }
-    const [row] = await rows(supabase.from('inbox_thread_state').select('id,lead_temperature,operational_status,manual_temperature_lock').eq('id', thread.id).limit(1))
+    const claim = field === 'operational_status' ? parseAgentOptOut({ status: to, reason: intent.params?.reason, opt_out: intent.params?.opt_out }) : null
+    let stop = null
+    if (claim) {
+      try { stop = await settleAgentOptOut({ supabase, threadKey: thread.thread_key, claim }, optOutDeps) } catch (e) {
+        // evidence unreadable, or neither the list nor a fallback could be written: retry, and say so when it is the last try
+        if (!(Number(job?.attempt) >= Number(job?.max_attempts))) throw e
+        stop = { state: 'failed', code: code(e?.code) || 'OPT_OUT_NOT_WRITTEN', detail: { suppressed: false } }
+      }
+    }
+    const finish = async (state, c, detail = {}) => {
+      if (!stop) { await record(id, job_id, state, c, detail); return c }
+      await record(id, job_id, stop.state, stop.code, { ...stop.detail, field, status_applied: state === 'recorded', status_code: c })
+      return stop.code
+    }
+    const [row] = await rows(supabase.from('inbox_thread_state').select('id,lead_temperature,operational_status,manual_temperature_lock,manual_stage_lock').eq('id', thread.id).limit(1))
     if (field === 'lead_temperature' && row?.manual_temperature_lock === true) { await record(id, job_id, 'refused', 'TEMPERATURE_LOCKED'); return { code: 'TEMPERATURE_LOCKED' } }
+    // the gateway lets a stop through an already-paused or operator-locked thread; the status itself stays as it is there
+    if (stop && clean(row?.operational_status).toLowerCase() === to.toLowerCase()) return { code: await finish('recorded', 'ALREADY_SET'), field, to }
+    if (claim && row?.manual_stage_lock === true) return { code: await finish('refused', 'STAGE_LOCKED') }
     const { patchUniversalLeadState } = await import('@/lib/domain/lead-state/patch-universal-lead-state.js')
     const meta = { change_source: 'ai', reason: clean(intent.params?.reason).slice(0, 240), source_view: 'action_gateway', actor: `action_gateway:${intent.agent_id}`, requested_by_agent: intent.agent_id, intent_id: id,
       ...(field === 'lead_temperature' ? { temperature_reason: `agent_standing:${clean(intent.params?.basis) || 'unstated'}`, manual_temperature_lock: false } : {}) }
     const args = { threadKey: thread.thread_key, patch: { [field]: to }, meta, supabase }
     let dry
-    try { dry = await patchUniversalLeadState({ ...args, dryRun: true }) } catch (e) { if (process.env.T34_DEBUG) console.error('LEADSTATE_DRY', e); await record(id, job_id, 'failed', 'REGISTRY_DRY_RUN_FAILED', { error: brief(e?.message) }); return { code: 'REGISTRY_DRY_RUN_FAILED' } }
-    if (dry && dry.ok === false) { const c = code(dry.reason || dry.code || 'REGISTRY_REFUSED', 60).toUpperCase(); await record(id, job_id, 'refused', c, { registry: dry.reason || dry.code || null }); return { code: c } }
+    try { dry = await patchUniversalLeadState({ ...args, dryRun: true }) } catch (e) { if (process.env.T34_DEBUG) console.error('LEADSTATE_DRY', e); return { code: await finish('failed', 'REGISTRY_DRY_RUN_FAILED', { error: brief(e?.message) }) } }
+    if (dry && dry.ok === false) { const c = code(dry.reason || dry.code || 'REGISTRY_REFUSED', 60).toUpperCase(); return { code: await finish('refused', c, { registry: dry.reason || dry.code || null }) } }
     let res
-    try { res = await patchUniversalLeadState(args) } catch (e) { if (process.env.T34_DEBUG) console.error('LEADSTATE_WRITE', e); await record(id, job_id, 'failed', 'REGISTRY_WRITE_FAILED', { error: brief(e?.message) }); return { code: 'REGISTRY_WRITE_FAILED' } }
-    if (res && res.ok === false) { const c = code(res.reason || res.code || 'REGISTRY_REFUSED', 60).toUpperCase(); await record(id, job_id, 'refused', c, { registry: res.reason || res.code || null }); return { code: c } }
+    try { res = await patchUniversalLeadState(args) } catch (e) { if (process.env.T34_DEBUG) console.error('LEADSTATE_WRITE', e); return { code: await finish('failed', 'REGISTRY_WRITE_FAILED', { error: brief(e?.message) }) } }
+    if (res && res.ok === false) { const c = code(res.reason || res.code || 'REGISTRY_REFUSED', 60).toUpperCase(); return { code: await finish('refused', c, { registry: res.reason || res.code || null }) } }
     const [after] = await rows(supabase.from('inbox_thread_state').select('lead_temperature,operational_status').eq('id', thread.id).limit(1))
     const applied = clean(after?.[field]).toLowerCase() === to.toLowerCase()
-    await record(id, job_id, applied ? 'recorded' : 'failed', applied ? 'LEAD_STATE_RECORDED' : 'LEAD_STATE_NOT_APPLIED', { field, from: row?.[field] ?? null, to, changed: Boolean(res?.changed ?? applied) })
-    return { code: applied ? 'LEAD_STATE_RECORDED' : 'LEAD_STATE_NOT_APPLIED', field, to }
+    const c = await finish(applied ? 'recorded' : 'failed', applied ? 'LEAD_STATE_RECORDED' : 'LEAD_STATE_NOT_APPLIED', { field, from: row?.[field] ?? null, to, changed: Boolean(res?.changed ?? applied) })
+    return { code: c, field, to }
   }
 
   /**

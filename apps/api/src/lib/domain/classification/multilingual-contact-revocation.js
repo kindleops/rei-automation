@@ -56,13 +56,14 @@ import {
   EN_COMM_VERB, EN_COMM_NOUN, alternation, spanishFormsWithClitics, spanishView, matchUncertainStopWord,
   NEGATED_CONTINUATION_RE, CONTINUATION_COMM_OBJECT_RE, REVOCATION_MORPHOLOGY_VERSION,
 } from "./revocation-morphology.js";
+import { matchHostileRefusal } from "../conversation-ai/stop-request-class.js";
 
 // v3 (rc-8.5.21 v4 S1): Spanish families are GENERATED from verb lemma classes (revocation-morphology.js:
 // remove / stop / avoid / communication; every imperative, voseo, usted / ustedes, subjunctive and clitic
 // form), formal registers in every language, an English communication lexicon inside every language's
 // frames (code-switching), Cantonese in the Chinese family, uncertain whole-message stop-like words as a
 // possible opt-out, and the negated-continuation carve ("j'arrête pas de …", "no paro de …").
-export const MULTILINGUAL_CONTACT_REVOCATION_VERSION = "ml_contact_revocation_v3_2026_10_20";
+export const MULTILINGUAL_CONTACT_REVOCATION_VERSION = "ml_contact_revocation_v4_2026_12_24";
 export { REVOCATION_MORPHOLOGY_VERSION };
 
 export const REVOCATION_FAMILIES = Object.freeze({
@@ -626,6 +627,13 @@ export function analyzeContactRevocation(message = "") {
     const h = optHits[0];
     out.opt_out = { language: h.language, family: h.family, rule_id: ruleId(h.family, h.language), kind: "phrase", span: h.span, version: MULTILINGUAL_CONTACT_REVOCATION_VERSION };
   }
+  // a hostile refusal ("no anden chingando", "lárguense", "don't fucking text me") is the same request in other words, but
+  // only when it is the whole message. Said with anything else ("get outta here! 50k?", "ya no insistan, acepto") it is no
+  // reading; only a phrase that itself refuses our contact ("don't fucking text me again, ...") is a possible opt-out below
+  const hostile = !out.opt_out && !out.carved ? matchHostileRefusal(message) : null;
+  if (hostile) {
+    if (hostile.level === "confirmed") out.opt_out = { language: hostile.language, family: F.NO_CONTACT, rule_id: hostile.rule_id, kind: "phrase", span: hostile.span, version: MULTILINGUAL_CONTACT_REVOCATION_VERSION };
+  }
   const wrong = hits.find((h) => h.family === F.WRONG_NUMBER);
   if (wrong) out.wrong_number = { language: wrong.language, family: wrong.family, rule_id: ruleId(wrong.family, wrong.language), span: wrong.span, version: MULTILINGUAL_CONTACT_REVOCATION_VERSION };
 
@@ -654,6 +662,9 @@ export function analyzeContactRevocation(message = "") {
         break;
       }
     }
+  }
+  if (hostile?.level === "uncertain" && !out.opt_out && !out.wrong_number && !out.possible_opt_out) {
+    out.possible_opt_out = { language: hostile.language, family: F.POSSIBLE_OPT_OUT, rule_id: hostile.rule_id, token: hostile.span, version: MULTILINGUAL_CONTACT_REVOCATION_VERSION };
   }
   return out;
 }
