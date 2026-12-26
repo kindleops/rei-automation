@@ -57,21 +57,30 @@ export async function getVerifiedRuntimeStore(env = process.env) {
   return store
 }
 
-let inFlight = null
+/**
+ * A tick is bounded by TICK_HARD_MAX_MS; one still running after this is hung and no longer blocks the next
+ * (2026-12-26: one tick lost its connection in a database restart and every later tick was skipped, so no agent
+ * text left). Running beside it is safe: jobs are claimed under database leases, as with two processes.
+ */
+export const TICK_STALE_MS = TICK_HARD_MAX_MS + 30_000
+
+let inFlight = null // { startedAt }
 
 /**
- * The scheduled tick (single flight per process: an overlapping cron call returns skipped).
+ * The scheduled tick (single flight per process: an overlapping cron call returns skipped, unless the running tick is stale).
  * @param {{ env?: object, store?: object, handlers?: object, now?: () => number }} [o]
  */
 export async function runScheduledRuntimeTick({ env = process.env, store = null, handlers = DEFAULT_RUNTIME_HANDLERS, now, maintenance = [] } = {}) {
   const gate = runtimeGate(env)
   if (!gate.enabled) return { ok: true, skipped: gate.reason }
-  if (inFlight) return { ok: true, skipped: 'in_flight' }
+  const at = (now || Date.now)()
+  if (inFlight && at - inFlight.startedAt < TICK_STALE_MS) return { ok: true, skipped: 'in_flight' }
+  const mine = { startedAt: at }
+  inFlight = mine
   try {
-    inFlight = (store ? Promise.resolve(store) : getVerifiedRuntimeStore(env)).then((s) => runRuntimeTick({ store: s, handlers, workerId: RUNTIME_WORKER_ID, budgetMs: tickBudgetMs(env), concurrent: tickConcurrent(env), maintenance, ...(now ? { now } : {}) }))
-    const summary = await inFlight
+    const summary = await (store ? Promise.resolve(store) : getVerifiedRuntimeStore(env)).then((s) => runRuntimeTick({ store: s, handlers, workerId: RUNTIME_WORKER_ID, budgetMs: tickBudgetMs(env), concurrent: tickConcurrent(env), maintenance, ...(now ? { now } : {}) }))
     return { ok: summary.errors.length === 0, skipped: null, summary }
   } finally {
-    inFlight = null
+    if (inFlight === mine) inFlight = null
   }
 }

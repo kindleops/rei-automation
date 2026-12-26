@@ -56,6 +56,13 @@ export function isLiveAgentEnabled(env = process.env) {
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '::1', '[::1]'])
 
 /**
+ * CLIENT-side limit on one statement. Every store sets a server-side statement_timeout (30 s at most), but
+ * that cannot reach us when the server or pooler goes away: on 2026-12-26 a database restart left a query
+ * waiting for ever on a dead socket. Must stay above the largest statement_timeout used on this pool.
+ */
+export const AGENT_QUERY_TIMEOUT_MS = 40_000
+
+/**
  * pg Pool config for the agent store (security review M3). Pure: exported for tests.
  *   production: AGENT_DATABASE_URL is REQUIRED (no fallback to the app's
  *     full-privilege DATABASE_URL); the role must not be postgres / postgres.<ref>;
@@ -87,7 +94,7 @@ export function agentPgPoolConfig(env = process.env, { readFile = (f) => fs.read
   const caPem = flag(env, 'AGENT_DATABASE_CA_PEM') || (flag(env, 'AGENT_DATABASE_CA_FILE') ? readFile(flag(env, 'AGENT_DATABASE_CA_FILE')) : '')
   if (prod && !caPem) throw new Error('AGENT_DATABASE_CA_REQUIRED')
   const ssl = loopback && !prod ? false : { rejectUnauthorized: true, servername: host, ...(caPem ? { ca: caPem } : {}) }
-  return { connectionString: u.toString(), ssl, max: 3, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 10_000, application_name: 'lc-agent-s3' }
+  return { connectionString: u.toString(), ssl, max: 3, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 10_000, query_timeout: AGENT_QUERY_TIMEOUT_MS, keepAlive: true, keepAliveInitialDelayMillis: 10_000, application_name: 'lc-agent-s3' }
 }
 
 /**
@@ -137,12 +144,36 @@ export async function assertAgentPoolTls(pool, env = process.env) {
 
 const POOL_KEY = Symbol.for('lc.agent.pg.pool')
 
+/**
+ * A pool that never hands out a dead connection twice. When a statement passes the client-side limit its
+ * socket is destroyed, so queued statements fail at once and the pool drops the client on release, whatever
+ * the store does with it. A connection lost while checked out is an ordinary query error, not a process error.
+ */
+export function createGuardedPgPool(config) {
+  const pool = new pg.Pool(config)
+  pool.on('error', () => {}) // a dropped idle client is replaced on next checkout
+  pool.on('connect', (client) => {
+    client.on('error', () => {}) // the running statement already rejects with this error
+    const query = client.query.bind(client)
+    client.query = (...args) => {
+      const result = query(...args)
+      if (typeof result?.then === 'function') {
+        result.then(undefined, (err) => {
+          if (err?.message !== 'Query read timeout') return
+          client._queryable = false // what pg-pool checks on release; pg sets it itself, but only once the socket has closed
+          client.connection?.stream?.destroy()
+        })
+      }
+      return result
+    }
+  })
+  return pool
+}
+
 /** ONE process-wide agent_api pool (Quick Scan store + research store share it; connection limit 10). */
 export function getAgentPgPool(env = process.env) {
   if (!globalThis[POOL_KEY]) {
-    const pool = new pg.Pool(agentPgPoolConfig(env))
-    pool.on('error', () => {}) // a dropped idle client is replaced on next checkout
-    globalThis[POOL_KEY] = pool
+    globalThis[POOL_KEY] = createGuardedPgPool(agentPgPoolConfig(env))
   }
   return globalThis[POOL_KEY]
 }
