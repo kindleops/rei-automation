@@ -109,6 +109,25 @@ test("two texts to the same person are never worked on at the same time, and kee
   once(world);
 });
 
+for (const [what, shared] of [["person on two phones", { prospect_id: "p-77" }], ["property, two contacts", { property_id: "prop-77" }], ["owner", { master_owner_id: "own-77" }]]) {
+  test(`two openers for the same ${what} are never worked on together, also when the later-created one comes first`, async () => {
+    const rows = followUps(6);
+    // f-1 comes first in the queue but was created after f-2.
+    Object.assign(rows[0], shared, { created_at: "2026-12-26T17:00:00.000Z" });
+    // Another touch: the loader already leaves out a second row with the same owner and touch.
+    Object.assign(rows[1], shared, { created_at: "2026-12-26T09:00:00.000Z", touch_number: 3 });
+    const world = makeWorld({ tables: { send_queue: rows } });
+    const work = timed(world, 10_000);
+    const run = start(world, { processSendQueueItem: work.send });
+    await clock.run(2 * MINUTE, { until: () => run.ended });
+    const [first, second] = ["f-1", "f-2"].map((id) => work.spans.find((s) => s.id === id));
+    assert.ok(second.from >= first.to, JSON.stringify([first, second]));
+    assert.equal(run.result.sent_count, 6, "the others are not held up");
+    assert.equal(world.lock, null);
+    once(world);
+  });
+}
+
 test("the lock goes to another run while four rows are being worked on: once one lane finds out, the other three do not reach the provider", async () => {
   const world = makeWorld({ tables: { send_queue: followUps(12) }, latency_ms: 100 });
   // f-1 is quick; the lock is gone before its lane asks for the next row. f-2 to f-4 are still at work.

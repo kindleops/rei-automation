@@ -93,10 +93,20 @@ function batchDedupKey(row = {}) {
   return `${owner}:${phone}:${touch ?? ""}`;
 }
 
-/** Rows with the same key go to the same person, so they are never worked on at the same time. */
-function recipientKey(row = {}) {
+/**
+ * Rows sharing any of these keys are never worked on at the same time: same phone, same person, same property
+ * or same owner. The send-time contact check refuses a second opener to a person or about a property by reading
+ * the first one's send, so the first has to have ended.
+ */
+function sharedWorkKeys(row = {}) {
+  const meta = row.metadata && typeof row.metadata === "object" ? row.metadata : {};
   const digits = clean(row.to_phone_number || row.thread_key).replace(/\D/g, "");
-  return digits ? digits.slice(-10) : `row:${row.id}`;
+  return [
+    ["phone", digits.slice(-10)],
+    ["person", clean(row.prospect_id || meta.prospect_id)],
+    ["property", clean(row.property_id || meta.property_id)],
+    ["owner", clean(row.master_owner_id || meta.master_owner_id)],
+  ].filter(([, id]) => id).map(([kind, id]) => `${kind}:${id}`);
 }
 
 function dedupeRunnableRows(rows = [], log_warn = warn) {
@@ -565,7 +575,7 @@ export async function runSendQueue(
   let started_count = 0;
   let next_index = 0;
   let stop_starting = false;
-  const same_recipient = new Map(); // recipient -> the row before this one, settled when that row is done
+  const last_with_key = new Map(); // phone, person, property or owner -> the last row started for it, settled when that row has ended
 
   // One row, start to finish. Returns false when no further row may start.
   const sendRow = async (row, index) => {
@@ -671,16 +681,17 @@ export async function runSendQueue(
       const index = next_index;
       next_index += 1;
       const row = rows[index];
-      const key = recipientKey(row);
-      const before = same_recipient.get(key);
+      const keys = sharedWorkKeys(row);
+      const before = keys.map((key) => last_with_key.get(key)).filter(Boolean);
       const work = (async () => {
-        if (before) await before;
+        await Promise.all(before);
         return sendRow(row, index);
       })().catch((err) => {
         stop_starting = true; // an unexpected error ends the run, as it does with one row at a time
         throw err;
       });
-      same_recipient.set(key, work.catch(() => null));
+      const ended = work.catch(() => null);
+      for (const key of keys) last_with_key.set(key, ended);
       if (!(await work)) return;
     }
   };
