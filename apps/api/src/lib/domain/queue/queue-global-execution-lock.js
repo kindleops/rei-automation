@@ -131,7 +131,8 @@ export function createGlobalLockGuard(supabase, lock, options = {}) {
         lost_reason = again?.reason || "lock_taken_by_another_run";
         return false;
       }
-      confirmed_at = sent_at;
+      // Renewals can overlap: one that was sent earlier and answered later must not move this back.
+      confirmed_at = Math.max(confirmed_at, sent_at);
       return held();
     },
   };

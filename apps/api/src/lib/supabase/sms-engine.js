@@ -1040,9 +1040,16 @@ export function isSellerReplyRow(row = {}) {
   return isConversationResponseRow(row) || (isReplyShape(row) && !isOutreachTouch(row));
 }
 
-/** Seller replies first; then send_priority, then the oldest schedule, as before. */
+// The next text an agent sends in a conversation it already has (a check-in, a follow-up on an offer).
+const AGENT_CONVERSATION_TYPE = "ai_conversation";
+
+function isAgentConversationRow(row = {}) {
+  return lower(row?.type) === AGENT_CONVERSATION_TYPE && row?.metadata?.is_first_touch !== true && lower(row?.metadata?.type) !== "campaign";
+}
+
+/** Seller replies first, then agents' conversations; then send_priority, then the oldest schedule. */
 export function sortQueuedRows(rows = []) {
-  const reply_rank = new Map(rows.map((row) => [row, isSellerReplyRow(row) ? 0 : 1]));
+  const reply_rank = new Map(rows.map((row) => [row, isSellerReplyRow(row) ? 0 : isAgentConversationRow(row) ? 1 : 2]));
   return [...rows].sort((left, right) => {
     if (reply_rank.get(left) !== reply_rank.get(right)) return reply_rank.get(left) - reply_rank.get(right);
     const left_values = getQueueSortValues(left);
@@ -1163,23 +1170,30 @@ export async function loadRunnableSendQueueRows(limit = 50, deps = {}) {
 
   const raw_rows = Array.isArray(data) ? [...data] : [];
   // A full page means the backlog is larger than the scan, so a fresh seller reply can sit behind it
-  // unseen. Read the due replies on their own and add them. A failed read only loses this extra look.
+  // unseen. Read the due replies and the agents' due conversation texts on their own and add them. A failed
+  // read only loses this extra look.
   if (raw_rows.length >= preclaim_scan_limit && !(Array.isArray(deps.queue_types) && deps.queue_types.length)) {
-    try {
-      const { data: reply_rows, error: reply_error } = await supabase
-        .from(SEND_QUEUE_TABLE)
-        .select("*")
-        .in("queue_status", ["queued", "pending", "approved", "ready", "scheduled"])
-        .not("is_locked", "is", "true")
-        .in("type", SELLER_REPLY_TYPES)
-        .lte("scheduled_for", now)
-        .order("scheduled_for", { ascending: false })
-        .limit(requested_limit * 2);
-      if (reply_error) throw reply_error;
-      const seen_ids = new Set(raw_rows.map((row) => String(row.id)));
-      for (const row of reply_rows || []) if (!seen_ids.has(String(row.id))) raw_rows.push(row);
-    } catch (reply_scan_error) {
-      log_warn("queue.reply_scan_failed", { message: reply_scan_error?.message || "unknown_error" });
+    const seen_ids = new Set(raw_rows.map((row) => String(row.id)));
+    for (const types of [SELLER_REPLY_TYPES, [AGENT_CONVERSATION_TYPE]]) {
+      try {
+        const { data: reply_rows, error: reply_error } = await supabase
+          .from(SEND_QUEUE_TABLE)
+          .select("*")
+          .in("queue_status", ["queued", "pending", "approved", "ready", "scheduled"])
+          .not("is_locked", "is", "true")
+          .in("type", types)
+          .lte("scheduled_for", now)
+          .order("scheduled_for", { ascending: false })
+          .limit(requested_limit * 2);
+        if (reply_error) throw reply_error;
+        for (const row of reply_rows || []) {
+          if (seen_ids.has(String(row.id))) continue;
+          seen_ids.add(String(row.id));
+          raw_rows.push(row);
+        }
+      } catch (reply_scan_error) {
+        log_warn("queue.reply_scan_failed", { types, message: reply_scan_error?.message || "unknown_error" });
+      }
     }
   }
   // rc-7.1 D10: one read places every candidate whose row carries no usable

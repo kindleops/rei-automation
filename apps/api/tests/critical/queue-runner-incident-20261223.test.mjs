@@ -220,6 +220,7 @@ test("lock lost between two rows: nothing more is sent, the new holder's lock is
   let planned = 0;
   const runs = [];
   startRun(world, runs, {
+    sendConcurrency: 1, // "between two rows"; with several at once: queue-run-parallel-20261226
     firstTouchPlanner: true,
     runFirstTouchSilencePass: async () => { planned += 1; return {}; },
     processSendQueueItem: async (row, d) => {
@@ -263,7 +264,7 @@ test("a lock renewal that fails counts as lost; a long healthy run keeps its loc
   const world = makeWorld({ tables: { send_queue: Array.from({ length: 10 }, (_, i) => queueRow(`r-${i}`, { now: NOW })) }, latency_ms: 0 });
   const slow = async (row, d) => { await sleep(MINUTE); return world.processSendQueueItem(row, d); };
   const runs = [];
-  const long = { processSendQueueItem: slow, sendPhaseBudgetMs: 60 * MINUTE };
+  const long = { sendConcurrency: 1, processSendQueueItem: slow, sendPhaseBudgetMs: 60 * MINUTE };
   startRun(world, runs, long);
   for (let i = 0; i < 9; i += 1) { await clock.run(MINUTE); startRun(world, runs, long); }
   await clock.run(2 * MINUTE);
@@ -388,7 +389,7 @@ test("clock: every row is judged at the time it is processed, not at the time th
 
 test("a run stops starting rows after its send time; it still completes, the rest stays queued and nothing is lost or sent twice", async () => {
   const world = makeWorld({ tables: { send_queue: Array.from({ length: 12 }, (_, i) => queueRow(`f-${i}`, { now: NOW })) } });
-  const slow = { processSendQueueItem: async (row, d) => { await sleep(20_000); return world.processSendQueueItem(row, d); } };
+  const slow = { sendConcurrency: 1, processSendQueueItem: async (row, d) => { await sleep(20_000); return world.processSendQueueItem(row, d); } };
   const runs = [];
   startRun(world, runs, slow);
   await clock.run(3 * MINUTE, { until: () => runs[0].ended });

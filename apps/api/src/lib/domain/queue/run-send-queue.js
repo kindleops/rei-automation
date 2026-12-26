@@ -44,6 +44,9 @@ const RECONCILE_BUDGET_MS = 45_000;
 // next run, at most a minute later, continues with it, seller replies first. Without it a reply that
 // arrives during a run waits for the whole batch.
 const SEND_PHASE_BUDGET_MS = 90_000;
+// How many rows are worked on at once. One row takes about ten seconds, nearly all of it waiting for the
+// database, so one at a time could not keep up with what was due (2026-12-26: about 300 texts an hour).
+const SEND_CONCURRENCY = 4;
 
 function normalizeRows(data) {
   return Array.isArray(data) ? data : [];
@@ -88,6 +91,12 @@ function batchDedupKey(row = {}) {
   const touch = row.touch_number ?? meta.touch_number;
   if (!owner && !phone) return null;
   return `${owner}:${phone}:${touch ?? ""}`;
+}
+
+/** Rows with the same key go to the same person, so they are never worked on at the same time. */
+function recipientKey(row = {}) {
+  const digits = clean(row.to_phone_number || row.thread_key).replace(/\D/g, "");
+  return digits ? digits.slice(-10) : `row:${row.id}`;
 }
 
 function dedupeRunnableRows(rows = [], log_warn = warn) {
@@ -553,26 +562,35 @@ export async function runSendQueue(
   const send_budget_ms = deps.sendPhaseBudgetMs ?? SEND_PHASE_BUDGET_MS;
   const send_started_ms = Date.now();
   let left_for_next_run = 0;
-  for (const [index, row] of rows.entries()) {
+  let started_count = 0;
+  let next_index = 0;
+  let stop_starting = false;
+  const same_recipient = new Map(); // recipient -> the row before this one, settled when that row is done
+
+  // One row, start to finish. Returns false when no further row may start.
+  const sendRow = async (row, index) => {
     const queue_item_id = row.id;
+    if (stop_starting || lock_lost) return false;
 
     // Always at least one row, so every run makes progress however slow the database is.
     if (!dry_run && index > 0 && Date.now() - send_started_ms >= send_budget_ms) {
-      left_for_next_run = rows.length - index;
-      log_info("queue.send_phase_time_spent", { processing_run_id, processed_count, left_for_next_run });
-      break;
+      stop_starting = true;
+      return false;
     }
 
     // Renewed before every row; the send path checks it once more right before the provider call.
     if (!dry_run && !(await lock_guard.renew())) {
       lock_lost = true;
-      break;
+      return false;
     }
-    
+    // While this row waited for its renewal another one may have found the lock gone.
+    if (lock_lost) return false;
+    started_count += 1;
+
     if (dry_run) {
         processed_count += 1;
         results.push({ ok: true, queue_item_id, dry_run: true });
-        continue;
+        return true;
     }
 
     log_info("queue_row_selected", {
@@ -641,8 +659,38 @@ export async function runSendQueue(
         processed_count += 1;
         failed_count += 1;
         results.push({ ok: false, queue_item_id, reason: err?.message || 'queue_processing_exception' });
-        log_warn("queue_row_failed", { queue_item_id, error: err.message });
+        log_warn("queue_row_failed", { queue_item_id, error: err?.message });
     }
+    return true;
+  };
+
+  // Rows start in queue order, seller replies first. Every started row is awaited, so nothing is still
+  // sending when the lock is released.
+  const lane = async () => {
+    while (next_index < rows.length && !stop_starting && !lock_lost) {
+      const index = next_index;
+      next_index += 1;
+      const row = rows[index];
+      const key = recipientKey(row);
+      const before = same_recipient.get(key);
+      const work = (async () => {
+        if (before) await before;
+        return sendRow(row, index);
+      })().catch((err) => {
+        stop_starting = true; // an unexpected error ends the run, as it does with one row at a time
+        throw err;
+      });
+      same_recipient.set(key, work.catch(() => null));
+      if (!(await work)) return;
+    }
+  };
+  const lanes = dry_run ? 1 : Math.max(1, Math.min(Math.trunc(Number(deps.sendConcurrency ?? SEND_CONCURRENCY)) || 1, rows.length));
+  const settled = await Promise.allSettled(Array.from({ length: lanes }, lane));
+  const broken = settled.find((one) => one.status === "rejected");
+  if (broken) throw broken.reason;
+  if (stop_starting) {
+    left_for_next_run = rows.length - started_count;
+    log_info("queue.send_phase_time_spent", { processing_run_id, processed_count, left_for_next_run });
   }
 
   // Also when the last row found it lost: such a run did not complete and must not look healthy.
