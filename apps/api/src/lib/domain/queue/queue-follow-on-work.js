@@ -19,10 +19,13 @@ const MATERIALIZATION_BATCH = 5;
  * intent each, or a counted reason. Only while system_control.followup_first_touch_mode is dry_run or
  * live (absent = off).
  */
-async function planFirstTouches({ supabase, deps, log_info }) {
+async function planFirstTouches({ supabase, deps, log_info, log_warn }) {
   const planner = deps.runFirstTouchSilencePass || (await import("@/lib/domain/followups/first-touch-silence.js")).runFirstTouchSilencePass;
   const pass = await planner({ supabase, time_budget_ms: deps.firstTouchPlannerBudgetMs ?? PLANNER_BUDGET_MS });
-  if (pass?.code && pass.code !== "FIRST_TOUCH_OFF") log_info("first_touch_silence.planner_page", { code: pass.code, mode: pass.mode || null, ...(pass.page || {}) });
+  if (!pass?.code || pass.code === "FIRST_TOUCH_OFF") return;
+  // A page that cannot be read or saved is repeated on the next run and nobody gets a follow-up meanwhile.
+  const failed = /_(UNREADABLE|FAILED|MISSING|UNWIRED)$/.test(pass.code);
+  (failed ? log_warn : log_info)("first_touch_silence.planner_page", { code: pass.code, mode: pass.mode || null, ...(pass.error ? { error: pass.error } : {}), ...(pass.page || {}) });
 }
 
 /**
@@ -58,7 +61,7 @@ export async function runQueueFollowOnWork({ supabase, run_id, holdReviews = [],
   const log_warn = deps.warn || warn;
   const steps = [
     ...holdReviews,
-    ...(deps.firstTouchPlanner !== false ? [{ name: "first_touch_silence.planner_page", run: () => planFirstTouches({ supabase, deps, log_info }) }] : []),
+    ...(deps.firstTouchPlanner !== false ? [{ name: "first_touch_silence.planner_page", run: () => planFirstTouches({ supabase, deps, log_info, log_warn }) }] : []),
     ...(deps.followUpMaterialization !== false ? [{ name: "followup_lifecycle.materialization_pass", run: () => materializeFollowUps({ supabase, deps, log_info, run_id }) }] : []),
   ];
   if (!steps.length) return { ok: true, skipped: true, reason: "nothing_to_do" };

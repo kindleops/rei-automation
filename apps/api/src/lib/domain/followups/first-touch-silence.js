@@ -473,9 +473,20 @@ export async function recheckFirstTouchIntent(intent = {}, { supabase, now = new
   return { ok: false, superseded: MOVED_ON.has(v.reason), reason: v.reason }
 }
 
+// Ids per lookup. The API echoes the whole query string back in a response header, and Node drops a response whose
+// headers pass 16 KB ("fetch failed"). About 415 uuids is enough: one page with 433 eligible owners reached it on
+// 2026-12-26 and the pass repeated that page for three days, planning nothing. 100 uuids is under 4 KB.
+export const LOOKUP_CHUNK_SIZE = 100
+const inLookupChunks = async (ids, readChunk) => {
+  const out = []
+  for (let i = 0; i < ids.length; i += LOOKUP_CHUNK_SIZE) out.push(...await readChunk(ids.slice(i, i + LOOKUP_CHUNK_SIZE)))
+  return out
+}
+
 /**
  * Batched reads for the render context of a page's eligible candidates: the anchor rows (columns + metadata +
  * body), their property and owner records, and the first-touch follow-up templates already sent per thread.
+ * Every lookup goes out in chunks (LOOKUP_CHUNK_SIZE), so a page can hold any number of eligible owners.
  * Throws on an unreadable read (the page fails closed: nothing planned).
  */
 export async function loadRenderFacts(supabase, candidates = []) {
@@ -485,10 +496,10 @@ export async function loadRenderFacts(supabase, candidates = []) {
   const threads = [...new Set(candidates.map((c) => clean(c.thread_key)).filter(Boolean))]
   const read = async (q) => { const r = await q; if (r?.error) throw r.error; return Array.isArray(r?.data) ? r.data : [] }
   const [anchors, props, owners, sent] = await Promise.all([
-    ids.length ? read(supabase.from('send_queue').select('id,seller_first_name,agent_name,property_address,message_body,rendered_message,metadata').in('id', ids).limit(ids.length)) : [],
-    propIds.length ? read(supabase.from('properties').select('property_id,property_address,property_address_full,property_address_city,owner_1_firstname').in('property_id', propIds).limit(propIds.length)) : [],
-    ownerIds.length ? read(supabase.from('master_owners').select('master_owner_id,display_name').in('master_owner_id', ownerIds).limit(ownerIds.length)) : [],
-    threads.length ? read(supabase.from('send_queue').select('thread_key,template_id,queue_status,metadata').in('thread_key', threads).eq('type', 'followup').limit(5000)) : [],
+    inLookupChunks(ids, (part) => read(supabase.from('send_queue').select('id,seller_first_name,agent_name,property_address,message_body,rendered_message,metadata').in('id', part).limit(part.length))),
+    inLookupChunks(propIds, (part) => read(supabase.from('properties').select('property_id,property_address,property_address_full,property_address_city,owner_1_firstname').in('property_id', part).limit(part.length))),
+    inLookupChunks(ownerIds, (part) => read(supabase.from('master_owners').select('master_owner_id,display_name').in('master_owner_id', part).limit(part.length))),
+    inLookupChunks(threads, (part) => read(supabase.from('send_queue').select('thread_key,template_id,queue_status,metadata').in('thread_key', part).eq('type', 'followup').limit(1000))),
   ])
   const sentBy = new Map()
   for (const r of sent) {

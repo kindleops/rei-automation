@@ -733,3 +733,72 @@ test('entity words: plural and derived forms are entities, on whole words only (
   for (const [body, name] of names) assert.deepEqual(greetingOf(body), { kind: 'person', name }, body)
   for (const w of ['Theresa', 'Banks', 'Estella', 'Homero', 'Cohen']) assert.equal(ENTITY_WORD_RE.test(w), false, w)
 })
+
+// ── production 2026-12-26 16:12Z → 12-29: one page with 433 eligible owners asked for all of them in one address of
+// 16 KB. The API repeats the address in a response header, Node drops a response with more than 16 KB of headers, so
+// the page failed ("fetch failed") and was repeated for three days: no follow-up was planned for anyone. ──
+const longAddressSupabase = (candidates, seen, limit = 16000) => {
+  const db = chainSupabase({ system_control: { [FIRST_TOUCH_MODE_KEY]: 'live', followup_execution_mode: 'live', followup_first_touch_backfill_since: SINCE }, sms_templates: S1F, campaign_autopilot_policy: [POLICY] }, { onRpc: () => candidates })
+  return { ...db, from: (table) => {
+    const ask = { ids: null }
+    const inner = db.from(table)
+    const proxy = new Proxy(inner, { get: (o, k) => {
+      if (k === 'in') return (col, ids) => { ask.ids = ids; ask.col = col; return proxy }
+      if (k === 'limit' && ask.ids) return () => proxy
+      if (k === 'then' && ask.ids) {
+        const address = `/rest/v1/${table}?${ask.col}=in.${encodeURIComponent(`(${ask.ids.join(',')})`)}`
+        seen.push({ table, n: ask.ids.length, length: address.length })
+        const rows = { send_queue: ask.col === 'id' ? ask.ids.map((id) => ({ id, metadata: {}, seller_first_name: 'Dana', agent_name: 'Helen', property_address: '12 Oak St', message_body: 'Hi Dana, this is Helen. Are you the owner of 12 Oak St?' })) : [], properties: ask.ids.map((property_id) => ({ property_id, property_address: '12 Oak St', property_address_city: 'Chicago' })), master_owners: ask.ids.map((master_owner_id) => ({ master_owner_id, display_name: 'Dana Smith' })) }[table] || []
+        return (ok, bad) => Promise.resolve(address.length > limit ? { data: null, error: { message: 'TypeError: fetch failed' } } : { data: rows, error: null }).then(ok, bad)
+      }
+      const v = o[k]
+      return typeof v === 'function' ? (...a) => { const r = v.apply(o, a); return r === inner ? proxy : r } : v
+    } })
+    return proxy
+  } }
+}
+
+test('a page where every owner is eligible is read in small lookups and planned in full (production 2026-12-26: 433 eligible owners in one lookup stopped every follow-up for three days)', async () => {
+  const n = 500
+  const id = (i) => `22222222-2222-4222-8222-${String(i).padStart(12, '0')}`
+  const page = Array.from({ length: n }, (_, i) => cand({ anchor_id: id(i), thread_key: `+1312555${String(i).padStart(4, '0')}`, property_id: `property-${i}-0000000000`, master_owner_id: `owner-${i}-0000000000000000000000000000`, sent_at: '2026-12-10T15:59:50.000Z' }))
+  const seen = []
+  const planned = []
+  let saved = null
+  const r = await runFirstTouchSilencePass({
+    supabase: longAddressSupabase(page, seen), now: NOW, lifecycleLiveImpl: async () => true, writeValues: async (v) => { saved = v },
+    scheduleImpl: async (thread_key) => { planned.push(thread_key); return { ok: true, followup_created: true } },
+  })
+  assert.equal(r.code, 'FIRST_TOUCH_PAGE_DONE', JSON.stringify(r))
+  assert.equal(r.page.eligible, n)
+  assert.equal(planned.length, n)
+  assert.equal(new Set(planned).size, n)
+  assert.equal(saved[FIRST_TOUCH_CURSOR_KEY].after, page[n - 1].thread_key, 'the pass moves on')
+  for (const table of ['send_queue', 'properties', 'master_owners']) assert.ok(seen.some((s) => s.table === table), table)
+  assert.ok(Math.max(...seen.map((s) => s.length)) < 8000, `longest lookup ${Math.max(...seen.map((s) => s.length))}`)
+})
+
+test('one failed lookup chunk still plans nothing and leaves the page for the next pass', async () => {
+  const page = Array.from({ length: 150 }, (_, i) => cand({ anchor_id: `22222222-2222-4222-8222-${String(i).padStart(12, '0')}`, thread_key: `+1312555${String(i).padStart(4, '0')}` }))
+  let saved = null
+  const r = await runFirstTouchSilencePass({
+    supabase: longAddressSupabase(page, [], 3000), now: NOW, lifecycleLiveImpl: async () => true, writeValues: async (v) => { saved = v },
+    scheduleImpl: async () => { throw new Error('must not plan') },
+  })
+  assert.equal(r.code, 'FIRST_TOUCH_RENDER_FACTS_UNREADABLE')
+  assert.equal(saved, null)
+})
+
+test('a planner page that could not be read is a warning, not an ordinary log line (three silent days, 2026-12-26 to 12-29)', async () => {
+  const { runQueueFollowOnWork } = await import('../../src/lib/domain/queue/queue-follow-on-work.js')
+  for (const [code, warned] of [['FIRST_TOUCH_RENDER_FACTS_UNREADABLE', true], ['FIRST_TOUCH_CANDIDATES_UNREADABLE', true], ['FIRST_TOUCH_CONFIG_UNREADABLE', true], ['FIRST_TOUCH_PROGRESS_WRITE_FAILED', true], ['FIRST_TOUCH_PAGE_DONE', false], ['FIRST_TOUCH_PASS_COMPLETE', false]]) {
+    const warns = []; const infos = []
+    await runQueueFollowOnWork({ supabase: {}, run_id: 'r1', deps: {
+      followUpMaterialization: false, runFirstTouchSilencePass: async () => ({ code, mode: 'live', error: 'fetch failed' }),
+      withRunLock: async ({ fn }) => fn({ refresh: async () => ({ ok: true }) }), info: (name, meta) => infos.push([name, meta]), warn: (name, meta) => warns.push([name, meta]),
+    } })
+    const hit = (list) => list.some(([name, meta]) => name === 'first_touch_silence.planner_page' && meta.code === code)
+    assert.equal(hit(warns), warned, code)
+    assert.equal(hit(infos), !warned, code)
+  }
+})
